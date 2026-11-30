@@ -177,7 +177,7 @@ function fmtSize(n) {
   if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
   return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
 }
-const STATUS_CN = { sending: "发送中", sent: "已发送", delivered: "已送达", received: "", failed: "发送失败" };
+const STATUS_CN = { sending: "发送中", sent: "已发送", delivered: "已送达", received: "", failed: "发送失败", cancelled: "已取消" };
 
 function iconUse(name, cls = "ico ico-16") {
   return `<svg class="${cls}"><use href="#${name}"/></svg>`;
@@ -287,7 +287,7 @@ function bubbleOfMsg(mid) {
   const row = document.querySelector(`[data-mid="${mid}"]`);
   return row ? row.querySelector(".bubble") : null;
 }
-const TRANSFER_TERMINAL = ["done", "cancelled", "verify_failed", "failed", "save_failed"];
+const TRANSFER_TERMINAL = ["done", "cancelled", "peer_cancelled", "verify_failed", "failed", "save_failed"];
 
 // ---------- #8 传输圆环（v1.0.4，用户定版） ----------
 // 进度从气泡内搬到气泡外侧的 32px 圆环：气泡本体尺寸全程不变。
@@ -355,13 +355,30 @@ function makeTxNote() {
   el._retryBtn = el.querySelector(".transfer-retry");
   return el;
 }
+/** 这条消息是不是本机发出的（状态文案与重发资格都按侧区分）。 */
+function txMine(b) {
+  const rowEl = b.closest ? b.closest(".msg-row") : null;
+  return !rowEl || rowEl.dataset.sender !== "peer";
+}
+
+/** 取消文案（QA 240）：按起因（本机/对端）与本侧（发送/接收）给
+ * 精确说法，不许一侧一句含糊的「已取消」包打天下。 */
+function cancelNoteText(b, tstate) {
+  const mine = txMine(b);
+  if (tstate === "peer_cancelled") return mine ? "对方已取消接收" : "对方已取消发送";
+  return mine ? "已取消" : "已取消接收";
+}
+
 function paintTxNote(b, text, showRetry) {
   const note = b._txNote;
   if (!note) return;
-  if (!text && !showRetry) { note.classList.add("hidden"); return; }
+  // QA 239：重试（重发）只对本机发出的消息成立——接收侧的失败/取消
+  // 不许亮重试钮（收到一半的文件没法由接收方重发）。
+  const canRetry = showRetry && txMine(b);
+  if (!text && !canRetry) { note.classList.add("hidden"); return; }
   note.classList.remove("hidden");
   note.querySelector(".tx-note-text").textContent = text || "";
-  if (note._retryBtn) note._retryBtn.classList.toggle("hidden", !showRetry);
+  if (note._retryBtn) note._retryBtn.classList.toggle("hidden", !canRetry);
 }
 /** 把圆环切到某个模式并按需设百分比（progress 模式传 0..100）。 */
 function paintTxRing(b, mode, pct) {
@@ -493,31 +510,9 @@ function completeTxRing(b, replay) {
 /** 把一条传输记录的进度画到气泡上（事件实时绘制与气泡迟建回放共用）。 */
 function paintTransferProgress(b, rec) {
   const { received, total } = rec;
-  // #18 图片气泡：进度走贴底细条 + 胶囊明示「发送中/接收中」，
-  // 与「校验中」严格分开（校验是传输完成后的独立状态）。
-  if (b.classList.contains("img-bubble") && b._imgWrap) {
-    const strip = b._imgWrap.querySelector(".img-strip");
-    const sfill = b._imgWrap.querySelector(".img-strip > div");
-    const cap = b._imgWrap.querySelector(".img-cap");
-    const pct = total ? Math.floor((received / total) * 100) : 0;
-    if (strip && sfill) {
-      strip.classList.remove("hidden");
-      sfill.style.width = pct + "%";
-    }
-    if (cap) {
-      cap.classList.remove("hidden");
-      const mine = b.closest(".msg-row")?.dataset.sender === "me";
-      cap.textContent = mine ? `发送中 ${pct}%` : `接收中 ${pct}%`;
-    }
-    if (received < total && !b.dataset.flowing) {
-      const side = b.closest(".msg-row")?.dataset.sender === "me" ? "me" : "peer";
-      b.dataset.flowing = side;
-      ringSet(side, true);
-    }
-    return;
-  }
-  // #8：文件气泡进度改走气泡外圆环（旧气泡内进度条/百分比行/取消
-  // 按钮已全撤——它们的显隐就是气泡闪烁变尺寸的病根）
+  // #8 + QA 237：文件与单张图片进度统一走气泡外圆环（旧气泡内进度
+  // 条/百分比行/取消按钮、图片贴底细条+胶囊已全撤——单张图片不再
+  // 有下方长条，与文件完全同一套呈现，用户定版）
   paintTxRing(b, "progress", total ? Math.floor((received / total) * 100) : 0);
   if (received < total && !b.dataset.flowing) {
     const side = b.closest(".msg-row")?.dataset.sender === "me" ? "me" : "peer";
@@ -532,50 +527,46 @@ function paintTransferState(b, rec, replay) {
   const tstate = rec.state;
   const mid = rec.msgId;
   if (!tstate) return;
-  // 重试按钮已随 #8 挪到气泡外小字行（图片气泡的失败卡也用它）
-  const retry = b.querySelector(".transfer-retry") || (b._txNote ? b._txNote._retryBtn : null);
-  const showRetry = () => {
-    if (!retry) return;
-    retry.classList.remove("hidden");
-    if (b._txNote && retry === b._txNote._retryBtn) b._txNote.classList.remove("hidden");
-  };
+  // 重试按钮在气泡外小字行里，由 paintTxNote(text, true) 亮出
   if (b.dataset.flowing) { ringSet(b.dataset.flowing, false); delete b.dataset.flowing; }
   // #1/#18 图片气泡的状态机：细条与胶囊承载全部状态，失败换失败卡
   if (b.classList.contains("img-bubble") && b._imgWrap) {
+    // QA 237：单张图片状态呈现与文件气泡统一（圆环+小字行），贴底
+    // 细条与胶囊已废除；本分支只管照片与失败卡的显隐。
     const wrap = b._imgWrap;
-    const strip = wrap.querySelector(".img-strip");
-    const sfill = wrap.querySelector(".img-strip > div");
-    const cap = wrap.querySelector(".img-cap");
     const fail = wrap.querySelector(".img-fail");
     const photo = wrap.querySelector(".img-photo");
     if (tstate === "queued") {
-      if (cap) { cap.classList.remove("hidden"); cap.textContent = "排队等待"; }
+      paintTxRing(b, "queue");
+      paintTxNote(b, "", false);
     } else if (tstate === "verifying") {
-      if (strip && sfill) { strip.classList.remove("hidden"); sfill.style.width = "100%"; }
-      if (cap) { cap.classList.remove("hidden"); cap.textContent = "校验中"; }
+      paintTxRing(b, "verify");
+      paintTxNote(b, "", false);
     } else if (tstate === "done") {
       if (mid) attachImagePhoto(b, mid);
-      // ⑥ v1.0.2：回放时同步隐藏、不用 400ms 延时（旧版回放也走延时，
-      // 整页重渲染时所有已完成气泡先露进度条再消失、齐闪一下）
-      if (replay) {
-        if (strip) strip.classList.add("hidden");
-        if (cap) cap.classList.add("hidden");
-      } else {
-        setTimeout(() => {
-          if (strip) strip.classList.add("hidden");
-          if (cap) cap.classList.add("hidden");
-        }, 400);
-      }
+      if (fail) fail.classList.add("hidden");
+      if (photo) photo.classList.remove("hidden");
+      completeTxRing(b, replay);
+      paintTxNote(b, "", false);
     } else if (tstate === "verify_failed" || tstate === "failed" || tstate === "save_failed") {
-      if (strip) strip.classList.add("hidden");
-      if (cap) cap.classList.add("hidden");
+      // QA 240：失败文案按侧给——保存失败发生在接收端，发送侧要
+      // 写明是对方没存下；通用失败发送侧是传输失败、接收侧是
+      // 接收失败。失败卡与小字行同文。
+      const mine = txMine(b);
+      const ftext = tstate === "verify_failed" ? "校验失败，文件不完整"
+        : tstate === "save_failed" ? (mine ? "对方保存失败，文件未存下" : "保存失败，文件未存下")
+        : (mine ? "传输失败" : "接收失败");
       if (photo) photo.classList.add("hidden");
-      if (fail) fail.classList.remove("hidden");
-      showRetry();
-    } else if (tstate === "cancelled") {
-      if (strip) strip.classList.add("hidden");
-      if (cap) { cap.classList.remove("hidden"); cap.textContent = "已取消"; }
-      showRetry();
+      if (fail) {
+        fail.classList.remove("hidden");
+        const ft = fail.querySelector(".img-fail-text");
+        if (ft) ft.textContent = ftext;
+      }
+      paintTxRing(b, "failed");
+      paintTxNote(b, ftext, true);
+    } else if (tstate === "cancelled" || tstate === "peer_cancelled") {
+      hideTxRing(b);
+      paintTxNote(b, cancelNoteText(b, tstate), true);
     }
     return;
   }
@@ -584,30 +575,31 @@ function paintTransferState(b, rec, replay) {
     paintTxRing(b, "queue");
     paintTxNote(b, "", false);
   } else if (tstate === "done") {
-    // 接收到的单张图片：完成时补挂照片（照片出现本身即完成反馈，
-    // attachImagePhoto 会顺手收起圆环）；其余文件走完成对号动效
+    // 接收到的单张图片：完成时补挂照片（QA 237 后圆环不退场，
+    // 完成动效照常在环上播）；其余文件走完成对号动效
     const fname = b.querySelector(".file-name");
     if (mid && fname && isImageExt(fileExt(fname.textContent || ""))) attachImagePreview(b, mid);
     completeTxRing(b, replay);
     paintTxNote(b, "", false);
   } else if (tstate === "verifying") {
     paintTxRing(b, "verify");
-  } else if (tstate === "cancelled") {
+  } else if (tstate === "cancelled" || tstate === "peer_cancelled") {
     hideTxRing(b);
-    paintTxNote(b, "已取消", true);
+    paintTxNote(b, cancelNoteText(b, tstate), true);
   } else if (tstate === "verify_failed") {
     paintTxRing(b, "failed");
     paintTxNote(b, "校验失败，文件不完整", true);
   } else if (tstate === "failed") {
-    // 通用传输失败（断开结算/对端取消组级联等，v1.0.7 后端新增
-    // 的终态口径）：与校验失败分开措辞，不冒充校验问题
+    // 通用传输失败（断开结算等）：与校验失败分开措辞，不冒充
+    // 校验问题；按侧给说法（QA 240）——发送侧传输失败、接收
+    // 侧接收失败
     paintTxRing(b, "failed");
-    paintTxNote(b, "传输失败", true);
+    paintTxNote(b, txMine(b) ? "传输失败" : "接收失败", true);
   } else if (tstate === "save_failed") {
-    // 字节完整、落盘没存下去（跨盘/被杀软拦等）：与校验失败
-    // 分开措辞——文件没坏，是没存成
+    // 字节完整、落盘没存下去（跨盘/被杀软拦等）：保存发生在
+    // 接收端，发送侧写明是对方没存下（QA 240）
     paintTxRing(b, "failed");
-    paintTxNote(b, "保存失败，文件未存下", true);
+    paintTxNote(b, txMine(b) ? "对方保存失败，文件未存下" : "保存失败，文件未存下", true);
   }
 }
 
@@ -639,7 +631,11 @@ function buildMessageEl(m, opts = {}) {
     row.classList.add("img-row");
     buildGroupBubble(bubble, m, row);
   } else if (m.kind === "file") {
-    bubble.innerHTML = `<div class="file-card-inner"><span class="file-ico">${iconUse("i-file", "ico ico-20")}</span><span class="file-main"><span class="file-name">${esc(m.body)}</span><span class="file-meta">文件</span></span></div>`;
+    const ft = fileTypeIcon(m.body);
+    const icoHtml = ft
+      ? `<span class="file-ico fi-${ft.cls}"><span class="fi-label">${ft.label}</span></span>`
+      : `<span class="file-ico">${iconUse("i-file", "ico ico-20")}</span>`;
+    bubble.innerHTML = `<div class="file-card-inner">${icoHtml}<span class="file-main"><span class="file-name" title="${esc(m.body)}">${fileNameHtml(m.body)}</span><span class="file-meta">文件</span></span></div>`;
     // ㉑ 单张图片在气泡里直接出预览（详见 attachImagePreview）
     if (isImageExt(fileExt(m.body))) attachImagePhoto(bubble, m.id);
     bubble.addEventListener("click", (e) => {
@@ -663,6 +659,9 @@ function buildMessageEl(m, opts = {}) {
     if (bubble._txRing) bubble._txRing.addEventListener("click", async () => {
       const mode = bubble._txRing.dataset.mode;
       if (mode === "failed") {
+        // QA 240：接收侧点失败环不许装死（会以为按钮坏了）——给
+        // 明确提示；重发只有发送方能做（QA 239）
+        if (m.sender !== "me") { showToast("这是对方发送的文件，无法重发，请让对方重新发送"); return; }
         if (await showConfirm("重新发送这个文件？", "重发")) await doResend();
         return;
       }
@@ -723,7 +722,7 @@ function buildMessageEl(m, opts = {}) {
   meta.appendChild(tagsSpan);
   const status = document.createElement("span");
   status.className = "msg-status";
-  applyStatus(status, m.id, m.status);
+  applyStatus(status, m.id, m.status, m.sender === "me");
   const time = document.createElement("span");
   time.textContent = fmtTime(m.created_at);
   const actions = document.createElement("span");
@@ -813,11 +812,16 @@ function toggleAiCollapse(m, bubble, _btn) {
 }
 
 /** 消息状态展示：失败时标红可点重试（文本原地重发；文件重发会生成新气泡并移除旧的）。 */
-function applyStatus(el, mid, status) {
-  el.textContent = STATUS_CN[status] || "";
-  el.classList.toggle("failed", status === "failed");
-  el.title = status === "failed" ? "发送失败，点击重试" : "";
-  el.onclick = status === "failed" ? async () => {
+function applyStatus(el, mid, status, mine) {
+  // QA 239：「发送失败」标与点标重发只给本机发出的消息——接收侧
+  // 消息的失败/取消由传输小字行说明，状态位保持空白（与 received 同）
+  const asFail = status === "failed" && mine !== false;
+  // 「已取消」只在发送侧的状态位显示（QA 242）：接收侧保持空白
+  // ——取消的具体说法在传输小字行（对方已取消发送/已取消接收）
+  el.textContent = asFail ? STATUS_CN.failed : (status === "failed" || (status === "cancelled" && mine === false) ? "" : (STATUS_CN[status] || ""));
+  el.classList.toggle("failed", asFail);
+  el.title = asFail ? "发送失败，点击重试" : "";
+  el.onclick = asFail ? async () => {
     try {
       const rowEl = document.querySelector(`[data-mid="${mid}"]`);
       await invoke("resend_message", { messageId: mid });
@@ -5057,39 +5061,53 @@ async function wireEvents() {
     loadChatMessages(); // ㉛ 通知回窗看历史同样不问连接状态
   });
   await listen("message_updated", (e) => {
-    // 已有消息内容变化（图片组接收端逐张并入清单）：按 id 重建该行，
-    // 位置与已渲染集合不变；不在当前列表里就忽略（下次加载自然带出）。
+    // 已有消息内容变化（图片组接收端逐张并入清单）：不在当前列表
+    // 里就忽略（下次加载自然带出）。
     const m = e.payload;
     if (!m || m.conversation_id === state.aiConvId) return;
     registerGroupMembers(m);
     delete state.groupFiles[m.id];
     const row = document.querySelector(`#messages [data-mid="${m.id}"]`);
-    if (row) {
-      const fresh = buildMessageEl(m, {});
-      fresh.dataset.ts = row.dataset.ts;
-      fresh.dataset.seq = row.dataset.seq;
-      if (row.classList.contains("grouped")) fresh.classList.add("grouped");
-      row.replaceWith(fresh);
+    if (!row) return;
+    const gb = row.querySelector(".bubble");
+    // QA 234：图组行原地刷新（换清单+刷卡面+按账重绘环），不再整行
+    // 重建——重建让每张图到达都全组闪一下（新 img 重新解码、定框
+    // 尺寸从头收集、环重放一遍）。
+    if (row.dataset.kind === "imagegroup" && gb && gb._grefresh) {
+      gb._grefresh(m);
+      paintGroupRing(gb, m.id, true);
+      return;
     }
+    const fresh = buildMessageEl(m, {});
+    fresh.dataset.ts = row.dataset.ts;
+    fresh.dataset.seq = row.dataset.seq;
+    if (row.classList.contains("grouped")) fresh.classList.add("grouped");
+    row.replaceWith(fresh);
   });
   await listen("message_status", (e) => {
     // 回执可能早于本地回显气泡渲染到达：找不到元素时稍后重试一次，避免状态标签停在「已发送」
     const apply = () => {
       const row = document.querySelector(`[data-mid="${e.payload.id}"] .msg-status`);
-      if (row) applyStatus(row, e.payload.id, e.payload.status);
+      if (row) {
+        const srow = row.closest(".msg-row");
+        applyStatus(row, e.payload.id, e.payload.status, !srow || srow.dataset.sender !== "peer");
+      }
       // 图片组：组消息本身的状态是最终口径——成员 done 事件可能早于气泡渲染被丢，
       // 这里对账收起进度 UI，避免进度条永远停在「正在校验…」
-      if (e.payload.status === "delivered" || e.payload.status === "failed") {
+      if (e.payload.status === "delivered" || e.payload.status === "failed" || e.payload.status === "cancelled") {
         const grow = document.querySelector(`[data-mid="${e.payload.id}"]`);
         if (grow && grow.dataset.kind === "imagegroup") {
           grow.querySelectorAll(".progress, .progress-meta").forEach((el) => el.classList.add("hidden"));
-          // 圆环口径对账（QA 230）：成员终态缺失时组环会永停在
-          // 「校验中」转圈——按组结果把未落定成员补齐再重绘，
-          // 让聚合自己落定（计数口径仍以 paintGroupRing 为准）。
+          // 圆环口径对账（QA 230，QA 242 补 cancelled）：成员终态
+          // 缺失时组环会永停在「校验中」转圈——按组结果把未落定
+          // 成员补齐再重绘，让聚合自己落定（计数口径仍以
+          // paintGroupRing 为准）。取消的起因（本机/对端）从消息
+          // 状态还原不出来，对账补账一律按本机口径 cancelled，
+          // 精确起因以 transfer_state 事件为准。
           const gb = grow.querySelector(".bubble");
           if (gb) {
             const gp = groupProg(e.payload.id);
-            const fill = e.payload.status === "delivered" ? "done" : "failed";
+            const fill = e.payload.status === "delivered" ? "done" : (e.payload.status === "cancelled" ? "cancelled" : "failed");
             let touched = false;
             const mids = new Set([...gp.states.keys(), ...gp.members.keys()]);
             for (const mid2 of mids) {
@@ -5097,6 +5115,20 @@ async function wireEvents() {
               if (!s || !TRANSFER_TERMINAL.includes(s)) { gp.states.set(mid2, fill); touched = true; }
             }
             if (touched) paintGroupRing(gb, e.payload.id, false);
+          }
+        }
+        // 单文件（QA 233）：单文件圆环的终态只靠 transfer_state 一条
+        // 事件落定，发送中进度事件挤爆事件通道时终态会被丢，环永停
+        // 「校验中」转圈（消息却已显示已送达）——图组对账没覆盖单
+        // 文件，这里同理补上：消息状态是最终口径，传输账未落终态时
+        // 按消息结果补账落环。
+        if (grow && grow.dataset.kind === "file") {
+          const rec = transferRecordOf(e.payload.id);
+          if (!rec || !TRANSFER_TERMINAL.includes(rec.state)) {
+            const fill = e.payload.status === "delivered" ? "done" : (e.payload.status === "cancelled" ? "cancelled" : "failed");
+            const rec2 = noteTransferState(state.transferMap[e.payload.id] || "", fill, e.payload.id);
+            const gb = grow.querySelector(".bubble");
+            if (gb) paintTransferState(gb, rec2, false);
           }
         }
       }
@@ -5774,6 +5806,39 @@ function fileExt(name) {
   const i = s.lastIndexOf(".");
   return i >= 0 ? s.slice(i + 1).toLowerCase() : "";
 }
+
+/** 文件类型图标（QA 238，用户提议）：常用类型给彩色标牌（扩展名
+ * 缩写），其余回退通用文件图标。表项为 [配色类, 标牌文字]。 */
+const FILE_TYPE_ICONS = {
+  pdf: ["pdf", "PDF"],
+  xls: ["xls", "XLS"], xlsx: ["xls", "XLSX"], csv: ["xls", "CSV"],
+  doc: ["doc", "DOC"], docx: ["doc", "DOCX"],
+  ppt: ["ppt", "PPT"], pptx: ["ppt", "PPTX"],
+  zip: ["zip", "ZIP"], rar: ["zip", "RAR"], "7z": ["zip", "7Z"], tar: ["zip", "TAR"], gz: ["zip", "GZ"],
+  png: ["img", "PNG"], jpg: ["img", "JPG"], jpeg: ["img", "JPG"], gif: ["img", "GIF"], webp: ["img", "WEBP"], bmp: ["img", "BMP"], svg: ["img", "SVG"],
+  mp3: ["aud", "MP3"], wav: ["aud", "WAV"], flac: ["aud", "FLAC"], m4a: ["aud", "M4A"], ogg: ["aud", "OGG"],
+  mp4: ["vid", "MP4"], mov: ["vid", "MOV"], mkv: ["vid", "MKV"], avi: ["vid", "AVI"], webm: ["vid", "WEBM"],
+  exe: ["bin", "EXE"], msi: ["bin", "MSI"], dmg: ["bin", "DMG"], deb: ["bin", "DEB"], rpm: ["bin", "RPM"],
+  txt: ["txt", "TXT"], md: ["txt", "MD"], log: ["txt", "LOG"],
+};
+function fileTypeIcon(name) {
+  const t = FILE_TYPE_ICONS[fileExt(name)];
+  return t ? { cls: t[0], label: t[1] } : null;
+}
+
+/** 文件名分段（QA 238，用户定版）：茎部过长时省略、后缀永远完整
+ * 显示，卡片宽高都不许被长名撑开；两段 textContent 拼起来仍是
+ * 全名（状态机按全名取后缀不受影响），悬浮 title 看全名。 */
+function fileNameHtml(name) {
+  const s = String(name || "");
+  const i = s.lastIndexOf(".");
+  // 后缀（含点）不超过 11 字符才分段保全；再长的后缀（极罕见）
+  // 整名走茎部省略，悬停 title 仍可看全名
+  if (i > 0 && s.length - i <= 11) {
+    return `<span class="fn-stem">${esc(s.slice(0, i))}</span><span class="fn-ext">${esc(s.slice(i))}</span>`;
+  }
+  return `<span class="fn-stem">${esc(s)}</span>`;
+}
 function isImageExt(e) { return IMAGE_EXTS.includes(e); }
 
 // ---------- asset 协议直读（图片/媒体） ----------
@@ -5817,20 +5882,22 @@ function buildGroupBubble(bubble, m, row) {
   // v2.6.6 #18③：图组行间距与普通消息拉齐（.img-row 的 6px 是给
   // 连续单图收紧用的，图组是独立消息、不跟着收）
   if (row) row.classList.add("group-row");
-  const items = parseManifest(m.body);
+  let items = parseManifest(m.body);
   registerGroupMembers(m);
+  bubble._gitems = items;
   bubble._gcount = items.length;
   // v1.0.7：按清单预置每成员字节记账（0/该张大小）——总进度分母
   // 从第一张起就是全组总字节，不再随成员逐个到达而跳变（后端
   // 首成员要约已带全组清单，清单本身就是全的）。
-  {
+  const seedMembers = () => {
     const gpSeed = groupProg(m.id);
     for (const it of items) {
       if (!gpSeed.members.has(it.msg_id)) {
         gpSeed.members.set(it.msg_id, { received: 0, total: it.size || 0 });
       }
     }
-  }
+  };
+  seedMembers();
   bubble.innerHTML = `
     <div class="gstack">
       <img class="gstack-card c2" alt="" draggable="false">
@@ -5881,6 +5948,7 @@ function buildGroupBubble(bubble, m, row) {
     noteMemberSize(bubble._gidx, coverImg.naturalWidth, coverImg.naturalHeight));
   const showCard = async () => {
     const files = await groupFilesOf(m.id);
+    bubble._gfiles = files; // QA 235：翻页门控按这份清单判「收到没」
     if (!items.length) return;
     // #1 身后两层用其他照片的真实缩略图（卡牌叠放感）：c1 是第 2 张、
     // c2 是第 3 张（没有就隐藏该层）；只在文件清单变化时重设一次。
@@ -5934,10 +6002,35 @@ function buildGroupBubble(bubble, m, row) {
     ph.querySelector(".gstack-ph-name").textContent = items[i] ? items[i].name : "";
   };
   bubble._showGroupCard = showCard;
+  // QA 234：接收端清单逐张长大时原地刷新——旧版整行重建（新 DOM、
+  // 新 img 重新解码、定框尺寸从头收集）每到一张就全组闪一下；这里
+  // 只换清单、补记账、刷卡面，元素与已收集的成员尺寸都留着。
+  bubble._grefresh = (m2) => {
+    items = parseManifest(m2.body);
+    bubble._gitems = items;
+    bubble._gcount = items.length;
+    seedMembers();
+    bubble.querySelectorAll(".gstack-nav").forEach((el) =>
+      el.classList.toggle("hidden", items.length < 2));
+    const countEl = bubble.querySelector(".gstack-count");
+    if (countEl) countEl.title = `共 ${items.length} 张`;
+    showCard();
+  };
   showCard();
   const step = (d) => {
     if (items.length < 2) return;
-    bubble._gidx = (bubble._gidx + d + items.length) % items.length;
+    const target = (bubble._gidx + d + items.length) % items.length;
+    // QA 235：还没接收完的张不让翻过去（接收端文件尚未落盘，翻过去
+    // 只有占位卡）——停在当前张并给提示；发送端本地文件都在、已全
+    // 部接收完的组不受影响，照常翻页与回绕。
+    const files = bubble._gfiles;
+    const f = files && files[target];
+    if (files && !(f && f.exists)) {
+      const got = files.filter((x) => x && x.exists).length;
+      showToast(`图片接收中（${got}/${items.length}），接收完成后可查看`);
+      return;
+    }
+    bubble._gidx = target;
     showCard();
   };
   bubble.querySelector(".gstack-nav.prev").addEventListener("click", (e) => { e.stopPropagation(); step(-1); });
@@ -5967,6 +6060,8 @@ function buildGroupBubble(bubble, m, row) {
   if (bubble._txRing) bubble._txRing.addEventListener("click", async () => {
     const mode = bubble._txRing.dataset.mode;
     if (mode === "failed") {
+      // QA 240：接收侧点失败环给明确提示，不许装死（QA 239 补）
+      if (m.sender !== "me") { showToast("这是对方发送的图片组，无法重发，请让对方重新发送"); return; }
       if (await showConfirm(`重新发送整组 ${items.length} 张图片？`, "重发整组")) await doResend();
       return;
     }
@@ -6036,25 +6131,37 @@ function paintGroupRing(b, gid, replay) {
   // 总数以组内成员数为准（_gcount 为构建时定值；回退取 states 数，
   // 两者取大防个别成员只有进度没状态时被当不存在、提前误判落定）
   const total = Math.max(b._gcount || 0, gp.states.size);
-  let done = 0, failed = 0, vfailed = 0, cancelled = 0, verifying = 0;
+  let done = 0, failed = 0, vfailed = 0, cancelled = 0, peerCancelled = 0, verifying = 0;
   for (const s of gp.states.values()) {
     if (s === "done") done++;
     else if (s === "verify_failed") { failed++; vfailed++; }
     else if (s === "failed" || s === "save_failed") failed++;
     else if (s === "cancelled") cancelled++;
+    else if (s === "peer_cancelled") { cancelled++; peerCancelled++; }
     else if (s === "verifying") verifying++;
   }
   const settled = done + failed + cancelled;
   if (total > 0 && settled >= total) {
     if (failed > 0) {
       paintTxRing(b, "failed");
-      paintTxNote(b, vfailed > 0 ? "有图片校验失败，文件不完整" : "有图片传输失败", true);
+      paintTxNote(b, vfailed > 0 ? "有图片校验失败，文件不完整" : (txMine(b) ? "有图片传输失败" : "有图片接收失败"), true);
     } else if (done === total) {
       completeTxRing(b, replay);
       paintTxNote(b, "", false);
     } else {
       hideTxRing(b);
-      paintTxNote(b, `已完成 ${done} / ${total} 张，其余已取消`, true);
+      // QA 240：整组取消文案按起因与侧给精确说法
+      let ctext;
+      if (peerCancelled > 0) {
+        ctext = txMine(b)
+          ? (done > 0 ? `对方已取消接收，已发送 ${done} / ${total} 张` : "对方已取消接收")
+          : (done > 0 ? `对方已取消发送，已接收 ${done} / ${total} 张` : "对方已取消发送");
+      } else if (!txMine(b)) {
+        ctext = done > 0 ? `已取消接收，已接收 ${done} / ${total} 张` : "已取消接收";
+      } else {
+        ctext = done > 0 ? `已完成 ${done} / ${total} 张，其余已取消` : "已取消";
+      }
+      paintTxNote(b, ctext, true);
     }
     return;
   }
@@ -6124,8 +6231,9 @@ function openGroupMenu(m, x, y) {
  * 内置），其余与文件不存在时维持原文件菜单。 */
 /** #1/#14 单张图片气泡（v2.6.2 定稿）：气泡即图片本体——透明底、
  * 零内边距、圆角 18、按原宽高比定尺寸（最大 320）；状态（发送中/
- * 校验中）用贴下沿的 4px 进度细条 + 图角小胶囊呈现，绝不撑高；
- * 校验失败时照片不展示，只给紧凑失败卡（文件名+失败+重试）。
+ * 校验中）与文件气泡统一走气泡外圆环（QA 237 用户定版，旧贴下沿
+ * 4px 细条 + 图角小胶囊已废除）；校验失败时照片不展示，只给紧凑
+ * 失败卡（文件名+失败+重试）。
  * 未落盘（接收中/未验）不出预览，保持文件卡原样等传输事件补挂。 */
 async function attachImagePhoto(bubble, messageId) {
   if (bubble.dataset.photoDone) return;
@@ -6140,14 +6248,12 @@ async function attachImagePhoto(bubble, messageId) {
   if (row) row.classList.add("img-row");
   const inner = bubble.querySelector(".file-card-inner");
   if (inner) inner.classList.add("hidden");
-  // #8：气泡变图片本体后圆环退场（进度走贴底细条+胶囊，定版设计）；
-  // 重试按钮留在气泡外小字行，失败时由 paintTransferState 亮出
-  hideTxRing(bubble);
+  // QA 237：气泡变图片本体后圆环不退场——单张图片进度与文件统一
+  // 走气泡外圆环；重试按钮留在气泡外小字行，失败时由
+  // paintTransferState 亮出
   const wrap = document.createElement("div");
   wrap.className = "img-wrap";
   wrap.innerHTML = `<img class="img-photo" alt="" draggable="false">
-    <div class="img-strip hidden"><div></div></div>
-    <span class="img-cap hidden"></span>
     <div class="img-fail hidden"><span class="img-fail-name"></span><span class="img-fail-text">校验失败，文件不完整</span></div>`;
   bubble.insertBefore(wrap, bubble.firstChild);
   bubble._imgWrap = wrap;

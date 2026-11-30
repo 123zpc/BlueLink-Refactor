@@ -682,7 +682,11 @@ enum TransferRun {
         used_compression: bool,
         started: std::time::Instant,
     },
-    Cancelled,
+    Cancelled {
+        /// 取消起因：true = 对端取消（QA 240 起因随返回值传递，
+        /// 不再经全局集合中转，避免单文件路径无人消费而残留）
+        peer: bool,
+    },
 }
 
 /// 已备好的待发文件（消息已落库上屏、尚未开传）：prepare_file_send
@@ -1565,6 +1569,10 @@ pub struct Node {
     outbound_gen: std::sync::atomic::AtomicU64,
     /// 被用户取消的发送中传输 ID（发送循环逐片检查）。
     cancelled: Mutex<HashSet<String>>,
+    /// 取消起因是对端（QA 240）：FileCancel 帧到达时除 cancelled 集
+    /// 外另记一份，发送循环收尾据此把终态发成 peer_cancelled 并把
+    /// 消息落 Cancelled——界面要分清「我取消的」与「对方取消的」。
+    peer_cancelled: Mutex<HashSet<String>>,
     /// 正在发送中的传输（transfer_id → msg_id）：run_file_transfer
     /// 入口登记、退出注销（RAII 守卫）。心跳判死的 busy 守卫要查它
     /// ——v1.0.6 只查接收侧三本账，本机作为发送方灌片时三本账全空，
@@ -1728,6 +1736,7 @@ impl Node {
             glare_yield_gen: Mutex::new(None),
             outbound_gen: std::sync::atomic::AtomicU64::new(0),
             cancelled: Mutex::new(HashSet::new()),
+            peer_cancelled: Mutex::new(HashSet::new()),
             send_active: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancelled_groups: Mutex::new(HashSet::new()),
             clip_peer_on: AtomicBool::new(false),
@@ -2322,6 +2331,7 @@ impl Node {
                 msg_id: mid.clone(),
             });
             self.cancelled.lock().await.remove(tid);
+            self.peer_cancelled.lock().await.remove(tid);
         }
         {
             let mut w = self.accept_waiters.lock().await;
@@ -2353,6 +2363,7 @@ impl Node {
                 msg_id: mid.clone(),
             });
             self.cancelled.lock().await.remove(tid);
+            self.peer_cancelled.lock().await.remove(tid);
             if let Some(g) = gid {
                 if !group_ids.contains(g) {
                     group_ids.push(g.clone());
@@ -2395,7 +2406,9 @@ impl Node {
         let Ok(Some(m)) = self.storage.get_message(group_id) else {
             return;
         };
-        if m.status == MessageStatus::Failed {
+        // 已落定（失败/已取消）的组不动：取消过的组不许被断开结算
+        // 改判失败（QA 239）
+        if m.status == MessageStatus::Failed || m.status == MessageStatus::Cancelled {
             return;
         }
         let items = parse_group_manifest(&m.body);
@@ -2840,30 +2853,47 @@ impl Node {
             Frame::Control(Control::FileCancel { transfer_id }) => {
                 // 若本机正在发送这条传输：置取消标记，发送循环下一片即停
                 self.cancelled.lock().await.insert(transfer_id.clone());
+                // QA 240：另记起因是对端，发送循环收尾据此发
+                // peer_cancelled（本机取消只进 cancelled 集）
+                self.peer_cancelled.lock().await.insert(transfer_id.clone());
                 // 对方取消了发送：清掉接收中的半成品（.part 与内存状态）
                 let mut cancel_msg_id = String::new();
                 let mut cancel_group_id: Option<String> = None;
                 if let Some(st) = self.recv_files.lock().await.remove(&transfer_id) {
                     cancel_msg_id = st.msg_id.clone();
                     cancel_group_id = st.group_id.clone();
-                    let _ = std::fs::remove_file(&st.part_path);
+                    // QA 241：取消也保留半成品——最新区间落账、
+                    // .part 留盘，对方重发同一文件时直接续传（与
+                    // 断线/失败同口径，用户裁定）
+                    let _ = self.storage.save_transfer(
+                        &transfer_id,
+                        "",
+                        "in",
+                        "",
+                        st.total,
+                        &st.ranges,
+                        "receiving",
+                    );
+                    // QA 239：接收侧被对端取消不是「发送失败」——落
+                    // Cancelled，前端不渲染失败标与重发入口
                     let _ = self
                         .storage
-                        .update_message_status(&st.msg_id, MessageStatus::Failed);
+                        .update_message_status(&st.msg_id, MessageStatus::Cancelled);
                     self.emit(Event::MessageStatus {
                         id: st.msg_id.clone(),
-                        status: MessageStatus::Failed,
+                        status: MessageStatus::Cancelled,
                     });
                 }
                 self.emit(Event::TransferState {
                     transfer_id,
-                    state: "cancelled".into(),
+                    state: "peer_cancelled".into(),
                     msg_id: cancel_msg_id.clone(),
                 });
                 // 组级联（v1.0.7）：组取消在界面上只有「整组取消」
                 // 一种语义，对端取消任一在飞成员即整组收尾——其余
-                // 成员逐个落 cancelled、后续要约按组标记秒拒、组
-                // 消息标 Failed，不再留半路圆环。
+                // 成员逐个落 peer_cancelled（QA 240：起因是对端）、
+                // 后续要约按组标记秒拒、组消息落 Cancelled，不再
+                // 留半路圆环。
                 if let Some(gid) = cancel_group_id {
                     self.cancelled_groups.lock().await.insert(gid.clone());
                     if let Ok(Some(gm)) = self.storage.get_message(&gid) {
@@ -2872,17 +2902,17 @@ impl Node {
                             if it.msg_id != cancel_msg_id && !self.group_member_done(&it) {
                                 self.emit(Event::TransferState {
                                     transfer_id: String::new(),
-                                    state: "cancelled".into(),
+                                    state: "peer_cancelled".into(),
                                     msg_id: it.msg_id.clone(),
                                 });
                             }
                         }
                         let _ = self
                             .storage
-                            .update_message_status(&gid, MessageStatus::Failed);
+                            .update_message_status(&gid, MessageStatus::Cancelled);
                         self.emit(Event::MessageStatus {
                             id: gid,
-                            status: MessageStatus::Failed,
+                            status: MessageStatus::Cancelled,
                         });
                     }
                 }
@@ -3040,30 +3070,44 @@ impl Node {
         self.cancelled.lock().await.remove(transfer_id)
     }
 
-    /// 取消收尾：消息标失败、通知前端传输已取消。
-    async fn finish_cancelled(&self, transfer_id: &str, msg_id: &str) {
+    /// 取消收尾（QA 240）：消息落 Cancelled（取消不是发送失败），
+    /// 终态按起因分流——对端取消发 peer_cancelled、本机取消发
+    /// cancelled，前端据此给两侧各自精确的文案。返回起因（true =
+    /// 对端取消）供组发送循环统计组终态（v1.0.8 评审改：起因随
+    /// 返回值传递，不再经全局集合中转——单文件路径无人消费集合，
+    /// 条目会永久残留）。
+    async fn finish_cancelled(&self, transfer_id: &str, msg_id: &str) -> bool {
+        let peer = self.peer_cancelled.lock().await.remove(transfer_id);
         let _ = self
             .storage
-            .update_message_status(msg_id, MessageStatus::Failed);
+            .update_message_status(msg_id, MessageStatus::Cancelled);
         self.emit(Event::MessageStatus {
             id: msg_id.to_string(),
-            status: MessageStatus::Failed,
+            status: MessageStatus::Cancelled,
         });
         self.emit(Event::TransferState {
             transfer_id: transfer_id.to_string(),
-            state: "cancelled".into(),
+            state: if peer {
+                "peer_cancelled".into()
+            } else {
+                "cancelled".into()
+            },
             msg_id: msg_id.to_string(),
         });
+        peer
     }
 
     /// 取消一条进行中的传输（本机发送或接收都可发起）：置标记并通知对方。
     /// 取消一条传输（v1.0.7 重做）。分三种情形：
     /// ① 发送在飞：置取消标记（发送循环逐片/逐段消费）+ 通知对端；
-    /// ② 接收在飞：当场摘账删半成品并发终态（旧实现只置标记，而
-    ///    接收侧根本没人消费这个标记，取消形同无效），并通知对端停发；
+    /// ② 接收在飞：当场摘账并发终态（旧实现只置标记，而接收侧
+    ///    根本没人消费这个标记，取消形同无效），并通知对端停发；
+    ///    半成品保留待续传（QA 241）；
     /// ③ 两边都不在飞（已结束/断开后的幽灵传输）：直接发 cancelled
     ///    终态让界面落定，且**不**往取消集留标记——传输 ID 由
-    ///    「文件哈希+消息 ID」派生，同 ID 重发会被残留标记误杀。
+    ///    「文件哈希+对端设备 ID」派生（与消息 ID 无关：重发换新
+    ///    消息仍是同一传输、能对上续传账），同 ID 重发会被残留
+    ///    标记误杀。
     /// msg_id 是前端已知的事件回指 ID，情形③靠它把终态送回气泡。
     pub async fn cancel_transfer(&self, transfer_id: &str, msg_id: &str) {
         let sending = self
@@ -3071,7 +3115,7 @@ impl Node {
             .lock()
             .map(|m| m.contains_key(transfer_id))
             .unwrap_or(false);
-        // 先摘账再做 IO（评审 #3）：删半成品与写库都是同步阻塞，
+        // 先摘账再做 IO（评审 #3）：区间落账等写库是同步阻塞，
         // 绝不在 recv_files 锁内做——接收循环逐片等这把锁，锁内
         // IO 会把收片与心跳回帧一起卡住。
         let recv_taken = {
@@ -3079,15 +3123,26 @@ impl Node {
             map.remove(transfer_id)
         };
         let receiving = if let Some(st) = recv_taken {
-            let _ = std::fs::remove_file(&st.part_path);
-            // 与对端 FileCancel 的处理对齐：文件消息落 Failed
-            //（组员的 msg_id 不是消息行，更新自然无行受影响）
+            // QA 241：取消接收也保留半成品（最新区间落账、.part
+            // 留盘），对方重发同一文件时直接续传
+            let _ = self.storage.save_transfer(
+                transfer_id,
+                "",
+                "in",
+                "",
+                st.total,
+                &st.ranges,
+                "receiving",
+            );
+            // 与对端 FileCancel 的处理对齐：接收侧取消落 Cancelled
+            //（QA 239，不是发送失败；组员的 msg_id 不是消息行，
+            // 更新自然无行受影响）
             let _ = self
                 .storage
-                .update_message_status(&st.msg_id, MessageStatus::Failed);
+                .update_message_status(&st.msg_id, MessageStatus::Cancelled);
             self.emit(Event::MessageStatus {
                 id: st.msg_id.clone(),
-                status: MessageStatus::Failed,
+                status: MessageStatus::Cancelled,
             });
             self.emit(Event::TransferState {
                 transfer_id: transfer_id.to_string(),
@@ -3125,8 +3180,9 @@ impl Node {
     /// 现在：登记组级停发标记（发送端组循环逐成员检查、接收端要约
     /// 入口据此秒拒后续成员）→ 逐个取消在飞成员 → 未到达/未启动的
     /// 成员逐个补 cancelled 终态 → 组消息落定。
-    /// 本机是发送端时组状态由组循环收尾统一标 Failed；本机是接收
-    /// 端时这里直接标 Failed 并删掉在飞成员的半成品。
+    /// 本机是发送端时组状态由组循环收尾（全员取消落 Cancelled、
+    /// 含真失败才 Failed，QA 240）；本机是接收端时这里直接落
+    /// Cancelled，在飞成员的半成品保留待续传（QA 241）。
     pub async fn cancel_group(&self, group_id: &str) {
         let Ok(Some(m)) = self.storage.get_message(group_id) else {
             return;
@@ -3143,7 +3199,7 @@ impl Node {
             .insert(group_id.to_string());
         let items = parse_group_manifest(&m.body);
         let member_ids: Vec<String> = items.iter().map(|it| it.msg_id.clone()).collect();
-        // 在飞成员逐个真取消（发送侧置标记+通知；接收侧摘账删半成品）
+        // 在飞成员逐个真取消（发送侧置标记+通知；接收侧摘账保留半成品）
         let active: Vec<(String, String)> = self
             .send_active
             .lock()
@@ -3190,10 +3246,10 @@ impl Node {
         if m.sender == Sender::Peer {
             let _ = self
                 .storage
-                .update_message_status(group_id, MessageStatus::Failed);
+                .update_message_status(group_id, MessageStatus::Cancelled);
             self.emit(Event::MessageStatus {
                 id: group_id.to_string(),
-                status: MessageStatus::Failed,
+                status: MessageStatus::Cancelled,
             });
         }
     }
@@ -3205,6 +3261,12 @@ impl Node {
             .storage
             .get_message(message_id)?
             .ok_or_else(|| ServiceError::Other("消息不存在".into()))?;
+        // QA 239：重发只对本机发出的消息成立——接收侧消息一旦被重发
+        // 会把对方发来的文件/文本原样发回去（真机实锤），后端必须
+        // 拦死，不能只靠前端藏按钮。
+        if m.sender != Sender::Me {
+            return Err(ServiceError::Other("只能重发自己发送的消息".into()));
+        }
         match m.kind {
             MessageKind::Text => {
                 let session = self.session().await?;
@@ -4275,7 +4337,7 @@ impl Node {
         let (name, size, transfer_id, msg_id) =
             (&prep.name, prep.size, &prep.transfer_id, &prep.msg_id);
         match run {
-            TransferRun::Cancelled => {}
+            TransferRun::Cancelled { .. } => {}
             TransferRun::Done {
                 ok,
                 save_failed,
@@ -4346,6 +4408,12 @@ impl Node {
         update_pkg: bool,
         gate: Option<Arc<FetchGate>>,
     ) -> Result<TransferRun, ServiceError> {
+        // v1.0.8 评审：清掉上一轮同 ID 传输残留的对端取消起因——
+        // 本轮要约尚未发出，先于本轮到达的起因标记只可能属于上一
+        // 轮（已结束/从未开跑的传输被对端取消时无人消费该标记）。
+        // 开跑前被取消的组/批量成员走不到这里：队列检查已直接
+        // finish_cancelled 收尾。
+        self.peer_cancelled.lock().await.remove(&transfer_id);
         if let Ok(mut m) = self.send_active.lock() {
             m.insert(transfer_id.clone(), msg_id.clone());
         }
@@ -4406,8 +4474,8 @@ impl Node {
             .map_err(|_| ServiceError::Other("等待对方接收确认超时".into()))?
             .map_err(|_| ServiceError::Other("对方接收通道已关闭".into()))?;
         if self.take_cancelled(&transfer_id).await {
-            self.finish_cancelled(&transfer_id, &msg_id).await;
-            return Ok(TransferRun::Cancelled);
+            let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+            return Ok(TransferRun::Cancelled { peer });
         }
         let missing = missing_ranges(&received, size);
         self.emit(Event::TransferProgress {
@@ -4491,8 +4559,8 @@ impl Node {
             file.seek(SeekFrom::Start(start))?;
             while offset < end {
                 if self.take_cancelled(&transfer_id).await {
-                    self.finish_cancelled(&transfer_id, &msg_id).await;
-                    return Ok(TransferRun::Cancelled);
+                    let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                    return Ok(TransferRun::Cancelled { peer });
                 }
                 let want = ((end - offset) as usize).min(CHUNK_SIZE);
                 if let Some(g) = &gate {
@@ -4718,12 +4786,15 @@ impl Node {
             })
             .collect();
         let mut failed = 0u32;
+        let mut self_cancels = 0u32;
+        let mut peer_cancels = 0u32;
         let mut rest = prepared.into_iter().enumerate().peekable();
         while let Some((i, (path, name, size, sha, transfer_id, member_msg_id))) = rest.next() {
             // 组级取消（v1.0.7）：整组取消时剩余成员逐个补 cancelled
             // 终态并停发，不再「只停一张、其余照发」。
             if self.cancelled_groups.lock().await.contains(&group_id) {
                 failed += 1;
+                self_cancels += 1;
                 self.emit(Event::TransferState {
                     transfer_id: transfer_id.clone(),
                     state: "cancelled".into(),
@@ -4731,6 +4802,7 @@ impl Node {
                 });
                 for (_, (_, _, _, _, rest_tid, rest_mid)) in rest.by_ref() {
                     failed += 1;
+                    self_cancels += 1;
                     self.emit(Event::TransferState {
                         transfer_id: rest_tid,
                         state: "cancelled".into(),
@@ -4785,9 +4857,16 @@ impl Node {
                         msg_id: mid_done,
                     });
                 }
-                Ok(TransferRun::Cancelled) => {
-                    // 取消终态已由 finish_cancelled 发过，只计数
+                Ok(TransferRun::Cancelled { peer }) => {
+                    // 取消终态已由 finish_cancelled 发过，这里只按
+                    // 起因计数（QA 240：组消息终态要分清取消与失败；
+                    // 起因由返回值直接给出，v1.0.8 评审改）
                     failed += 1;
+                    if peer {
+                        peer_cancels += 1;
+                    } else {
+                        self_cancels += 1;
+                    }
                 }
                 Err(e) => {
                     failed += 1;
@@ -4808,8 +4887,12 @@ impl Node {
         }
         // 组级取消标记用完即清（组 ID 全局唯一，不会误伤别的组）
         self.cancelled_groups.lock().await.remove(&group_id);
+        // QA 240：全员都是取消（无一真失败）时组消息落 Cancelled，
+        // 不冒充发送失败；含真失败才落 Failed
         let status = if failed == 0 {
             MessageStatus::Delivered
+        } else if self_cancels + peer_cancels == failed {
+            MessageStatus::Cancelled
         } else {
             MessageStatus::Failed
         };

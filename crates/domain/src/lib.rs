@@ -172,6 +172,9 @@ pub enum MessageStatus {
     Delivered,
     Received,
     Failed,
+    /// 传输被取消（接收侧消息专用）：取消不是发送失败，界面不许
+    /// 渲染「发送失败」与重发入口（QA 239）。
+    Cancelled,
 }
 
 /// 一条消息。定位链路只认 `id`，标签/收藏/搜索结果都回指到它。

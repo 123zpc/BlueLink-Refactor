@@ -72,6 +72,7 @@ fn status_str(s: MessageStatus) -> &'static str {
         MessageStatus::Delivered => "delivered",
         MessageStatus::Received => "received",
         MessageStatus::Failed => "failed",
+        MessageStatus::Cancelled => "cancelled",
     }
 }
 
@@ -1062,6 +1063,7 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
             "sent" => MessageStatus::Sent,
             "delivered" => MessageStatus::Delivered,
             "failed" => MessageStatus::Failed,
+            "cancelled" => MessageStatus::Cancelled,
             _ => MessageStatus::Received,
         },
         created_at: r.get(9)?,

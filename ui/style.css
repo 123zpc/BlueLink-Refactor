@@ -350,13 +350,28 @@ section { display: flex; flex-direction: column; height: 100%; }
 .bubble { padding: 9px 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bubble-peer);
   white-space: pre-wrap; word-break: break-word; font-size: 14px; }
 .msg-row.me .bubble { background: var(--bubble-me); border-color: var(--bubble-me); color: #fff; }
-.bubble.file-card { min-width: 230px; }
+.bubble.file-card { min-width: 230px; max-width: 340px; }
 .file-card-inner { display: flex; gap: 10px; align-items: center; }
 .file-ico { width: 36px; height: 36px; border-radius: 8px; background: var(--accent-soft); color: var(--accent);
   display: flex; align-items: center; justify-content: center; flex: none; }
 .msg-row.me .file-ico { background: rgba(255, 255, 255, 0.18); color: #fff; }
 .file-main { display: flex; flex-direction: column; min-width: 0; }
-.file-name { font-size: 13.5px; font-weight: 500; word-break: break-all; }
+/* QA 238：文件名一行显示——茎部省略、后缀完整，宽高都不被撑开 */
+.file-name { font-size: 13.5px; font-weight: 500; display: flex; min-width: 0; white-space: nowrap; }
+.fn-stem { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.fn-ext { flex: none; }
+/* QA 238：文件类型标牌配色（后缀缩写小字） */
+.fi-label { font-size: 9px; font-weight: 700; letter-spacing: 0.02em; }
+.bubble.file-card .file-ico.fi-pdf { background: rgba(192, 57, 43, 0.13); color: #c0392b; }
+.bubble.file-card .file-ico.fi-xls { background: rgba(30, 132, 73, 0.13); color: #1e8449; }
+.bubble.file-card .file-ico.fi-doc { background: rgba(36, 97, 174, 0.13); color: #2461ae; }
+.bubble.file-card .file-ico.fi-ppt { background: rgba(202, 102, 26, 0.14); color: #ca661a; }
+.bubble.file-card .file-ico.fi-zip { background: rgba(113, 88, 193, 0.14); color: #7158c1; }
+.bubble.file-card .file-ico.fi-img { background: rgba(13, 148, 136, 0.13); color: #0d9488; }
+.bubble.file-card .file-ico.fi-aud { background: rgba(197, 48, 119, 0.12); color: #c53079; }
+.bubble.file-card .file-ico.fi-vid { background: rgba(79, 70, 229, 0.12); color: #4f46e5; }
+.bubble.file-card .file-ico.fi-bin { background: rgba(71, 85, 105, 0.14); color: #475569; }
+.bubble.file-card .file-ico.fi-txt { background: rgba(110, 118, 129, 0.14); color: #6e7681; }
 .file-meta { font-size: 11.5px; color: var(--muted); }
 .msg-row.me .file-meta { color: rgba(255, 255, 255, 0.75); }
 .msg-meta { font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; gap: 6px; align-items: center; }
@@ -1131,16 +1146,6 @@ section { display: flex; flex-direction: column; height: 100%; }
   border-radius: 18px; border: 1px solid var(--border); box-sizing: border-box;
   box-shadow: 0 1px 5px rgba(0, 0, 0, 0.16); background: var(--panel-2); cursor: pointer; }
 .img-wrap.img-broken .img-photo { opacity: 0.35; }
-/* 状态细条：贴下沿 4px，绝不撑高 */
-.img-strip { position: absolute; left: 0; right: 0; bottom: 0; height: 4px;
-  background: rgba(10, 10, 12, 0.28); z-index: 3; }
-.img-strip > div { height: 100%; width: 0; background: var(--accent); transition: width 0.15s linear; }
-.img-strip.hidden { display: none; }
-/* 状态胶囊：图角小胶囊（发送中/接收中/校验中/已取消） */
-.img-cap { position: absolute; right: 8px; bottom: 10px; z-index: 3;
-  background: rgba(15, 15, 16, 0.55); color: #fff; font-size: 11px; line-height: 1.5;
-  padding: 1px 8px; border-radius: 999px; pointer-events: none; }
-.img-cap.hidden { display: none; }
 /* 失败态：紧凑卡（缩回小尺寸，文件名 + 失败原因 + 重试） */
 .img-wrap:has(.img-fail:not(.hidden)) { width: 232px !important; height: 62px !important; }
 .img-fail { position: absolute; inset: 0; z-index: 4; display: flex; flex-direction: column;
