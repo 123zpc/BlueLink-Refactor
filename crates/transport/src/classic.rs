@@ -262,6 +262,22 @@ mod imp {
         Ok((find, radio))
     }
 
+    /// 适配器此刻是否还在系统里（实时探活，v1.0.7）：每次都重新
+    /// 枚举——适配器运行中整体消失（Intel 二合一卡蓝牙一路固件挂
+    /// 死、从设备管理器整栏消失）时，启动时创建的中心端对象还
+    /// 在、静态状态会骗人，只有现查现报才如实。供界面 bt_state 用。
+    pub fn radio_present() -> bool {
+        unsafe {
+            match first_radio() {
+                Ok((find, radio)) => {
+                    close_radio(find, radio);
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
     /// 释放 first_radio 取得的句柄对。
     ///
     /// # Safety
@@ -1286,6 +1302,11 @@ mod imp {
         Err(unsupported())
     }
 
+    /// 非 Windows 恒无经典蓝牙适配器。
+    pub fn radio_present() -> bool {
+        false
+    }
+
     impl ClassicCentral {
         pub fn start_scan(&self) -> Result<(), TransportError> {
             Err(unsupported())
@@ -1330,7 +1351,8 @@ fn unsupported() -> TransportError {
 }
 
 pub use imp::{
-    classic_central, spawn_aep_probe, start_classic_server, ClassicCentral, ClassicServer,
+    classic_central, radio_present, spawn_aep_probe, start_classic_server, ClassicCentral,
+    ClassicServer,
 };
 
 #[cfg(test)]

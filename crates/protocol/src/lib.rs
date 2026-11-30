@@ -77,8 +77,18 @@ pub fn crc32(data: &[u8]) -> u32 {
     }
     c ^ 0xFFFF_FFFF
 }
-/// 文件分片大小（256 KiB）。
-pub const CHUNK_SIZE: usize = 256 * 1024;
+/// 文件分片大小（64 KiB）。v1.0.7 由 256 KiB 降到 64 KiB：出站是
+/// 单条 FIFO 队列，256 KiB 大帧会把同向的控制帧（心跳/接收确认/
+/// 反向要约）堵在后面数秒到数十秒——链路一慢，心跳回帧迟到就能
+/// 把健康连接判死，收发也互相拖累。小帧把最坏阻塞压到四分之一。
+/// 接收端按帧自带 offset/长度处理，任意分片大小都能收，与旧版本
+/// 互通不受影响（旧端 256 KiB 分片照常接收，见服务层解压上限）。
+pub const CHUNK_SIZE: usize = 64 * 1024;
+
+/// 接收端单个分片解压后的安全上限：取所有已发布版本里最大的
+/// 发送分片（256 KiB），与本机发送分片大小解耦——降发送分片
+/// 不许误伤旧版本对端的大分片。
+pub const MAX_CHUNK_PLAINTEXT: usize = 256 * 1024;
 
 /// 分片/图片帧的压缩算法标志（帧内 1 字节）：
 /// 0=无压缩，1=旧版 zlib（v2.5.2 起不再发送，收到即判旧版并干净失败），
@@ -317,6 +327,24 @@ pub struct GroupRef {
     pub group_id: String,
     pub index: u32,
     pub total: u32,
+    /// 全组清单（仅首个成员的要约携带）：接收端在第一张到达时就
+    /// 拿到全组名单与每张大小，计数与总进度从一开始就按全组口径，
+    /// 不再随成员逐个到达而跳变（v1.0.7，真机实报「传第 4 张显示
+    /// 3/4 张」）。老版本不发此字段、也不读——缺省 None 时接收端
+    /// 回退逐个成员增量拼装（旧行为）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items: Option<Vec<GroupManifestItem>>,
+}
+
+/// 组清单里的一项（线上形态）：不带 file_id——那是各端本地文件库
+/// 的 ID，对端拿到无意义，接收端按成员要约逐个回填自己的。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupManifestItem {
+    pub msg_id: String,
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+    pub idx: u32,
 }
 
 /// 文件分片帧（类型码 0x12，二进制承载）。
@@ -724,6 +752,7 @@ mod tests {
                 group_id: "g1".into(),
                 index: 2,
                 total: 5,
+                items: None,
             }),
             update_pkg: false,
         });
@@ -778,6 +807,7 @@ mod tests {
                 group_id: "g1".into(),
                 index: 0,
                 total: 4,
+                items: None,
             }),
             update_pkg: false,
         };

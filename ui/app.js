@@ -262,11 +262,15 @@ function noteTransferProgress(transfer_id, msg_id, received, total) {
 }
 /** 状态事件记账（终态以最后到达的为准）。 */
 function noteTransferState(transfer_id, tstate, msgId) {
-  let rec = state.transfers[transfer_id];
-  if (!rec) rec = state.transfers[transfer_id] = { msgId: null, received: 0, total: 0, state: null };
+  // v1.0.7：后端给「从未真正启动的传输」补终态时 transfer_id 可能
+  // 为空（组级联/断开结算的未到达成员）——按 msgId 单独记账，
+  // 绝不把空 ID 写进 transferMap 污染按 ID 的反查。
+  const key = transfer_id || (msgId ? "mid:" + msgId : "");
+  let rec = state.transfers[key];
+  if (!rec) rec = state.transfers[key] = { msgId: null, received: 0, total: 0, state: null };
   // 后端状态事件自带 msg_id（评审补强）：直接绑账，不再依赖
   // progress 事件先行到达——无进度先行的取消/失败也能落定气泡
-  if (msgId && !rec.msgId) { rec.msgId = msgId; state.transferMap[msgId] = transfer_id; }
+  if (msgId && !rec.msgId) { rec.msgId = msgId; if (transfer_id) state.transferMap[msgId] = transfer_id; }
   if (!rec.msgId) {
     const mid = Object.keys(state.transferMap).find((k) => state.transferMap[k] === transfer_id);
     if (mid) rec.msgId = mid;
@@ -283,7 +287,7 @@ function bubbleOfMsg(mid) {
   const row = document.querySelector(`[data-mid="${mid}"]`);
   return row ? row.querySelector(".bubble") : null;
 }
-const TRANSFER_TERMINAL = ["done", "cancelled", "verify_failed"];
+const TRANSFER_TERMINAL = ["done", "cancelled", "verify_failed", "failed"];
 
 // ---------- #8 传输圆环（v1.0.4，用户定版） ----------
 // 进度从气泡内搬到气泡外侧的 32px 圆环：气泡本体尺寸全程不变。
@@ -562,7 +566,7 @@ function paintTransferState(b, rec, replay) {
           if (cap) cap.classList.add("hidden");
         }, 400);
       }
-    } else if (tstate === "verify_failed") {
+    } else if (tstate === "verify_failed" || tstate === "failed") {
       if (strip) strip.classList.add("hidden");
       if (cap) cap.classList.add("hidden");
       if (photo) photo.classList.add("hidden");
@@ -594,6 +598,11 @@ function paintTransferState(b, rec, replay) {
   } else if (tstate === "verify_failed") {
     paintTxRing(b, "failed");
     paintTxNote(b, "校验失败，文件不完整", true);
+  } else if (tstate === "failed") {
+    // 通用传输失败（断开结算/对端取消组级联等，v1.0.7 后端新增
+    // 的终态口径）：与校验失败分开措辞，不冒充校验问题
+    paintTxRing(b, "failed");
+    paintTxNote(b, "传输失败", true);
   }
 }
 
@@ -642,16 +651,23 @@ function buildMessageEl(m, opts = {}) {
     };
     if (bubble._txNote) bubble._txNote._retryBtn.addEventListener("click", doResend);
     // #8 圆环点击：传输/排队/校验中 = 取消传输；失败 = 重发
+    // v1.0.7：失败态重发先确认——同一个环、同一个手势，传输中是
+    // 「取消」、失败后是「重发」，用户为停传输点下去却把整条又发
+    // 一遍的陷阱必须拆掉（真机实锤）。小字行的「重试」是带字的
+    // 明确按钮，不经确认。
     if (bubble._txRing) bubble._txRing.addEventListener("click", async () => {
       const mode = bubble._txRing.dataset.mode;
-      if (mode === "failed") { await doResend(); return; }
+      if (mode === "failed") {
+        if (await showConfirm("重新发送这个文件？", "重发")) await doResend();
+        return;
+      }
       if (mode !== "progress" && mode !== "queue" && mode !== "verify") return;
       // #2：对已终态的传输点取消 = 就地落定气泡（旧版把取消发给
       // 早已结束的传输、界面纹丝不动，用户以为取消失效）
       const rec = transferRecordOf(m.id);
       if (rec && TRANSFER_TERMINAL.includes(rec.state)) { paintTransferState(bubble, rec); return; }
       const tid = state.transferMap[m.id];
-      if (tid) await invoke("cancel_transfer", { transferId: tid });
+      if (tid) await invoke("cancel_transfer", { transferId: tid, msgId: m.id });
     });
     // #2 回放：气泡迟建（分页补页/整页重渲染）时按权威账补画
     // 进度与终态——事件比气泡先到也不丢、全部落定
@@ -1075,6 +1091,7 @@ function switchView(view) {
   if (view === "favorites") loadFavList();
   if (view === "ai") { loadAiConversations(); loadAiMessages(); loadGatewaySettings(); }
   if (view === "settings") loadSettings();
+  syncSettingsLiveTimer();
   // 置顶栏按视图各一份（⑲）：进聊天/AI 页时都刷新到本会话的置顶
   if (view === "ai" || view === "chat") refreshPinBar();
   // #21：切页后可见中的 toast 按新页面的输入框重新锚定
@@ -4253,6 +4270,34 @@ async function aiReadyOrRemind() {
 }
 
 // ---------- 设置 ----------
+// 设置页实时刷新（v1.0.7，用户实报「很多内容不实时刷新、要切页
+// 再回来才更新」）：只刷易变的只读状态与统计——网关转发统计、
+// 本地 API 状态/可用模型、剪贴板同步全量、存储统计。绝不碰 AI
+// 配置等可编辑表单：用户正打字时被事件刷掉输入比不刷新更糟。
+// 触发源：连接变化、对端剪贴板通告事件即时刷；在设置页停留期间
+// 再加 5 秒轻巡（统计类数字随收发持续变化，没有专门事件）。
+let settingsLiveInFlight = false;
+async function refreshSettingsLive() {
+  if (state.view !== "settings" || settingsLiveInFlight) return;
+  settingsLiveInFlight = true;
+  try {
+    await loadGatewaySettings();
+    await loadClipboardSync();
+    loadStorageStats();
+  } finally {
+    settingsLiveInFlight = false;
+  }
+}
+let settingsLiveTimer = null;
+function syncSettingsLiveTimer() {
+  if (state.view === "settings" && !settingsLiveTimer) {
+    settingsLiveTimer = setInterval(() => { refreshSettingsLive(); }, 5000);
+  } else if (state.view !== "settings" && settingsLiveTimer) {
+    clearInterval(settingsLiveTimer);
+    settingsLiveTimer = null;
+  }
+}
+
 async function loadSettings() {
   // 身份信息每次进设置页都刷新：下载目录等字段可能已被改动，缓存会显示旧值
   try { state.identity = await invoke("get_identity"); } catch (_) { /* 保留缓存兜底 */ }
@@ -4987,6 +5032,9 @@ async function wireEvents() {
       }
     }
     updateAiState();
+    // v1.0.7：连接一变，设置页的易变字段（剪贴板状态、网关可用
+    // 模型、本地 API 状态）立即跟上，不等用户切页重进
+    refreshSettingsLive();
   });
   await listen("message_new", (e) => {
     const m = e.payload;
@@ -5053,6 +5101,9 @@ async function wireEvents() {
     const v = e.payload || {};
     $("clip-sync-toggle").checked = !!v.local;
     $("clip-sync-status").textContent = clipStatusText(v);
+    // v1.0.7：设置页在看时全量刷一遍剪贴板区（模式/条数/快捷键
+    // 未生效标记都随连接与对端状态变）
+    if (state.view === "settings") loadClipboardSync();
   });
   // 全局快捷键触发的手动同步结果：与按钮同一套人话提示
   await listen("clipboard_manual_result", (e) => clipManualResultToast(e.payload));
@@ -5543,7 +5594,7 @@ $("update-cancel").addEventListener("click", () => {
     // 会发现上下文已易主、静默收尾；未落定的上下文直接清掉。
     relayCtx.abandoned = true;
     if (updPhase === "downloading" && relayCtx.transferId) {
-      invoke("cancel_transfer", { transferId: relayCtx.transferId }).catch(() => {});
+      invoke("cancel_transfer", { transferId: relayCtx.transferId, msgId: relayCtx.msgId || "" }).catch(() => {});
     }
     if (updPhase === "downloading") updSetStatus("已取消更新");
     if (updPhase === "found") updSetStatus("仅手动检查，不会自动联网");
@@ -5749,6 +5800,17 @@ function buildGroupBubble(bubble, m, row) {
   const items = parseManifest(m.body);
   registerGroupMembers(m);
   bubble._gcount = items.length;
+  // v1.0.7：按清单预置每成员字节记账（0/该张大小）——总进度分母
+  // 从第一张起就是全组总字节，不再随成员逐个到达而跳变（后端
+  // 首成员要约已带全组清单，清单本身就是全的）。
+  {
+    const gpSeed = groupProg(m.id);
+    for (const it of items) {
+      if (!gpSeed.members.has(it.msg_id)) {
+        gpSeed.members.set(it.msg_id, { received: 0, total: it.size || 0 });
+      }
+    }
+  }
   bubble.innerHTML = `
     <div class="gstack">
       <img class="gstack-card c2" alt="" draggable="false">
@@ -5878,10 +5940,16 @@ function buildGroupBubble(bubble, m, row) {
     } catch (err) { showToast("重发失败：" + err); }
   };
   if (bubble._txNote) bubble._txNote._retryBtn.addEventListener("click", doResend);
-  // #8 圆环点击：传输/校验中 = 取消；失败 = 重发整组
+  // #8 圆环点击：传输/校验中 = 整组取消；失败 = 重发整组
+  // v1.0.7：失败态重发先确认（同环同手势防误触，见单文件环注释）；
+  // 取消改走后端整组取消——旧版只取消第一个未终态成员、组循环
+  // 照常续发下一张，用户眼里就是「点了取消没反应」。
   if (bubble._txRing) bubble._txRing.addEventListener("click", async () => {
     const mode = bubble._txRing.dataset.mode;
-    if (mode === "failed") { await doResend(); return; }
+    if (mode === "failed") {
+      if (await showConfirm(`重新发送整组 ${items.length} 张图片？`, "重发整组")) await doResend();
+      return;
+    }
     if (mode !== "progress" && mode !== "verify" && mode !== "queue") return;
     // #2：全员已终态时点取消 = 就地落定，不再对结束的传输发取消
     const gp = state.groupProgress[m.id];
@@ -5893,10 +5961,7 @@ function buildGroupBubble(bubble, m, row) {
       updateGroupTransferState(m.id, last.msg_id, gp.states.get(last.msg_id), bubble);
       return;
     }
-    for (const it of items) {
-      const tid = state.transferMap[it.msg_id];
-      if (tid) { await invoke("cancel_transfer", { transferId: tid }); return; }
-    }
+    await invoke("cancel_group", { groupId: m.id });
   });
   // #2 回放：组气泡迟建时按 groupProgress 记账补画聚合进度与终态
   // ⑥ v1.0.2：图组同病同修——全员已终态时不画聚合进度，终态用 replay
@@ -5951,10 +6016,11 @@ function paintGroupRing(b, gid, replay) {
   // 总数以组内成员数为准（_gcount 为构建时定值；回退取 states 数，
   // 两者取大防个别成员只有进度没状态时被当不存在、提前误判落定）
   const total = Math.max(b._gcount || 0, gp.states.size);
-  let done = 0, failed = 0, cancelled = 0, verifying = 0;
+  let done = 0, failed = 0, vfailed = 0, cancelled = 0, verifying = 0;
   for (const s of gp.states.values()) {
     if (s === "done") done++;
-    else if (s === "verify_failed") failed++;
+    else if (s === "verify_failed") { failed++; vfailed++; }
+    else if (s === "failed") failed++;
     else if (s === "cancelled") cancelled++;
     else if (s === "verifying") verifying++;
   }
@@ -5962,7 +6028,7 @@ function paintGroupRing(b, gid, replay) {
   if (total > 0 && settled >= total) {
     if (failed > 0) {
       paintTxRing(b, "failed");
-      paintTxNote(b, "有图片校验失败，文件不完整", true);
+      paintTxNote(b, vfailed > 0 ? "有图片校验失败，文件不完整" : "有图片传输失败", true);
     } else if (done === total) {
       completeTxRing(b, replay);
       paintTxNote(b, "", false);

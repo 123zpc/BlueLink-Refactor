@@ -119,13 +119,19 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
     } else {
         "蓝牙已开启，但本机广播未启动".to_string()
     };
-    let classic_available = state.classic_central.is_some();
+    // v1.0.7：经典蓝牙可用性改实时探活——适配器运行中整体消失
+    // （固件挂死、设备管理器整栏不见）时启动时创建的中心端对象
+    // 还在，静态快照会假报「可用」，扫描却必然失败，用户无从判
+    // 断。现查现报；适配器不在时服务状态一并报假（没适配器就
+    // 服务不了），文案直接给处置办法。
+    let classic_available = bluelink_transport::classic::classic_supported()
+        && bluelink_transport::classic::radio_present();
     // start_classic_server 同步完成 bind/listen 才返回 Ok，server 存在即在监听
-    let classic_serving = state.classic_server.is_some();
+    let classic_serving = state.classic_server.is_some() && classic_available;
     let classic_message = if !bluelink_transport::classic::classic_supported() {
         "经典蓝牙仅支持 Windows".to_string()
     } else if !classic_available {
-        "未检测到蓝牙适配器或蓝牙未开启".to_string()
+        "经典蓝牙：未检测到蓝牙适配器。若设备管理器里也看不到蓝牙，多半是适配器掉线——请关机、断电放电后再开机（只重启往往不行）".to_string()
     } else if classic_serving {
         if state
             .classic_server
@@ -1588,8 +1594,19 @@ fn delete_message(state: State<'_, AppState>, message_id: String) -> Result<(), 
 
 // ---------- 传输控制 / 存储 / 文件 ----------
 #[tauri::command]
-async fn cancel_transfer(state: State<'_, AppState>, transfer_id: String) -> Result<(), String> {
-    state.node.cancel_transfer(&transfer_id).await;
+async fn cancel_transfer(
+    state: State<'_, AppState>,
+    transfer_id: String,
+    msg_id: String,
+) -> Result<(), String> {
+    state.node.cancel_transfer(&transfer_id, &msg_id).await;
+    Ok(())
+}
+
+/// 整组取消（v1.0.7）：图片组圆环点击走这里，全员停发并落定。
+#[tauri::command]
+async fn cancel_group(state: State<'_, AppState>, group_id: String) -> Result<(), String> {
+    state.node.cancel_group(&group_id).await;
     Ok(())
 }
 
@@ -2597,17 +2614,31 @@ fn set_window_theme(window: tauri::Window, theme: String) {
     let _ = window.set_theme(t);
 }
 
+/// 把主窗口带回前台的标准动作（v1.0.7 抽共用）：show（托盘隐藏
+/// 恢复）+ unminimize（最小化还原）+ 窗口聚焦 + WebView 控件聚焦。
+/// 旧托盘两处漏了 unminimize——窗口是最小化状态时点托盘只 show+
+/// set_focus，最小化纹丝不动，用户实报「点托盘没反应」。
+/// WebView 级聚焦走 WebView2 控制器的焦点移动：只给顶层窗口
+/// set_focus，键盘焦点未必回到页面控件——「最小化恢复后蓝边在、
+/// 打不了字」两轮只打窗口层都没根治，缺的就是这一层。
+pub(crate) fn show_main_window(app: &AppHandle) {
+    use tauri::Manager as _;
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+        let wv: &tauri::Webview<tauri::Wry> = w.as_ref();
+        let _ = wv.set_focus();
+    }
+}
+
 /// 通知被点击后的统一处理（v2.5.2）：把主窗口带回前台（托盘隐藏先恢复
 /// 显示、最小化先还原），并通知前端打开对应会话。Windows 由 WinRT 激活
 /// 回调调用（win_notify 模块）；其他平台暂无点击来源（官方通知插件在
 /// 桌面端没有点击回调）。
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn on_notification_activated(app: &AppHandle, conversation_id: &str) {
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
+    show_main_window(app);
     let _ = app.emit(
         "notification_activated",
         serde_json::json!({ "conversation_id": conversation_id }),
@@ -2860,12 +2891,7 @@ fn main() {
         // 单实例必须最先注册：第二次启动直接退出，只把已有窗口唤到前台，
         // 避免双开进程抢占经典蓝牙服务端端口（WSA 10048 的主要来源之一）。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            use tauri::Manager as _;
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.show();
-                let _ = w.unminimize();
-                let _ = w.set_focus();
-            }
+            show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -2942,16 +2968,26 @@ fn main() {
                                     "窗口恢复：从最小化/托盘恢复并获得焦点，已通知前端还焦点（window-restored）",
                                 );
                                 let _ = win2.emit("window-restored", ());
-                                // v1.0.4 复测 #3 二重保险：恢复瞬间的那次
-                                // set_focus 偶尔接不住 WebView2 的键盘焦点
-                                // （页面蓝圈在、人打不了字），隔一拍再补一
-                                // 次窗口聚焦，与前端的异步重抢错峰配合。
+                                // v1.0.7 三重保险（前两轮都没根治的焦点
+                                // 问题）：恢复后打不了字的缺口在
+                                // Windows→WebView2 控件这一层——窗口
+                                // set_focus 只聚焦顶层窗口，键盘焦点未必
+                                // 进页面控件。这里立即补一次 WebView 级
+                                // 聚焦（控制器焦点移动），再隔 150ms 补
+                                // 第二击（窗口+WebView 双打），与前端的
+                                // DOM 重聚焦错峰配合。
+                                {
+                                    let wv: &tauri::Webview<tauri::Wry> = win2.as_ref();
+                                    let _ = wv.set_focus();
+                                }
                                 let win3 = win2.clone();
                                 std::thread::spawn(move || {
                                     std::thread::sleep(
                                         std::time::Duration::from_millis(150),
                                     );
                                     let _ = win3.set_focus();
+                                    let wv: &tauri::Webview<tauri::Wry> = win3.as_ref();
+                                    let _ = wv.set_focus();
                                 });
                             }
                             _ => {}
@@ -3286,12 +3322,10 @@ fn main() {
                     .show_menu_on_left_click(false)
                     .tooltip("BlueLink")
                     .on_menu_event(|app, event| match event.id.as_ref() {
-                        "tray_show" => {
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
-                        }
+                        // v1.0.7：走共用 show_main_window（补 unminimize
+                        // + WebView 聚焦）——旧版漏 unminimize，最小化
+                        // 状态下点「打开 BlueLink」毫无反应（实报）。
+                        "tray_show" => show_main_window(app),
                         "tray_quit" => app.exit(0),
                         _ => {}
                     })
@@ -3303,10 +3337,7 @@ fn main() {
                         } = event
                         {
                             let app = tray.app_handle();
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.set_focus();
-                            }
+                            show_main_window(app);
                         }
                     });
                 if let Some(icon) = app.default_window_icon() {
@@ -3448,6 +3479,7 @@ fn main() {
             get_message,
             delete_message,
             cancel_transfer,
+            cancel_group,
             resend_message,
             storage_stats,
             set_download_dir,
