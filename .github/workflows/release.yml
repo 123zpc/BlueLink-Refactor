@@ -24,6 +24,15 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
+      # 打包工具钉死（QA 231）：tauri-action 默认全局浮动安装最新版
+      # Tauri CLI——2026-11-28 CLI 2.13.0 发布后，v1.0.7 打包被动换上
+      # 其内置的新版 NSIS 插件（nsis_tauri_utils v0.6.1），安装包构成
+      # 漂移、触发内网机杀软启发式误报。此后 CLI 只认仓库根
+      # package.json / package-lock.json 钉死的 2.12.6（=v1.0.6 时的
+      # 工具链，内置插件 v0.5.3）；升级工具链必须单独评审，并同步
+      # 更新下方 verify-installer 的插件哈希基线。
+      - name: 安装钉死的 Tauri CLI（版本见 package.json）
+        run: npm ci --ignore-scripts
       # 仅 Windows：先校验 SimpleBLE 确实进入构建图（cargo tree 反查不到就红灯），
       # 再由下方 tauri-action 以 --features simpleble 打包。Linux/macOS 不启用
       # （不引入 CMake/D-Bus 原生依赖），其包内 SimpleBLE 入口会如实回落经典蓝牙。
@@ -71,4 +80,30 @@ jobs:
           releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
+          # 用仓库钉死的本地 CLI（见上方 npm ci 步骤），不走全局浮动安装
+          tauriScript: "npm run tauri"
           args: ${{ runner.os == 'Windows' && '--features simpleble' || '' }}
+
+  # 安装包构成防漂移校验（QA 231）：草稿建好后拆 Windows 安装包，
+  # 核对 NSIS 插件 nsis_tauri_utils.dll 的 sha256 必须与 v1.0.6 包内
+  # 原件一致；不一致说明打包工具链又漂移了，直接红灯，不许发布。
+  verify-installer:
+    name: 校验安装包构成（防工具链漂移）
+    needs: bundle
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载草稿 Release 的 Windows 安装包
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "${{ github.ref_name }}" --repo "${{ github.repository }}" --pattern "*x64-setup.exe" --dir dist
+      - name: 拆包核对 NSIS 插件哈希
+        run: |
+          $f = Get-ChildItem dist/*x64-setup.exe | Select-Object -First 1
+          7z x -y "-odist/ext" $f.FullName | Out-Null
+          $h = (Get-FileHash "dist/ext/`$PLUGINSDIR/nsis_tauri_utils.dll" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "nsis_tauri_utils.dll sha256 = $h"
+          if ($h -ne "5ba143b5db4a87d32d6e7802e033330aae56cbceabe0d1e3ba41948385ad4709") {
+            throw "NSIS 插件哈希漂移（工具链被动升级？），禁止发布：$h"
+          }

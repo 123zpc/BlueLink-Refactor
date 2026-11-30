@@ -287,7 +287,7 @@ function bubbleOfMsg(mid) {
   const row = document.querySelector(`[data-mid="${mid}"]`);
   return row ? row.querySelector(".bubble") : null;
 }
-const TRANSFER_TERMINAL = ["done", "cancelled", "verify_failed", "failed"];
+const TRANSFER_TERMINAL = ["done", "cancelled", "verify_failed", "failed", "save_failed"];
 
 // ---------- #8 传输圆环（v1.0.4，用户定版） ----------
 // 进度从气泡内搬到气泡外侧的 32px 圆环：气泡本体尺寸全程不变。
@@ -566,7 +566,7 @@ function paintTransferState(b, rec, replay) {
           if (cap) cap.classList.add("hidden");
         }, 400);
       }
-    } else if (tstate === "verify_failed" || tstate === "failed") {
+    } else if (tstate === "verify_failed" || tstate === "failed" || tstate === "save_failed") {
       if (strip) strip.classList.add("hidden");
       if (cap) cap.classList.add("hidden");
       if (photo) photo.classList.add("hidden");
@@ -603,6 +603,11 @@ function paintTransferState(b, rec, replay) {
     // 的终态口径）：与校验失败分开措辞，不冒充校验问题
     paintTxRing(b, "failed");
     paintTxNote(b, "传输失败", true);
+  } else if (tstate === "save_failed") {
+    // 字节完整、落盘没存下去（跨盘/被杀软拦等）：与校验失败
+    // 分开措辞——文件没坏，是没存成
+    paintTxRing(b, "failed");
+    paintTxNote(b, "保存失败，文件未存下", true);
   }
 }
 
@@ -5078,6 +5083,21 @@ async function wireEvents() {
         const grow = document.querySelector(`[data-mid="${e.payload.id}"]`);
         if (grow && grow.dataset.kind === "imagegroup") {
           grow.querySelectorAll(".progress, .progress-meta").forEach((el) => el.classList.add("hidden"));
+          // 圆环口径对账（QA 230）：成员终态缺失时组环会永停在
+          // 「校验中」转圈——按组结果把未落定成员补齐再重绘，
+          // 让聚合自己落定（计数口径仍以 paintGroupRing 为准）。
+          const gb = grow.querySelector(".bubble");
+          if (gb) {
+            const gp = groupProg(e.payload.id);
+            const fill = e.payload.status === "delivered" ? "done" : "failed";
+            let touched = false;
+            const mids = new Set([...gp.states.keys(), ...gp.members.keys()]);
+            for (const mid2 of mids) {
+              const s = gp.states.get(mid2);
+              if (!s || !TRANSFER_TERMINAL.includes(s)) { gp.states.set(mid2, fill); touched = true; }
+            }
+            if (touched) paintGroupRing(gb, e.payload.id, false);
+          }
         }
       }
       return !!row;
@@ -5495,11 +5515,11 @@ function relayOnState(transferId, msgId, tstate) {
   if (updPhase !== "downloading") return;
   if (tstate === "verifying") {
     $("update-progress-text").textContent = "正在校验更新包…";
-  } else if (tstate === "verify_failed" || tstate === "cancelled") {
+  } else if (tstate === "verify_failed" || tstate === "save_failed" || tstate === "cancelled") {
     updPhase = "found";
     $("update-action").disabled = false;
     $("update-progress-wrap").classList.add("hidden");
-    showToast(tstate === "cancelled" ? "中继传输已取消" : "中继传输校验失败，请重试");
+    showToast(tstate === "cancelled" ? "中继传输已取消" : tstate === "save_failed" ? "更新包保存失败，已保留已传部分，重试将续传" : "中继传输校验失败，请重试");
   }
 }
 
@@ -6020,7 +6040,7 @@ function paintGroupRing(b, gid, replay) {
   for (const s of gp.states.values()) {
     if (s === "done") done++;
     else if (s === "verify_failed") { failed++; vfailed++; }
-    else if (s === "failed") failed++;
+    else if (s === "failed" || s === "save_failed") failed++;
     else if (s === "cancelled") cancelled++;
     else if (s === "verifying") verifying++;
   }

@@ -93,6 +93,11 @@ pub const MAX_CHUNK_PLAINTEXT: usize = 256 * 1024;
 /// 分片/图片帧的压缩算法标志（帧内 1 字节）：
 /// 0=无压缩，1=旧版 zlib（v2.5.2 起不再发送，收到即判旧版并干净失败），
 /// 2=zstd（v2.5.2 起）。其余取值一律按未知算法处理。
+/// FileVerify 的 reason 取值：字节完整、哈希相符，但对端落盘失败。
+/// 发送方据此报「保存失败」而不是冒充「校验失败」（评审 #5：收发
+/// 两端共用这一处定义，不许再各写一份字面量）。
+pub const VERIFY_REASON_SAVE_FAILED: &str = "save_failed";
+
 pub const COMP_NONE: u8 = 0;
 pub const COMP_ZLIB_LEGACY: u8 = 1;
 pub const COMP_ZSTD: u8 = 2;
@@ -195,6 +200,10 @@ pub enum Control {
     FileVerify {
         transfer_id: String,
         ok: bool,
+        /// 失败原因（可选）：见 VERIFY_REASON_SAVE_FAILED。旧帧无
+        /// 此字段、按 None 解析，混版不破。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     FileCancel {
         transfer_id: String,

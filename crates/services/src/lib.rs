@@ -634,12 +634,50 @@ pub fn sha256_file(path: &Path) -> Result<String, ServiceError> {
     Ok(format!("{:x}", h.finalize()))
 }
 
+/// 落盘移动：同盘 rename 优先；rename 失败（典型是跨盘——更新
+/// 暂存目录与下载目录常不在一个盘，Windows 裸 rename 必报
+/// os error 17，v1.0.7 真机实证中继更新包三轮全灭于此）退化为
+/// 复制+删源。复制也失败才把错误抛回去（源文件未动）。
+fn move_file_land(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 只对跨盘（Windows os error 17）退化复制：权限、路径
+            // 不存在等错误照实上报，别让复制的错误盖掉真因（评审 #1）。
+            if e.kind() != std::io::ErrorKind::CrossesDevices && e.raw_os_error() != Some(17) {
+                return Err(e);
+            }
+            // 先复制到目标旁的临时文件再同盘 rename 就位：复制中途
+            // 失败只留临时半成品，绝不把 dst 截断成半个文件。
+            let tmp = PathBuf::from(format!("{}.land-tmp", dst.display()));
+            if let Err(ce) = std::fs::copy(src, &tmp).and_then(|_| std::fs::rename(&tmp, dst)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(ce);
+            }
+            // 字节已在目标处，删源失败（被占用等）不算落盘失败：
+            // 残留的 .part 由缓存清理兜底，仅记一行便于排查。
+            if let Err(re) = std::fs::remove_file(src) {
+                log::log_line(
+                    "files",
+                    &format!("落盘后删半成品失败（不影响落盘结论）：{re}"),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 /// 由文件哈希与对端设备派生稳定的传输 ID：同一文件重发时复用，实现断点续传。
+/// FileVerify 等待结果：（校验是否通过, 对端给的失败原因）。
+type VerifyOutcome = (bool, Option<String>);
+
 /// run_file_transfer 的结果：Done=走完校验（ok 为校验结论，附空中
 /// 字节/是否压缩/起始时刻供日志），Cancelled=被取消（收尾已在内部完成）。
 enum TransferRun {
     Done {
         ok: bool,
+        /// 对端落盘失败（字节完整、哈希相符）：仅 !ok 时有意义。
+        save_failed: bool,
         wire_bytes: u64,
         used_compression: bool,
         started: std::time::Instant,
@@ -1508,7 +1546,7 @@ pub struct Node {
     events: broadcast::Sender<Event>,
     ai_cfg: Mutex<Option<AiConfig>>,
     accept_waiters: Mutex<HashMap<String, oneshot::Sender<Ranges>>>,
-    verify_waiters: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    verify_waiters: Mutex<HashMap<String, oneshot::Sender<VerifyOutcome>>>,
     /// 中继更新等待者：查版本（req_id → 一次性应答通道）与取包
     /// （req_id → 对端下载成败通道；包本体走文件传输事件，不经此表）。
     update_check_waiters: Mutex<HashMap<String, oneshot::Sender<Result<RelayUpdateInfo, String>>>>,
@@ -2790,9 +2828,13 @@ impl Node {
             }) => {
                 self.on_file_done(session, transfer_id, sha256).await?;
             }
-            Frame::Control(Control::FileVerify { transfer_id, ok }) => {
+            Frame::Control(Control::FileVerify {
+                transfer_id,
+                ok,
+                reason,
+            }) => {
                 if let Some(tx) = self.verify_waiters.lock().await.remove(&transfer_id) {
-                    let _ = tx.send(ok);
+                    let _ = tx.send((ok, reason));
                 }
             }
             Frame::Control(Control::FileCancel { transfer_id }) => {
@@ -4236,6 +4278,7 @@ impl Node {
             TransferRun::Cancelled => {}
             TransferRun::Done {
                 ok,
+                save_failed,
                 wire_bytes,
                 used_compression,
                 started,
@@ -4273,7 +4316,11 @@ impl Node {
                     });
                     self.emit(Event::TransferState {
                         transfer_id: transfer_id.clone(),
-                        state: "verify_failed".into(),
+                        state: if save_failed {
+                            "save_failed".into()
+                        } else {
+                            "verify_failed".into()
+                        },
                         msg_id: msg_id.clone(),
                     });
                 }
@@ -4570,10 +4617,14 @@ impl Node {
             msg_id: msg_id.clone(),
         });
         let verify_wait_t0 = std::time::Instant::now(); // ⑳ 发送端等校验计时
-        let ok = tokio::time::timeout(std::time::Duration::from_secs(60), vrx)
+        let (ok, verify_reason) = tokio::time::timeout(std::time::Duration::from_secs(60), vrx)
             .await
             .map_err(|_| ServiceError::Other("等待校验结果超时".into()))?
             .map_err(|_| ServiceError::Other("校验通道已关闭".into()))?;
+        // 对端落盘失败（字节完整）与哈希不符分开：收尾按
+        // save_failed 报，不冒充校验失败。
+        let save_failed =
+            !ok && verify_reason.as_deref() == Some(bluelink_protocol::VERIFY_REASON_SAVE_FAILED);
         log_line(
             "files",
             &format!(
@@ -4586,6 +4637,7 @@ impl Node {
         );
         Ok(TransferRun::Done {
             ok,
+            save_failed,
             wire_bytes,
             used_compression,
             started: send_started,
@@ -4688,6 +4740,8 @@ impl Node {
                 log::log_line("files", &format!("图片组已整组取消（停在第 {} 张）", i + 1));
                 break;
             }
+            let tid_done = transfer_id.clone();
+            let mid_done = member_msg_id.clone();
             let run = self
                 .run_file_transfer(
                     &session,
@@ -4708,10 +4762,43 @@ impl Node {
                 )
                 .await;
             match run {
-                Ok(TransferRun::Done { ok: true, .. }) => {}
-                Ok(_) => failed += 1,
+                // 成员终态必须逐个发给前端（QA 230）：组环按成员状态
+                // 聚合落定，这里不发的话成员永远停在传输内部发的
+                // 「校验中」，组环就永远转圈——单发路径有 finish_
+                // file_send 发 done，组路径此前漏了这一环。
+                Ok(TransferRun::Done { ok: true, .. }) => {
+                    self.emit(Event::TransferState {
+                        transfer_id: tid_done,
+                        state: "done".into(),
+                        msg_id: mid_done,
+                    });
+                }
+                Ok(TransferRun::Done { save_failed, .. }) => {
+                    failed += 1;
+                    self.emit(Event::TransferState {
+                        transfer_id: tid_done,
+                        state: if save_failed {
+                            "save_failed".into()
+                        } else {
+                            "verify_failed".into()
+                        },
+                        msg_id: mid_done,
+                    });
+                }
+                Ok(TransferRun::Cancelled) => {
+                    // 取消终态已由 finish_cancelled 发过，只计数
+                    failed += 1;
+                }
                 Err(e) => {
                     failed += 1;
+                    // 契约：传输内部在 Err 路径不发终态（取消走
+                    // finish_cancelled 发 cancelled 并以 Cancelled
+                    // 返回，不经这里），此处补发不会重复（评审 #8）。
+                    self.emit(Event::TransferState {
+                        transfer_id: tid_done,
+                        state: "failed".into(),
+                        msg_id: mid_done,
+                    });
                     log::log_line(
                         "files",
                         &format!("图片组成员发送失败（第 {} 张）：{e}", i + 1),
@@ -5049,6 +5136,7 @@ impl Node {
                         .send(&Frame::Control(Control::FileVerify {
                             transfer_id: tid,
                             ok: false,
+                            reason: None,
                         }))
                         .await;
                     return Ok(());
@@ -5090,6 +5178,7 @@ impl Node {
                         .send(&Frame::Control(Control::FileVerify {
                             transfer_id: tid,
                             ok: false,
+                            reason: None,
                         }))
                         .await;
                     return Ok(());
@@ -5124,6 +5213,7 @@ impl Node {
                 .send(&Frame::Control(Control::FileVerify {
                     transfer_id: tid,
                     ok: false,
+                    reason: None,
                 }))
                 .await;
             return Ok(());
@@ -5270,6 +5360,7 @@ impl Node {
                     .send(&Frame::Control(Control::FileVerify {
                         transfer_id,
                         ok: false,
+                        reason: None,
                     }))
                     .await;
                 return Ok(());
@@ -5305,12 +5396,23 @@ impl Node {
             let p = dir.join(&st.name);
             (dir, p)
         };
-        // rename/落库失败同判该文件失败（不冒泡挂死发送端）。
+        // rename/落库失败同判该文件失败（不冒泡挂死发送端），但与
+        // 哈希不符分开记 land_failed：字节是好的、只是没存下去，
+        // 前端要报「保存失败」而不是冒充「校验失败」，且半成品要
+        // 留着供下次续传（v1.0.7 真机实证：中继更新包落盘跨盘失败
+        // 被报成校验失败，用户连重试三轮全灭）。
         let mut ok = ok;
+        let mut land_failed = false;
         if ok {
+            // 落盘与回写分开记账（评审 #2）：移动失败才是「半成品
+            // 保留待续传」；移动成功但回写失败时终点已有一份无记录
+            // 的完整文件，下面 Err 分支会删掉它，保证 land_failed
+            // 的现场干净（终点无完整副本、半成品该留的留）。
+            let mut moved_ok = false;
             let landed = std::fs::create_dir_all(&land_dir)
-                .and_then(|_| std::fs::rename(&st.part_path, &final_path))
+                .and_then(|_| move_file_land(&st.part_path, &final_path))
                 .and_then(|_| {
+                    moved_ok = true;
                     if st.update_pkg {
                         // 更新包：传输账标完成即可（无消息/文件记录可回写）
                         self.storage
@@ -5341,11 +5443,19 @@ impl Node {
                     }
                 });
             if let Err(e) = landed {
+                if moved_ok {
+                    // 文件已就位但回写失败：删掉这份无记录的完整
+                    // 副本，免得终点残留与「保存失败待重试」对不上。
+                    if let Err(de) = std::fs::remove_file(&final_path) {
+                        log::log_line("files", &format!("回写失败后清理已落盘文件失败：{de}"));
+                    }
+                }
                 log::log_line(
                     "files",
                     &format!("接收落盘失败（{}），该文件已判失败、连接保持：{e}", st.name),
                 );
                 ok = false;
+                land_failed = true;
             }
         }
         if ok {
@@ -5373,6 +5483,19 @@ impl Node {
                     verify_how,
                     final_path.display()
                 ),
+            );
+        } else if land_failed {
+            // 字节已校验通过、只是没存下去：报 save_failed 与校验
+            // 失败分开；半成品保留原地，下次重发同一文件时按既有
+            // 区间直接续传，不必从零再传一遍。
+            self.emit(Event::TransferState {
+                transfer_id: transfer_id.clone(),
+                state: "save_failed".into(),
+                msg_id: st.msg_id.clone(),
+            });
+            log::log_line(
+                "files",
+                &format!("接收落盘失败，半成品已保留待续传：{}", st.name),
             );
         } else {
             let _ = std::fs::remove_file(&st.part_path);
@@ -5406,7 +5529,15 @@ impl Node {
         );
         session
             .conn
-            .send(&Frame::Control(Control::FileVerify { transfer_id, ok }))
+            .send(&Frame::Control(Control::FileVerify {
+                transfer_id,
+                ok,
+                reason: if land_failed {
+                    Some(bluelink_protocol::VERIFY_REASON_SAVE_FAILED.to_string())
+                } else {
+                    None
+                },
+            }))
             .await?;
         Ok(())
     }
