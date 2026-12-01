@@ -5821,9 +5821,16 @@ const FILE_TYPE_ICONS = {
   exe: ["bin", "EXE"], msi: ["bin", "MSI"], dmg: ["bin", "DMG"], deb: ["bin", "DEB"], rpm: ["bin", "RPM"],
   txt: ["txt", "TXT"], md: ["txt", "MD"], log: ["txt", "LOG"],
 };
+/** 代码类后缀（QA 246，用户点名 java/py/js 等）：统一归「代码」
+ * 类（近黑标牌），标牌文字直接用后缀大写——语言种类繁多，逐个
+ * 配色维护不起，后缀本身就是最准的标识，新语言自动覆盖。 */
+const CODE_EXTS = new Set(["java", "py", "js", "mjs", "ts", "tsx", "jsx", "html", "htm", "css", "scss", "json", "xml", "yml", "yaml", "toml", "c", "h", "cpp", "hpp", "rs", "go", "rb", "php", "swift", "kt", "sh", "bash", "sql", "vue", "lua", "pl", "r", "scala", "hs", "ini", "conf"]);
 function fileTypeIcon(name) {
-  const t = FILE_TYPE_ICONS[fileExt(name)];
-  return t ? { cls: t[0], label: t[1] } : null;
+  const ext = fileExt(name);
+  const t = FILE_TYPE_ICONS[ext];
+  if (t) return { cls: t[0], label: t[1] };
+  if (CODE_EXTS.has(ext)) return { cls: "code", label: ext.toUpperCase() };
+  return null;
 }
 
 /** 文件名分段（QA 238，用户定版）：茎部过长时省略、后缀永远完整

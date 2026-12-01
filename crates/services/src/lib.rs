@@ -1406,6 +1406,20 @@ impl Drop for SendActiveGuard {
     }
 }
 
+/// 在飞发送取消唤醒的注销守卫（QA 247，与 SendActiveGuard 同款）。
+struct SendCancelGuard {
+    map: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    transfer_id: String,
+}
+
+impl Drop for SendCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.map.lock() {
+            m.remove(&self.transfer_id);
+        }
+    }
+}
+
 struct RecvState {
     name: String,
     total: u64,
@@ -1581,6 +1595,12 @@ pub struct Node {
     /// 发送发终态。用 std Mutex：守卫 Drop 需同步注销，持锁极短、
     /// 不跨 await。
     send_active: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    /// 在飞发送的取消唤醒（QA 247）：发送循环的等待点（等接收确认、
+    /// 等出站队列槽位、等校验）都挂在这只 Notify 上，取消置标记后
+    /// 戳一下，循环立刻醒来收尾——旧版只在每片开头查标记，一次
+    /// conn.send 在队列满时要等一整帧上空（慢链路约 2 秒），排空
+    /// 与等校验两段更是根本不查，尾段取消能拖到 60 秒超时误报失败。
+    send_cancel: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// 被整组取消的图片组 ID（发送端组循环逐成员检查、接收端要约
     /// 入口检查）：组取消必须全员停发，不能只停当前一张（v1.0.7）。
     cancelled_groups: Mutex<HashSet<String>>,
@@ -1738,6 +1758,7 @@ impl Node {
             cancelled: Mutex::new(HashSet::new()),
             peer_cancelled: Mutex::new(HashSet::new()),
             send_active: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            send_cancel: Arc::new(std::sync::Mutex::new(HashMap::new())),
             cancelled_groups: Mutex::new(HashSet::new()),
             clip_peer_on: AtomicBool::new(false),
             clip_guard: Mutex::new(ClipGuard::default()),
@@ -2856,6 +2877,8 @@ impl Node {
                 // QA 240：另记起因是对端，发送循环收尾据此发
                 // peer_cancelled（本机取消只进 cancelled 集）
                 self.peer_cancelled.lock().await.insert(transfer_id.clone());
+                // QA 247：若本机正是发送方，戳醒发送循环立刻收尾
+                self.poke_cancel(&transfer_id);
                 // 对方取消了发送：清掉接收中的半成品（.part 与内存状态）
                 let mut cancel_msg_id = String::new();
                 let mut cancel_group_id: Option<String> = None;
@@ -3155,6 +3178,8 @@ impl Node {
         };
         if sending {
             self.cancelled.lock().await.insert(transfer_id.to_string());
+            // QA 247：立刻戳醒发送循环，不等它自己查标记
+            self.poke_cancel(transfer_id);
         }
         if sending || receiving {
             if let Ok(s) = self.session().await {
@@ -4421,6 +4446,15 @@ impl Node {
             map: self.send_active.clone(),
             transfer_id: transfer_id.clone(),
         };
+        // QA 247：登记本轮取消唤醒，守卫随收尾注销（与 send_active 同生命周期）
+        let cancel_notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut m) = self.send_cancel.lock() {
+            m.insert(transfer_id.clone(), cancel_notify.clone());
+        }
+        let _cancel_guard = SendCancelGuard {
+            map: self.send_cancel.clone(),
+            transfer_id: transfer_id.clone(),
+        };
         self.run_file_transfer_inner(
             session,
             path,
@@ -4432,8 +4466,20 @@ impl Node {
             group,
             update_pkg,
             gate,
+            cancel_notify,
         )
         .await
+    }
+
+    /// 戳一下在飞发送的取消唤醒（QA 247）：取消标记置好后调用，
+    /// 发送循环无论堵在哪个等待点都会立刻醒来查标记收尾。
+    /// notify_one 带一个许可：循环还没挂上等待时戳的这一下也不会丢。
+    fn poke_cancel(&self, transfer_id: &str) {
+        if let Ok(m) = self.send_cancel.lock() {
+            if let Some(n) = m.get(transfer_id) {
+                n.notify_one();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4449,9 +4495,10 @@ impl Node {
         group: Option<GroupRef>,
         update_pkg: bool,
         gate: Option<Arc<FetchGate>>,
+        cancel_notify: Arc<tokio::sync::Notify>,
     ) -> Result<TransferRun, ServiceError> {
         // 等待对方的已收区间（续传）
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         self.accept_waiters
             .lock()
             .await
@@ -4469,10 +4516,26 @@ impl Node {
                 update_pkg,
             }))
             .await?;
-        let received = tokio::time::timeout(std::time::Duration::from_secs(30), rx)
-            .await
-            .map_err(|_| ServiceError::Other("等待对方接收确认超时".into()))?
-            .map_err(|_| ServiceError::Other("对方接收通道已关闭".into()))?;
+        // QA 247：等确认期间被取消也要立刻收尾（旧版干等 30 秒超时）；
+        // 残留许可的假唤醒查不到标记就继续等，不误判；截止时刻在循环外
+        // 钉死（评审指出：循环内重建 timeout 会被假唤醒反复续命）。
+        let accept_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let received = loop {
+            tokio::select! {
+                r = tokio::time::timeout_at(accept_deadline, &mut rx) => {
+                    break r
+                        .map_err(|_| ServiceError::Other("等待对方接收确认超时".into()))?
+                        .map_err(|_| ServiceError::Other("对方接收通道已关闭".into()))?;
+                }
+                _ = cancel_notify.notified() => {
+                    if self.take_cancelled(&transfer_id).await {
+                        self.accept_waiters.lock().await.remove(&transfer_id);
+                        let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                        return Ok(TransferRun::Cancelled { peer });
+                    }
+                }
+            }
+        };
         if self.take_cancelled(&transfer_id).await {
             let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
             return Ok(TransferRun::Cancelled { peer });
@@ -4564,9 +4627,16 @@ impl Node {
                 }
                 let want = ((end - offset) as usize).min(CHUNK_SIZE);
                 if let Some(g) = &gate {
-                    if let Err(e) = g.wait_ready(offset + want as u64).await {
-                        producer_err = Some(e);
-                        break 'ranges;
+                    // QA 247：中继等下载水位同样挂取消唤醒，戳醒后回
+                    // 循环顶查标记；真等到/等失败沿原路走。
+                    tokio::select! {
+                        r = g.wait_ready(offset + want as u64) => {
+                            if let Err(e) = r {
+                                producer_err = Some(e);
+                                break 'ranges;
+                            }
+                        }
+                        _ = cancel_notify.notified() => { continue; }
                     }
                 }
                 let mut buf = vec![0u8; want];
@@ -4577,15 +4647,21 @@ impl Node {
                 };
                 wire_bytes += data.len() as u64;
                 used_compression |= compression != COMP_NONE;
-                session
-                    .conn
-                    .send(&Frame::Chunk(FileChunk {
-                        transfer_id: transfer_id.clone(),
-                        offset,
-                        compression,
-                        data,
-                    }))
-                    .await?;
+                // QA 247：发片与取消唤醒赛跑——出站队列满时一次 send
+                // 要等一整帧上空（慢链路约 2 秒），旧版取消只能等它
+                // 发完才在下一片开头被查到；被戳醒就丢弃这次 send
+                // 回循环顶查标记（帧是整帧入队、丢弃不撕帧；本片
+                // 未推进 offset，重读重发由取消收尾接管）。
+                let frame = Frame::Chunk(FileChunk {
+                    transfer_id: transfer_id.clone(),
+                    offset,
+                    compression,
+                    data,
+                });
+                tokio::select! {
+                    r = session.conn.send(&frame) => { r?; }
+                    _ = cancel_notify.notified() => { continue; }
+                }
                 offset += want as u64;
                 sent_total += want as u64;
                 // 进度不再在这里按已入队字节直发：ticker 按已上空
@@ -4609,7 +4685,7 @@ impl Node {
             None => None,
         };
         // 等校验结果
-        let (vtx, vrx) = oneshot::channel();
+        let (vtx, mut vrx) = oneshot::channel();
         self.verify_waiters
             .lock()
             .await
@@ -4632,6 +4708,15 @@ impl Node {
             let drain_start = std::time::Instant::now();
             let mut drained = false;
             loop {
+                // QA 247：排空段每轮查取消——旧版尾段（最后几帧在
+                // 队列里慢慢上空）取消完全无响应，只能等排空甚至
+                // 等满校验超时。已入队的帧收不回来、照常上空，
+                // 本机状态立刻按取消落定，FileCancel 随后到对端。
+                if self.take_cancelled(&transfer_id).await {
+                    self.verify_waiters.lock().await.remove(&transfer_id);
+                    let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                    return Ok(TransferRun::Cancelled { peer });
+                }
                 let lag = session.conn.outbound_lag();
                 if lag == 0 {
                     drained = true;
@@ -4685,10 +4770,26 @@ impl Node {
             msg_id: msg_id.clone(),
         });
         let verify_wait_t0 = std::time::Instant::now(); // ⑳ 发送端等校验计时
-        let (ok, verify_reason) = tokio::time::timeout(std::time::Duration::from_secs(60), vrx)
-            .await
-            .map_err(|_| ServiceError::Other("等待校验结果超时".into()))?
-            .map_err(|_| ServiceError::Other("校验通道已关闭".into()))?;
+                                                        // QA 247：等校验同样挂取消唤醒——旧版取消在这里要等满
+                                                        // 60 秒超时、还误报「校验超时」失败；假唤醒查不到标记
+                                                        // 就继续等，截止时刻在循环外钉死、不被唤醒续命。
+        let verify_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (ok, verify_reason) = loop {
+            tokio::select! {
+                r = tokio::time::timeout_at(verify_deadline, &mut vrx) => {
+                    break r
+                        .map_err(|_| ServiceError::Other("等待校验结果超时".into()))?
+                        .map_err(|_| ServiceError::Other("校验通道已关闭".into()))?;
+                }
+                _ = cancel_notify.notified() => {
+                    if self.take_cancelled(&transfer_id).await {
+                        self.verify_waiters.lock().await.remove(&transfer_id);
+                        let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                        return Ok(TransferRun::Cancelled { peer });
+                    }
+                }
+            }
+        };
         // 对端落盘失败（字节完整）与哈希不符分开：收尾按
         // save_failed 报，不冒充校验失败。
         let save_failed =

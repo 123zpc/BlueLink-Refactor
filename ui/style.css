@@ -350,9 +350,13 @@ section { display: flex; flex-direction: column; height: 100%; }
 .bubble { padding: 9px 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bubble-peer);
   white-space: pre-wrap; word-break: break-word; font-size: 14px; }
 .msg-row.me .bubble { background: var(--bubble-me); border-color: var(--bubble-me); color: #fff; }
-.bubble.file-card { min-width: 230px; max-width: 340px; }
+/* max-width 440（QA 245 修正，原 340）：下方 meta 功能行实测宽约
+   368px（含分类小片），气泡要「至少与功能行等宽」就不能被 340 的
+   上限截住、在圆环隐藏的历史消息上又探出；文件名有分段截断兜底，
+   卡片宽度由列宽（功能行）决定，不会被长名撑爆。 */
+.bubble.file-card { min-width: 230px; max-width: 440px; }
 .file-card-inner { display: flex; gap: 10px; align-items: center; }
-.file-ico { width: 36px; height: 36px; border-radius: 8px; background: var(--accent-soft); color: var(--accent);
+.file-ico { width: 42px; height: 42px; border-radius: 10px; background: var(--accent-soft); color: var(--accent);
   display: flex; align-items: center; justify-content: center; flex: none; }
 .msg-row.me .file-ico { background: rgba(255, 255, 255, 0.18); color: #fff; }
 .file-main { display: flex; flex-direction: column; min-width: 0; }
@@ -360,18 +364,39 @@ section { display: flex; flex-direction: column; height: 100%; }
 .file-name { font-size: 13.5px; font-weight: 500; display: flex; min-width: 0; white-space: nowrap; }
 .fn-stem { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .fn-ext { flex: none; }
-/* QA 238：文件类型标牌配色（后缀缩写小字） */
-.fi-label { font-size: 9px; font-weight: 700; letter-spacing: 0.02em; }
-.bubble.file-card .file-ico.fi-pdf { background: rgba(192, 57, 43, 0.13); color: #c0392b; }
-.bubble.file-card .file-ico.fi-xls { background: rgba(30, 132, 73, 0.13); color: #1e8449; }
-.bubble.file-card .file-ico.fi-doc { background: rgba(36, 97, 174, 0.13); color: #2461ae; }
-.bubble.file-card .file-ico.fi-ppt { background: rgba(202, 102, 26, 0.14); color: #ca661a; }
-.bubble.file-card .file-ico.fi-zip { background: rgba(113, 88, 193, 0.14); color: #7158c1; }
-.bubble.file-card .file-ico.fi-img { background: rgba(13, 148, 136, 0.13); color: #0d9488; }
-.bubble.file-card .file-ico.fi-aud { background: rgba(197, 48, 119, 0.12); color: #c53079; }
-.bubble.file-card .file-ico.fi-vid { background: rgba(79, 70, 229, 0.12); color: #4f46e5; }
-.bubble.file-card .file-ico.fi-bin { background: rgba(71, 85, 105, 0.14); color: #475569; }
-.bubble.file-card .file-ico.fi-txt { background: rgba(110, 118, 129, 0.14); color: #6e7681; }
+/* 文件类型标牌（QA 238 立类，QA 244 可读性，QA 248/249 美学定版）：
+ * QA 244 的实心饱和色块+白字像糖果贴纸被否；QA 248 的「蓝气泡里
+ * 放白瓷砖」也被否——查大厂做法（微信/QQ/飞书）：文件消息根本不
+ * 进彩色气泡，两侧都是白卡，图标是「文档页」造型。QA 249 从善
+ * 如流：文件卡双侧统一白卡（见下方 .bubble.file-card 卡面规则），
+ * 标牌做成一页纸——类别色浅染纸面 + 深色字 + 右上折角，颜色只
+ * 作纸面染色与字色，不再是色块贴纸。每类定四个变量：--fi-bg
+ * 纸面、--fi-fg 字、--fi-bd 边、--fi-fold 折角。 */
+.fi-label { font-size: 10.5px; font-weight: 800; letter-spacing: 0.03em; }
+.bubble.file-card .file-ico.fi-pdf  { --fi-bg: rgba(176, 58, 46, 0.10);  --fi-fg: #b03a2e; --fi-bd: rgba(176, 58, 46, 0.28);  --fi-fold: rgba(176, 58, 46, 0.45); }
+.bubble.file-card .file-ico.fi-xls  { --fi-bg: rgba(23, 114, 69, 0.10);  --fi-fg: #177245; --fi-bd: rgba(23, 114, 69, 0.28);  --fi-fold: rgba(23, 114, 69, 0.45); }
+.bubble.file-card .file-ico.fi-doc  { --fi-bg: rgba(43, 87, 154, 0.10);  --fi-fg: #2b579a; --fi-bd: rgba(43, 87, 154, 0.28);  --fi-fold: rgba(43, 87, 154, 0.45); }
+.bubble.file-card .file-ico.fi-ppt  { --fi-bg: rgba(178, 60, 10, 0.10);  --fi-fg: #b23c0a; --fi-bd: rgba(178, 60, 10, 0.28);  --fi-fold: rgba(178, 60, 10, 0.45); }
+.bubble.file-card .file-ico.fi-zip  { --fi-bg: rgba(99, 72, 181, 0.10);  --fi-fg: #6348b5; --fi-bd: rgba(99, 72, 181, 0.28);  --fi-fold: rgba(99, 72, 181, 0.45); }
+.bubble.file-card .file-ico.fi-img  { --fi-bg: rgba(12, 106, 98, 0.10);  --fi-fg: #0c6a62; --fi-bd: rgba(12, 106, 98, 0.28);  --fi-fold: rgba(12, 106, 98, 0.45); }
+.bubble.file-card .file-ico.fi-aud  { --fi-bg: rgba(176, 42, 104, 0.10); --fi-fg: #b02a68; --fi-bd: rgba(176, 42, 104, 0.28); --fi-fold: rgba(176, 42, 104, 0.45); }
+.bubble.file-card .file-ico.fi-vid  { --fi-bg: rgba(67, 56, 202, 0.10);  --fi-fg: #4338ca; --fi-bd: rgba(67, 56, 202, 0.28);  --fi-fold: rgba(67, 56, 202, 0.45); }
+.bubble.file-card .file-ico.fi-bin  { --fi-bg: rgba(71, 85, 105, 0.10);  --fi-fg: #475569; --fi-bd: rgba(71, 85, 105, 0.28);  --fi-fold: rgba(71, 85, 105, 0.45); }
+.bubble.file-card .file-ico.fi-txt  { --fi-bg: rgba(91, 99, 110, 0.10);  --fi-fg: #5b636e; --fi-bd: rgba(91, 99, 110, 0.28);  --fi-fold: rgba(91, 99, 110, 0.45); }
+.bubble.file-card .file-ico.fi-code { --fi-bg: rgba(31, 41, 55, 0.08);   --fi-fg: #1f2937; --fi-bd: rgba(31, 41, 55, 0.26);   --fi-fold: rgba(31, 41, 55, 0.42); }
+.bubble.file-card .file-ico[class*="fi-"] { background: var(--fi-bg); color: var(--fi-fg); border: 1px solid var(--fi-bd); box-sizing: border-box; position: relative; }
+/* 文档页折角（QA 249）：右上角两片三角——切角露出卡面色、折片是
+ * 类别中色，标牌就成了一页被折角的纸，而不是一块色砖。 */
+.bubble.file-card .file-ico[class*="fi-"]::before { content: ""; position: absolute; top: -1px; right: -1px;
+  border-style: solid; border-width: 0 11px 11px 0; border-color: transparent var(--card-bg) var(--fi-fold) transparent; }
+/* 文件卡卡面（QA 249，大厂通行做法）：不分两侧一律白卡
+ * （var(--panel)，深色主题随之为深卡），蓝气泡只留给文本消息。 */
+.bubble.file-card { --card-bg: var(--panel); background: var(--panel); }
+.msg-row.me .bubble.file-card { background: var(--panel); border-color: var(--border); color: var(--text); }
+.msg-row.me .bubble.file-card .file-meta { color: var(--muted); }
+/* 未知类型回退图标并入同一家族：中性浅染 + 细边（原蓝底白化只
+ * 服务于蓝气泡文件卡，白卡后作废） */
+.bubble.file-card .file-ico { background: rgba(91, 99, 110, 0.08); color: #5b636e; border: 1px solid rgba(91, 99, 110, 0.22); box-sizing: border-box; }
 .file-meta { font-size: 11.5px; color: var(--muted); }
 .msg-row.me .file-meta { color: rgba(255, 255, 255, 0.75); }
 .msg-meta { font-size: 11px; color: var(--muted); margin-top: 4px; display: flex; gap: 6px; align-items: center; }
@@ -382,12 +407,12 @@ section { display: flex; flex-direction: column; height: 100%; }
    给本机侧按钮组 order:-1 挪到组内最左，占位落到左侧，状态/时间始终贴右缘，悬停时也不跳动。 */
 .msg-row.me .msg-actions { order: -1; }
 .msg:hover .msg-actions { visibility: visible; }
-.msg-actions button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 11px; padding: 1px 6px; border-radius: 4px; }
+/* QA 245：全部操作按钮等宽 48px、文字居中——旧版只有收藏/置顶定宽，
+   其余按字宽自适应，字与字之间的视觉间隔忽宽忽窄；全员等宽后间隔
+   均匀，且「收藏↔已收藏」切换不改变行宽（v2.6.6 #3 的定宽初衷保留，
+   现行最长文案「重新生成」四字约 44px，仍在 48px 内）。 */
+.msg-actions button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 11px; padding: 1px 0; min-width: 48px; text-align: center; border-radius: 4px; white-space: nowrap; }
 .msg-actions button:hover { color: var(--accent); background: var(--hover); }
-/* v2.6.6 #3：收藏/置顶按钮定宽——状态文案「收藏↔已收藏」相差一字，
-   不定宽时 meta 行（与气泡同列、列宽取大）被撑宽、气泡跟着变尺寸；
-   定宽 48px 后切换只换字与颜色，整行与气泡尺寸纹丝不动。 */
-.msg-actions button.fav-btn, .msg-actions button.pin-btn { min-width: 48px; text-align: center; }
 /* 已收藏态：收藏钮当场变样（v2.5.1 补反馈——旧版点了毫无反应像没生效） */
 .msg-actions button.marked { color: var(--accent); font-weight: 600; }
 #pin-bar, #ai-pin-bar { cursor: pointer; }
@@ -688,6 +713,12 @@ section { display: flex; flex-direction: column; height: 100%; }
    SVG 的 r/ stroke-width、转速在两条 animation、完成节奏在
    completeTxRing 的 FLOW/HOLD/FADE 三个常量。 */
 .bubble-line { display: flex; align-items: center; gap: 9px; }
+/* QA 245：气泡行宽取本列最宽者（通常是下方 meta 功能行）时，气泡
+   本体跟着撑满——气泡不许比下方功能行窄、功能不许探出气泡边缘。
+   圆环 flex:none 不动；图片/组气泡内的定尺寸内容（240px 图框、组
+   叠卡）不随气泡拉伸变形，气泡本身透明或留白无碍。纯文本气泡是
+   块级子元素、本就填满列宽，不走这一行。 */
+.bubble-line .bubble.file-card { flex: 1 1 auto; }
 .msg-row.me .bubble-line { flex-direction: row-reverse; }
 .tx-ring { position: relative; width: 32px; height: 32px; flex: none; cursor: pointer; }
 .tx-ring.hidden { display: none; }
