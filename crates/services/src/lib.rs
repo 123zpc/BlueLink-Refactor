@@ -912,6 +912,40 @@ fn clip_write_with(cb: &mut arboard::Clipboard, content: &ClipContent) -> Result
     }
 }
 
+/// QA 256「占用时强制同步」（用户提议、2026-12-01 拍板，时间上限
+/// 按用户定的 5 秒）：开启后读/写遇占用不立刻放弃——占用多是毫秒
+/// 级（对方开→读写→关），每 80ms 重试、总窗口 5 秒，抢对方松手
+/// 的空隙完成同步。Windows 没有强行夺取他人剪贴板的接口，本方
+/// 案不碰对方程序、只靠密重试等空隙；关闭时行为与旧版完全一致
+/// （一次尝试、立即放弃）。重试在阻塞线程里睡，不卡异步运行时。
+const CLIP_FORCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
+const CLIP_FORCE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
+
+/// 占用重试骨架（须在阻塞线程里调用）：attempt 返回 (结果, 本次
+/// 是否因占用失败)；占用且总窗口未耗尽就睡 interval 再试，
+/// force=false 时只试一次、立即返回。
+fn clip_occupied_retry<T>(
+    force: bool,
+    window: std::time::Duration,
+    interval: std::time::Duration,
+    mut attempt: impl FnMut() -> (T, bool),
+) -> T {
+    let started = std::time::Instant::now();
+    loop {
+        let (out, occupied) = attempt();
+        if !occupied || !force || started.elapsed() >= window {
+            return out;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+/// 一次失败信息是不是「剪贴板被占用」（自家中文串与 arboard 的
+/// 英文错误串都认）。
+fn clip_err_is_occupied(msg: &str) -> bool {
+    msg.contains("占用") || msg.to_lowercase().contains("occupied")
+}
+
 /// 剪贴板当前所有者所属进程的可执行文件名（仅 Windows 实现）：
 /// 读到「被占用」时点名占用者，省得再靠猜（v1.0.4 #6 诊断）。
 /// 注意 GetClipboardOwner 给的是「最后往剪贴板放数据的窗口」，
@@ -956,6 +990,57 @@ fn clipboard_owner_desc() -> Option<String> {
 #[cfg(not(windows))]
 fn clipboard_owner_desc() -> Option<String> {
     None
+}
+
+/// 此刻正打开着剪贴板的窗口所属进程名（仅 Windows 实现，
+/// QA 254）：GetOpenClipboardWindow 给的是「现在还攥着剪贴板
+/// 不放」的窗口——与 clipboard_owner_desc 的「最后放入者」是
+/// 两个问题，报占用时它才是现行。对方开→读→关的毫秒级占用
+/// 多半抓不到（问的瞬间已经关了），返回 None 不硬凑。
+#[cfg(windows)]
+fn clipboard_opener_desc() -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::DataExchange::GetOpenClipboardWindow;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let hwnd = GetOpenClipboardWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if proc.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len);
+        CloseHandle(proc);
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        Some(format!("{name}（PID {pid}）"))
+    }
+}
+
+/// 非 Windows 平台暂无现行占用查询实现。
+#[cfg(not(windows))]
+fn clipboard_opener_desc() -> Option<String> {
+    None
+}
+
+/// 报占用时点名：现行占用者优先，拿不到回落最后放入者。
+fn clipboard_holder_desc() -> Option<String> {
+    clipboard_opener_desc().or_else(clipboard_owner_desc)
 }
 
 /// 远端内容写入本机剪贴板的结果（v2.6.5，#8 定案）。
@@ -3428,6 +3513,52 @@ impl Node {
         guard.as_mut().map(f)
     }
 
+    /// 读本机剪贴板（QA 256 强制同步）：每次尝试单独取一次句柄、
+    /// 重试间隔的 sleep 在句柄锁外——整段 5 秒重试若包在
+    /// with_clipboard 里会堵住其他剪贴板操作（评审意见，采纳）。
+    /// 句柄不可用（锁等满/初始化失败）按「没读到」返回、不重试。
+    /// 内部会睡，须在 spawn_blocking 里调用。
+    fn read_clipboard_maybe_force(&self, force: bool) -> Option<ClipRead> {
+        clip_occupied_retry(force, CLIP_FORCE_WINDOW, CLIP_FORCE_INTERVAL, || {
+            match self.with_clipboard(clip_read_with) {
+                Some(r) => {
+                    // clip_read_with 的契约：读到内容时 occupied 必
+                    // 为 false，故占用失败等价于 occupied 且无内容。
+                    let occ = r.occupied && r.content.is_none();
+                    (Some(r), occ)
+                }
+                None => (None, false),
+            }
+        })
+    }
+
+    /// 应用远端内容（QA 256 强制同步）：同上，每次尝试单独取
+    /// 句柄、sleep 在锁外；仅「占用」类失败重试。重试安全性：
+    /// arboard 的占用错误发生在打开剪贴板阶段（尚未动内容），
+    /// 且 clip_apply_atomic 写失败自带快照还原、每次尝试都重新
+    /// 读→比→写→验，不会拿中间态当比对基准。系统写入次数跨
+    /// 重试累计——口径就是「本进程实际写过几次」，供历史对账。
+    fn apply_clipboard_maybe_force(
+        &self,
+        content: &ClipContent,
+        last_seen: Option<&str>,
+        force: bool,
+    ) -> (ClipApplyOutcome, u64) {
+        let mut writes = 0u64;
+        let outcome =
+            clip_occupied_retry(force, CLIP_FORCE_WINDOW, CLIP_FORCE_INTERVAL, || match self
+                .with_clipboard(|cb| clip_apply_atomic(cb, content, last_seen))
+            {
+                Some((o, w)) => {
+                    writes += w;
+                    let occ = matches!(&o, ClipApplyOutcome::Failed(e) if clip_err_is_occupied(e));
+                    (o, occ)
+                }
+                None => (ClipApplyOutcome::Failed("系统剪贴板不可用".into()), false),
+            });
+        (outcome, writes)
+    }
+
     /// 把图片文件复制进系统剪贴板（图片查看器「复制图片」，⑱）：
     /// 按路径读文件、解码为 RGBA、经 arboard 原生通道写入——不走
     /// WebView 的浏览器剪贴板 API（写图不可靠）。走与剪贴板同步同一把
@@ -3514,6 +3645,38 @@ impl Node {
                     "手动（按快捷键或按钮才发）"
                 } else {
                     "自动（复制了马上发）"
+                }
+            ),
+        );
+        Ok(())
+    }
+
+    /// 占用时强制同步（设置键 clipboard_force_sync，QA 256）：
+    /// 开启后读/写遇剪贴板被占用时在 5 秒窗口内持续重试抢空隙；
+    /// 默认关（关 = 旧行为，占用即放弃——同步是旁观者、不硬抢
+    /// 的老规矩只被用户亲手打开这个开关时才让路）。
+    pub fn clipboard_force_sync(&self) -> bool {
+        matches!(
+            self.storage
+                .get_setting("clipboard_force_sync")
+                .ok()
+                .flatten()
+                .as_deref(),
+            Some("1")
+        )
+    }
+
+    pub fn set_clipboard_force_sync(&self, on: bool) -> Result<(), ServiceError> {
+        self.storage
+            .set_setting("clipboard_force_sync", if on { "1" } else { "0" })?;
+        log::log_line(
+            "clipboard",
+            &format!(
+                "剪贴板占用时强制同步：{}",
+                if on {
+                    "已开启（占用时 5 秒内持续重试）"
+                } else {
+                    "已关闭（占用时立即跳过）"
                 }
             ),
         );
@@ -3670,28 +3833,40 @@ impl Node {
         // 住），同样按 Occupied 收尾、绝不回落历史发旧货（第三方评审
         // 采纳：回落发旧货正是 #6 投诉的形态本身）。
         {
+            // QA 256：强制同步开启时现读走 5 秒占用重试，外层截止
+            // 放宽到 5.6 秒容纳整个窗口；关闭时维持旧版 500ms。
+            let force = self.clipboard_force_sync();
             let node = self.clone();
             let fresh = tokio::time::timeout(
-                std::time::Duration::from_millis(500),
-                tokio::task::spawn_blocking(move || node.with_clipboard(clip_read_with)),
+                std::time::Duration::from_millis(if force { 5600 } else { 500 }),
+                tokio::task::spawn_blocking(move || node.read_clipboard_maybe_force(force)),
             )
             .await;
             if !matches!(fresh, Ok(Ok(_))) {
                 log::log_line(
                     "clipboard",
-                    "手动同步未发出：现读剪贴板超时（500ms 内没读到，可能被其他程序占用），这次没读到新内容",
+                    if force {
+                        "手动同步未发出：现读剪贴板超时（5 秒内多次重试没读到，可能被其他程序占用），这次没读到新内容"
+                    } else {
+                        "手动同步未发出：现读剪贴板超时（500ms 内没读到，可能被其他程序占用），这次没读到新内容"
+                    },
                 );
                 return ManualSyncOutcome::Occupied;
             }
             if let Ok(Ok(Some(read))) = fresh {
                 if read.occupied && read.content.is_none() {
-                    let owner = clipboard_owner_desc()
+                    let owner = clipboard_holder_desc()
                         .map(|o| format!("（占用者：{o}）"))
                         .unwrap_or_default();
                     log::log_line(
                         "clipboard",
                         &format!(
-                            "手动同步未发出：现读剪贴板被其他程序占用{owner}，这次没读到新内容"
+                            "手动同步未发出：现读剪贴板被其他程序占用{owner}{}，这次没读到新内容",
+                            if force {
+                                "，强制同步重试 5 秒仍未拿到"
+                            } else {
+                                ""
+                            }
                         ),
                     );
                     return ManualSyncOutcome::Occupied;
@@ -3767,8 +3942,9 @@ impl Node {
 
     /// 立基线：读一次本机剪贴板，把内容哈希登记为已见（不发送、不写入）。
     async fn clipboard_prime(self: &Arc<Self>) {
+        let force = self.clipboard_force_sync();
         let node = self.clone();
-        let read = tokio::task::spawn_blocking(move || node.with_clipboard(clip_read_with))
+        let read = tokio::task::spawn_blocking(move || node.read_clipboard_maybe_force(force))
             .await
             .ok()
             .flatten();
@@ -3798,14 +3974,16 @@ impl Node {
     /// 一次监视：读本机剪贴板，内容变了且不是刚从对方写入的才发送。
     async fn clipboard_poll_once(self: &Arc<Self>, session: &Arc<PeerSession>) {
         // 剪贴板读取是同步系统调用，放阻塞线程执行，避免卡住异步运行时
+        // QA 256：强制同步开启时这次读本身已在阻塞线程里重试了 5 秒
+        let force = self.clipboard_force_sync();
         let node = self.clone();
-        let read = tokio::task::spawn_blocking(move || node.with_clipboard(clip_read_with))
+        let read = tokio::task::spawn_blocking(move || node.read_clipboard_maybe_force(force))
             .await
             .ok()
             .flatten();
         let Some(read) = read else { return };
         if read.occupied && read.content.is_none() {
-            // 被其他程序占用读不到：留痕但限频（每分钟至多一条），不重试硬抢
+            // 被其他程序占用读不到：留痕但限频（每分钟至多一条）
             let mut g = self.clip_guard.lock().await;
             let due = g
                 .last_read_fail_log
@@ -3814,12 +3992,19 @@ impl Node {
             if due {
                 g.last_read_fail_log = Some(std::time::Instant::now());
                 drop(g);
-                let owner = clipboard_owner_desc()
+                let owner = clipboard_holder_desc()
                     .map(|o| format!("（占用者：{o}）"))
                     .unwrap_or_default();
                 log::log_line(
                     "clipboard",
-                    &format!("读取本机剪贴板失败：剪贴板被其他程序占用{owner}，本轮跳过（不重试）"),
+                    &format!(
+                        "读取本机剪贴板失败：剪贴板被其他程序占用{owner}，{}",
+                        if force {
+                            "强制同步重试 5 秒仍未拿到，本轮跳过"
+                        } else {
+                            "本轮跳过（不重试）"
+                        }
+                    ),
                 );
             }
             return;
@@ -4130,11 +4315,12 @@ impl Node {
             last_seen_snapshot = g.local_seen.clone();
         }
         // 读→比→写→验在同一个阻塞任务里一次完成（见 clip_apply_atomic）
+        // QA 256：强制同步开启时占用类失败在阻塞任务里重试 5 秒再收尾
         let written = content.clone();
+        let force = self.clipboard_force_sync();
         let node = self.clone();
         let result = tokio::task::spawn_blocking(move || {
-            node.with_clipboard(|cb| clip_apply_atomic(cb, &written, last_seen_snapshot.as_deref()))
-                .unwrap_or((ClipApplyOutcome::Failed("系统剪贴板不可用".into()), 0))
+            node.apply_clipboard_maybe_force(&written, last_seen_snapshot.as_deref(), force)
         })
         .await;
         match result {
@@ -8943,6 +9129,69 @@ mod clip_bounded_and_batch_tests {
         ));
     }
 
+    /// QA 256 占用重试骨架：关时只试一次；开时占用就重试到
+    /// 成功为止；一直占用则试满整个窗口才放弃（次数 >1）。
+    #[test]
+    fn 占用重试骨架() {
+        use std::time::Duration;
+        // 关：占用也只试一次
+        let mut n = 0;
+        let out = clip_occupied_retry(
+            false,
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+            || {
+                n += 1;
+                ("x", true)
+            },
+        );
+        assert_eq!(out, "x");
+        assert_eq!(n, 1, "关闭时不许重试");
+        // 开：第 3 次成功就停
+        let mut n = 0;
+        let out = clip_occupied_retry(
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                n += 1;
+                (n, n < 3)
+            },
+        );
+        assert_eq!(out, 3);
+        assert_eq!(n, 3);
+        // 开：一直占用，窗口耗尽才放弃且确实重试过多次
+        let mut n = 0;
+        clip_occupied_retry(
+            true,
+            Duration::from_millis(120),
+            Duration::from_millis(10),
+            || {
+                n += 1;
+                ((), true)
+            },
+        );
+        assert!(n > 3, "窗口内应多次重试，实际 {n} 次");
+        // 非占用失败：开了也不重试
+        let mut n = 0;
+        clip_occupied_retry(
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || {
+                n += 1;
+                ((), false)
+            },
+        );
+        assert_eq!(n, 1, "非占用失败不许重试");
+        // 占用判定：中英文串都认，校验失败不认
+        assert!(clip_err_is_occupied("剪贴板被其他程序占用"));
+        assert!(clip_err_is_occupied("The clipboard is occupied"));
+        assert!(!clip_err_is_occupied(
+            "写入后回读验证未通过（已还原原内容）"
+        ));
+    }
+
     /// 设置回落口径：条数只认 1/2/3/5、方式只认 manual，其余回落
     /// 默认（auto / 1 条）；快捷键空值回落 Ctrl+Alt+V。
     #[test]
@@ -8953,6 +9202,12 @@ mod clip_bounded_and_batch_tests {
         assert_eq!(node.clipboard_sync_mode(), "auto");
         assert_eq!(node.clipboard_sync_count(), 1);
         assert_eq!(node.clipboard_sync_hotkey(), "Ctrl+Alt+V");
+        // QA 256：强制同步默认关，开关存取往返
+        assert!(!node.clipboard_force_sync(), "强制同步默认必须关");
+        node.set_clipboard_force_sync(true).unwrap();
+        assert!(node.clipboard_force_sync());
+        node.set_clipboard_force_sync(false).unwrap();
+        assert!(!node.clipboard_force_sync());
         node.set_clipboard_sync_mode("manual").unwrap();
         assert_eq!(node.clipboard_sync_mode(), "manual");
         node.set_clipboard_sync_mode("乱填").unwrap();

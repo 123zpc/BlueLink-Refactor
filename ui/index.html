@@ -444,6 +444,11 @@
           </span>
         </div>
         <p class="muted small">条数是什么意思：比如选了「最新 2 条」，你最近复制的两段内容会按先后顺序发给对方，对方那边最后停在最新的一段；要是对方电脑开着 Windows 剪贴板历史（按 Win+V 能看），先发的那段也能在历史里找到。</p>
+        <div class="setting-row">
+          <span>占用时强制同步</span>
+          <label class="switch"><input type="checkbox" id="clip-force-toggle"><span class="switch-track"></span></label>
+        </div>
+        <p class="muted small">开启后，剪贴板被其他程序占用时不再立刻放弃：5 秒内持续重试，对方一松手就完成同步。只抢剪贴板的使用空隙，不会影响占用它的程序本身。</p>
         <div class="setting-row hidden" id="clip-hotkey-row">
           <span>手动同步快捷键</span>
           <span class="row-gap">

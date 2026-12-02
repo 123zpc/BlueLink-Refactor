@@ -387,6 +387,7 @@ function paintTxRing(b, mode, pct) {
   if (b._ringHideTimer) { clearTimeout(b._ringHideTimer); b._ringHideTimer = 0; }
   if (b._ringWaitTimer) { clearTimeout(b._ringWaitTimer); b._ringWaitTimer = 0; }
   if (b._flowRAF || ring.dataset.mode === "done") stopTxFlow(b);
+  const prevMode = ring.dataset.mode;
   const arc = ring.querySelector(".tx-arc");
   const num = ring.querySelector(".tx-num");
   const sym = ring.querySelector(".tx-sym");
@@ -396,26 +397,41 @@ function paintTxRing(b, mode, pct) {
   if (!b._ringShownAt) b._ringShownAt = Date.now();
   if (mode === "progress") {
     const p = Math.max(0, Math.min(100, pct || 0));
+    const off = TX_CIRC * (1 - p / 100);
+    // QA 251：排队/校验模式的 dashoffset 是 0（满环相位），切回
+    // 进度时若带着 0.18s 过渡从 0 扫到目标值，视觉上就是先满环
+    // 再收回——用户实报的「先 100% 再回 0」。模式切换或进度回退
+    // （重发/续传重新定位）一律瞬时落位，只有同模式连续前进才
+    // 保留平滑过渡。上次落位值记在 JS 侧（b._ringLastOff），
+    // 不解析 style 字符串（评审意见：外部改动会让解析值失真）。
+    const prevOff = b._ringLastOff;
+    const smooth = prevMode === "progress" && typeof prevOff === "number" && off <= prevOff;
+    if (!smooth) arc.style.transition = "none";
     arc.style.strokeDasharray = `${TX_CIRC}`;
-    arc.style.strokeDashoffset = `${TX_CIRC * (1 - p / 100)}`;
+    arc.style.strokeDashoffset = `${off}`;
+    b._ringLastOff = off;
+    if (!smooth) { void arc.getBoundingClientRect(); arc.style.transition = ""; }
     num.textContent = `${p}%`;
     sym.textContent = "✕";
     ring.title = "点击取消传输";
   } else if (mode === "queue") {
     arc.style.strokeDasharray = `${TX_CIRC * 0.25} ${TX_CIRC}`;
     arc.style.strokeDashoffset = "0";
+    b._ringLastOff = 0;
     num.textContent = "";
     sym.textContent = "";
     ring.title = "排队等待发送";
   } else if (mode === "verify") {
     arc.style.strokeDasharray = `${TX_CIRC * 0.7} ${TX_CIRC}`;
     arc.style.strokeDashoffset = "0";
+    b._ringLastOff = 0;
     num.textContent = "";
     sym.textContent = "";
     ring.title = "校验中";
   } else if (mode === "failed") {
     arc.style.strokeDasharray = `${TX_CIRC}`;
     arc.style.strokeDashoffset = "0";
+    b._ringLastOff = 0;
     num.textContent = "";
     sym.textContent = "!";
     ring.title = "传输失败，点击重试";
@@ -4377,6 +4393,7 @@ async function loadClipboardSync() {
     const v = await invoke("get_clipboard_sync");
     clipView = v;
     $("clip-sync-toggle").checked = !!v.local;
+    $("clip-force-toggle").checked = !!v.force;
     $("clip-sync-status").textContent = clipStatusText(v);
     $("clip-mode-btn").textContent = `${CLIP_MODE_LABEL[v.mode] || "自动"} ▾`;
     $("clip-count-btn").textContent = `${CLIP_COUNT_LABEL[v.count] || CLIP_COUNT_LABEL[1]} ▾`;
@@ -4504,6 +4521,11 @@ $("proxy-allow-toggle").addEventListener("change", async (e) => {
 $("clip-sync-toggle").addEventListener("change", async (e) => {
   await invoke("set_clipboard_sync", { on: e.target.checked });
   showToast(e.target.checked ? "剪贴板同步已开启（对方也开启后生效）" : "剪贴板同步已关闭");
+  loadClipboardSync();
+});
+$("clip-force-toggle").addEventListener("change", async (e) => {
+  await invoke("set_clipboard_force_sync", { on: e.target.checked });
+  showToast(e.target.checked ? "占用时强制同步已开启（占用时 5 秒内持续重试）" : "占用时强制同步已关闭");
   loadClipboardSync();
 });
 // ---------- 剪贴板同步方式/条数自绘下拉（与默认AI 来源同款实现：
@@ -6661,11 +6683,33 @@ function tvSetText(text) {
 }
 
 let tvCanvas = null;
+let tvCtx = null;
 function tvMeasureCh() {
-  if (!tvCanvas) tvCanvas = document.createElement("canvas");
-  const ctx = tvCanvas.getContext("2d");
-  ctx.font = TV_FONT;
-  TV.chW = ctx.measureText("0").width || 7.8;
+  if (!tvCanvas) {
+    tvCanvas = document.createElement("canvas");
+    tvCtx = tvCanvas.getContext("2d");
+  }
+  tvCtx.font = TV_FONT;
+  TV.chW = tvCtx.measureText("0").width || 7.8;
+  tvCharWCache.clear();
+}
+/** 任意子串的真实像素宽（QA 257）：等宽字体里中文占双宽，
+ * 「字数 × 单字宽」会把选区衬底算短一截（日志行实锤：选区
+ * 尾巴没颜色、计数却算进去了）——衬底几何一律按原文实测。 */
+function tvStrW(s) {
+  if (!s) return 0;
+  if (!tvCtx) tvMeasureCh();
+  return tvCtx.measureText(s).width;
+}
+const tvCharWCache = new Map();
+function tvCharW(ch) {
+  let w = tvCharWCache.get(ch);
+  if (w === undefined) {
+    if (!tvCtx) tvMeasureCh();
+    w = tvCtx.measureText(ch).width;
+    if (tvCharWCache.size < 8192) tvCharWCache.set(ch, w);
+  }
+  return w;
 }
 
 function tvRender() {
@@ -6693,19 +6737,33 @@ function tvRender() {
  * （等宽字体按列定位，只加衬底不改布局，高亮不跳动）。 */
 function tvLineHtml(i) {
   const rects = [];
+  const line = TV.lines[i];
   const sel = normSel();
   if (sel && i >= sel.a.l && i <= sel.f.l) {
     const from = i === sel.a.l ? sel.a.c : 0;
-    const to = i === sel.f.l ? sel.f.c : TV.lines[i].length;
+    const to = i === sel.f.l ? sel.f.c : line.length;
     if (to > from) {
-      rects.push(`<span class="tv-rect sel" style="left:${from * TV.chW}px;width:${(to - from) * TV.chW}px"></span>`);
+      rects.push(`<span class="tv-rect sel" style="left:${tvStrW(line.slice(0, from))}px;width:${tvStrW(line.slice(from, to))}px"></span>`);
     }
   }
   if (TV.findQ) {
-    const line = TV.lines[i];
+    // 命中衬底的 left 逐段累加实测（每段只量一次），避免每个
+    // 命中都从行首量一遍、在超长行上叠成平方级（评审意见）；
+    // 重叠命中（at 回退）才回退整段实测。
+    const hitW = tvStrW(TV.findQ);
     let at = line.indexOf(TV.findQ);
+    let measuredTo = 0, accW = 0;
     while (at >= 0) {
-      rects.push(`<span class="tv-rect hit" style="left:${at * TV.chW}px;width:${TV.findQ.length * TV.chW}px"></span>`);
+      let left;
+      if (at >= measuredTo) {
+        accW += tvStrW(line.slice(measuredTo, at));
+        left = accW;
+        accW += hitW;
+        measuredTo = at + TV.findQ.length;
+      } else {
+        left = tvStrW(line.slice(0, at));
+      }
+      rects.push(`<span class="tv-rect hit" style="left:${left}px;width:${hitW}px"></span>`);
       at = line.indexOf(TV.findQ, at + 1);
     }
   }
@@ -6969,10 +7027,22 @@ function tvPosFromEvent(e) {
   const linesEl = $("viewer-lines");
   const y = e.clientY - spacer.getBoundingClientRect().top;
   const l = Math.max(0, Math.min(TV.lines.length - 1, Math.floor(y / TV_LINE_H)));
-  const c = Math.max(0, Math.min(
-    TV.lines[l].length,
-    Math.round((e.clientX - linesEl.getBoundingClientRect().left) / TV.chW)
-  ));
+  // QA 257：列按实测字宽逐字累加定位、取离 x 最近的字边界——
+  // 旧版 x/单字宽对中文行系统性算过头（点行尾常被钳到整行、
+  // 点中间落点偏右），与衬底实测口径统一。
+  const x = e.clientX - linesEl.getBoundingClientRect().left;
+  const line = TV.lines[l];
+  let c = 0, acc = 0;
+  while (c < line.length) {
+    // 代理对（emoji 等）按整字一步：边界只落在字前/字后、
+    // 不劈开一对；宽度整字实测，与衬底口径一致（评审意见）。
+    const cc = line.charCodeAt(c);
+    const pair = cc >= 0xd800 && cc <= 0xdbff && c + 1 < line.length;
+    const w = tvCharW(pair ? line.slice(c, c + 2) : line[c]);
+    if (acc + w / 2 >= x) break;
+    acc += w;
+    c += pair ? 2 : 1;
+  }
   return { l, c };
 }
 let tvSelecting = false;

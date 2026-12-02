@@ -43,7 +43,13 @@ body {
   font-size: 14px; line-height: 1.55; color: var(--text); background: var(--bg);
   -webkit-font-smoothing: antialiased;
 }
-::selection { background: var(--accent-soft); }
+/* QA 255：选中底色——旧版用 --accent-soft（浅色主题仅 8% 蓝），
+   白底上淡得看不清、蓝色发送气泡上白字配浅蓝底等于没选（用户
+   实报「选中不明显」）。全局加深到 30% 蓝；发送气泡（蓝底白字）
+   单独用深色压暗选中区，白字保持可读、选区一眼可辨。文件卡是
+   白卡（深字）走全局规则，不进发送侧覆盖。 */
+::selection { background: rgba(37, 99, 235, 0.30); }
+.msg-row.me .bubble:not(.file-card):not(.group-card) ::selection { background: rgba(0, 0, 0, 0.32); }
 .hidden { display: none !important; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
@@ -350,11 +356,11 @@ section { display: flex; flex-direction: column; height: 100%; }
 .bubble { padding: 9px 13px; border-radius: 8px; border: 1px solid var(--border); background: var(--bubble-peer);
   white-space: pre-wrap; word-break: break-word; font-size: 14px; }
 .msg-row.me .bubble { background: var(--bubble-me); border-color: var(--bubble-me); color: #fff; }
-/* max-width 440（QA 245 修正，原 340）：下方 meta 功能行实测宽约
-   368px（含分类小片），气泡要「至少与功能行等宽」就不能被 340 的
-   上限截住、在圆环隐藏的历史消息上又探出；文件名有分段截断兜底，
-   卡片宽度由列宽（功能行）决定，不会被长名撑爆。 */
-.bubble.file-card { min-width: 230px; max-width: 440px; }
+/* QA 250（用户定版，取代 QA 245 的随列伸展）：文件卡固定宽高
+   320×62——所有文件卡一个尺寸，列表整齐划一；文件名有分段截断
+   兜底、meta 是短文本，固定宽装得下；窄窗时 max-width 兜底收缩。
+   高 62 = 上下 padding 9×2 + 图标 42 + 边框 2（border-box）。 */
+.bubble.file-card { width: 320px; height: 62px; max-width: 100%; box-sizing: border-box; overflow: hidden; }
 .file-card-inner { display: flex; gap: 10px; align-items: center; }
 .file-ico { width: 42px; height: 42px; border-radius: 10px; background: var(--accent-soft); color: var(--accent);
   display: flex; align-items: center; justify-content: center; flex: none; }
@@ -713,12 +719,10 @@ section { display: flex; flex-direction: column; height: 100%; }
    SVG 的 r/ stroke-width、转速在两条 animation、完成节奏在
    completeTxRing 的 FLOW/HOLD/FADE 三个常量。 */
 .bubble-line { display: flex; align-items: center; gap: 9px; }
-/* QA 245：气泡行宽取本列最宽者（通常是下方 meta 功能行）时，气泡
-   本体跟着撑满——气泡不许比下方功能行窄、功能不许探出气泡边缘。
-   圆环 flex:none 不动；图片/组气泡内的定尺寸内容（240px 图框、组
-   叠卡）不随气泡拉伸变形，气泡本身透明或留白无碍。纯文本气泡是
-   块级子元素、本就填满列宽，不走这一行。 */
-.bubble-line .bubble.file-card { flex: 1 1 auto; }
+/* QA 245（历史）：气泡行宽取本列最宽者（通常是下方 meta 功能行）
+   时，文件卡曾 flex 伸展到列宽；QA 250 改固定宽高后不再伸展，
+   本行只保留窄窗兜底收缩。圆环 flex:none 不动。 */
+.bubble-line .bubble.file-card { flex: 0 1 auto; }
 .msg-row.me .bubble-line { flex-direction: row-reverse; }
 .tx-ring { position: relative; width: 32px; height: 32px; flex: none; cursor: pointer; }
 .tx-ring.hidden { display: none; }
@@ -726,6 +730,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .tx-track { stroke: var(--border); }
 .tx-arc { stroke: var(--ok); stroke-linecap: round; transition: stroke-dashoffset 0.18s linear; }
 .tx-ring.tx-queue .tx-arc { stroke: var(--tx-wait); transition: none; }
+.tx-ring.tx-verify .tx-arc { transition: none; }
 .tx-ring.tx-failed .tx-arc { stroke: var(--err); transition: none; }
 .tx-spin { transform-box: view-box; transform-origin: 16px 16px; }
 .tx-ring.tx-queue .tx-spin { animation: txspin 2.4s linear infinite; }

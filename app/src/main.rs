@@ -2154,6 +2154,7 @@ struct ClipboardSyncView {
     count: u32,
     hotkey: String,
     hotkey_registered: bool,
+    force: bool,
 }
 
 #[tauri::command]
@@ -2172,6 +2173,7 @@ async fn get_clipboard_sync(state: State<'_, AppState>) -> Result<ClipboardSyncV
         count: state.node.clipboard_sync_count() as u32,
         hotkey,
         hotkey_registered,
+        force: state.node.clipboard_force_sync(),
     })
 }
 
@@ -2206,6 +2208,15 @@ async fn set_clipboard_sync_mode(
     refresh_clipboard_hotkey(&app, &state.node);
     refresh_win_v_hotkey(&app, &state.node);
     Ok(())
+}
+
+/// 设置占用时强制同步开关（QA 256：开启后遇占用 5 秒内持续重试）。
+#[tauri::command]
+async fn set_clipboard_force_sync(state: State<'_, AppState>, on: bool) -> Result<(), String> {
+    state
+        .node
+        .set_clipboard_force_sync(on)
+        .map_err(|e| e.to_string())
 }
 
 /// 设置一次同步的条数（1/2/3/5，其余在服务层回落 1）。
@@ -3520,6 +3531,7 @@ fn main() {
             set_clipboard_sync,
             set_clipboard_sync_mode,
             set_clipboard_sync_count,
+            set_clipboard_force_sync,
             set_clipboard_sync_hotkey,
             sync_clipboard_now,
         ])
