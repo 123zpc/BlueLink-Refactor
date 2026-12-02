@@ -81,7 +81,7 @@
     <div class="aside-head">
       <div class="search-box">
         <svg class="ico ico-16"><use href="#i-search"/></svg>
-        <input id="search-input" type="text" placeholder="搜索消息">
+        <input id="search-input" autocomplete="off" type="text" placeholder="搜索消息">
       </div>
     </div>
     <div id="search-results" class="hidden"></div>
@@ -149,8 +149,8 @@
                   <span class="muted small">或输入对方地址发起连接</span>
                 </div>
                 <div class="connect-form">
-                  <input id="peer-addr" type="text" placeholder="对方地址，如 192.168.1.10:7800">
-                  <input id="peer-code" type="text" placeholder="对方连接码（6 位）" maxlength="7">
+                  <input id="peer-addr" autocomplete="off" type="text" placeholder="对方地址，如 192.168.1.10:7800">
+                  <input id="peer-code" autocomplete="off" type="text" placeholder="对方连接码（6 位）" maxlength="7">
                   <div class="card-btns">
                     <button id="btn-connect" class="btn small-btn">发起连接</button>
                     <button id="btn-lan-cancel" class="btn small-btn hidden">取消</button>
@@ -173,7 +173,7 @@
             <!-- 输码卡：点设备后出现在本机设备卡正上方（本机卡保持可见），输入对方连接码 -->
             <div id="bt-code-card" class="side-card hidden">
               <div class="side-card-title strong" id="code-card-title">连接到</div>
-              <input id="bt-peer-code" type="text" placeholder="输入对方的连接码" maxlength="7" inputmode="numeric">
+              <input id="bt-peer-code" autocomplete="off" type="text" placeholder="输入对方的连接码" maxlength="7" inputmode="numeric">
               <p id="code-error" class="error-text hidden"></p>
               <div class="card-btns">
                 <button id="btn-bt-connect" class="btn primary">连接</button>
@@ -377,14 +377,14 @@
         </div>
         <p class="muted small">收到对方新消息时，若窗口不在前台（托盘/最小化/失焦）弹系统通知；正看着应用时不弹。默认开启。</p>
         <h3>AI 接口（OpenAI 兼容）</h3>
-        <label class="field">接口地址<input id="ai-base" type="text" placeholder="https://api.openai.com/v1"></label>
-        <label class="field">密钥<input id="ai-key" type="password" placeholder="留空表示不修改"></label>
-        <label class="field">模型<input id="ai-model" type="text" placeholder="如 gpt-4o-mini"></label>
+        <label class="field">接口地址<input id="ai-base" autocomplete="off" type="text" placeholder="https://api.openai.com/v1"></label>
+        <label class="field">密钥<input id="ai-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
+        <label class="field">模型<input id="ai-model" autocomplete="off" type="text" placeholder="如 gpt-4o-mini"></label>
         <div class="setting-row">
           <span>温度 <b id="ai-temp-val">0.7</b></span>
           <input id="ai-temp" type="range" min="0" max="2" step="0.1" value="0.7" class="range-input">
         </div>
-        <label class="field">最大回复长度（tokens，留空不限）<input id="ai-max-tokens" type="text" inputmode="numeric" placeholder="不限"></label>
+        <label class="field">最大回复长度（tokens，留空不限）<input id="ai-max-tokens" autocomplete="off" type="text" inputmode="numeric" placeholder="不限"></label>
         <label class="field">系统提示词<textarea id="ai-prompt" rows="2" placeholder="如：你是一个简洁的助手，回答尽量短"></textarea></label>
         <div class="setting-row">
           <span>流式输出</span>
@@ -408,7 +408,7 @@
         </div>
         <div class="setting-row"><span>服务状态</span><span id="local-api-status" class="muted small">未开启</span></div>
         <div class="setting-row"><span>可用模型</span><span id="local-api-model" class="muted small">开启后显示</span></div>
-        <label class="field">本机访问密钥（可空，设置后调用需带此密钥）<input id="local-api-key" type="password" placeholder="留空表示不修改"></label>
+        <label class="field">本机访问密钥（可空，设置后调用需带此密钥）<input id="local-api-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
         <div class="row-gap">
           <button id="btn-local-api-save" class="btn">保存密钥</button>
           <button id="btn-local-api-clear" class="btn hidden">清除密钥</button>
@@ -494,7 +494,7 @@
     <div class="palette-box">
       <div class="palette-head">
         <svg class="ico ico-16"><use href="#i-search"/></svg>
-        <input id="palette-input" type="text" placeholder="输入命令或搜索标签…">
+        <input id="palette-input" autocomplete="off" type="text" placeholder="输入命令或搜索标签…">
         <kbd>Esc</kbd>
       </div>
       <div id="palette-list"></div>
@@ -504,7 +504,7 @@
   <!-- 分类改名层：挂在顶层而非聊天页内，否则彩签页等其他页面打开时它被藏在 display:none 的子树里看不见 -->
   <div id="rename-pop" class="hidden">
     <div class="tag-pop-head">分类改名（全部分类消息同步）</div>
-    <input id="rename-input" type="text" maxlength="16">
+    <input id="rename-input" autocomplete="off" type="text" maxlength="16">
     <div class="row-gap">
       <button id="rename-save" class="btn primary small-btn">保存</button>
       <button id="rename-cancel" class="btn small-btn">取消</button>
@@ -518,7 +518,7 @@
         <b id="drawer-title">标签</b>
         <button id="btn-cat-rename" class="btn small-btn">重命名</button>
         <span id="cat-rename-edit" class="hidden">
-          <input id="cat-rename-input" type="text" maxlength="16" placeholder="分类名称">
+          <input id="cat-rename-input" autocomplete="off" type="text" maxlength="16" placeholder="分类名称">
           <button id="cat-rename-save" class="btn primary small-btn" title="保存（Enter）"><svg class="ico ico-14"><use href="#i-check"/></svg></button>
           <button id="cat-rename-cancel" class="btn small-btn" title="取消（Esc）"><svg class="ico ico-14"><use href="#i-x"/></svg></button>
         </span>
@@ -532,7 +532,7 @@
   <div id="cat-pop" class="hidden">
     <div class="tag-pop-head">选择分类（点颜色即归类，再点同一颜色可更新备注）</div>
     <div id="cat-grid"></div>
-    <label class="field">备注（可选）<input id="cat-note" type="text" maxlength="30" placeholder="如：终版合同"></label>
+    <label class="field">备注（可选）<input id="cat-note" autocomplete="off" type="text" maxlength="30" placeholder="如：终版合同"></label>
     <div class="row-gap">
       <button id="cat-clear" class="btn small-btn">清除分类</button>
       <button id="cat-cancel" class="btn small-btn">取消</button>
@@ -601,7 +601,7 @@
       <span id="viewer-sub" class="muted small"></span>
       <button id="viewer-rename-btn" class="icon-btn hidden" title="改名：修改文件名与后缀（改后即为最终身份）"><svg class="ico ico-16"><use href="#i-edit"/></svg></button>
       <span id="viewer-rename-wrap" class="hidden">
-        <input id="viewer-rename-input" type="text" maxlength="160" spellcheck="false">
+        <input id="viewer-rename-input" autocomplete="off" type="text" maxlength="160" spellcheck="false">
         <button id="viewer-rename-ok" class="btn small-btn">保存</button>
         <button id="viewer-rename-cancel" class="btn small-btn">取消</button>
       </span>
@@ -619,7 +619,7 @@
     <!-- 文本/代码 -->
     <div id="viewer-text" class="hidden">
       <div id="viewer-findbar" class="hidden">
-        <input id="viewer-find-input" type="text" placeholder="在文件中查找（Enter 下一个）">
+        <input id="viewer-find-input" autocomplete="off" type="text" placeholder="在文件中查找（Enter 下一个）">
         <span id="viewer-find-count" class="muted small"></span>
         <button id="viewer-find-prev" class="btn small-btn">上一个</button>
         <button id="viewer-find-next" class="btn small-btn">下一个</button>

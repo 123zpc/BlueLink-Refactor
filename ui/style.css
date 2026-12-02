@@ -1174,7 +1174,11 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* #1 单张图片气泡定稿：透明底、零内边距，照片直接落在聊天背景上，
    只留圆角 + 轻阴影 + 1px 细描边；发送端也不再有蓝板。 */
 .msg-row .bubble.img-bubble { background: transparent; border-color: transparent;
-  padding: 0; box-shadow: none; min-width: 0; }
+  padding: 0; box-shadow: none; min-width: 0;
+  /* QA 259：单图气泡由文件卡转换而来、仍带着 file-card 类——必须
+     把 QA 250 的固定宽高与 overflow:hidden 一并复位，否则照片被
+     压进 320×62 的卡里裁掉（v1.1.0 回归，用户实报）。 */
+  width: auto; height: auto; overflow: visible; }
 .msg-row.me .bubble.img-bubble { background: transparent; border-color: transparent; color: inherit; }
 .img-wrap { position: relative; width: 240px; height: 180px; border-radius: 18px;
   overflow: hidden; flex: none; }

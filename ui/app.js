@@ -2955,14 +2955,21 @@ state.ribbonCycle = {};  // 颜色 → 已定位次数（连点轮换）
 async function refreshRibbon() {
   const ribbon = $("tag-ribbon");
   if (!ribbon) return;
+  // QA 260 防重入：本函数在循环里逐色 await，两轮刷新重叠时旧轮会
+  // 在新轮清屏之后继续贴签，同一分类贴出两条（用户实报「右侧两个」，
+  // jsdom 并发复现坐实）。每轮领一个代号，过每个 await 后核对，
+  // 已被新轮接管就整轮静默退出。
+  const gen = (state.ribbonGen = (state.ribbonGen || 0) + 1);
   ribbon.innerHTML = "";
   state.ribbonMsgs = {};
   if (!state.peerConvId) { layoutDateRail(); return; }
   await loadCategories();
+  if (gen !== state.ribbonGen) return;
   for (const c of state.categories) {
     if (!c.count) continue;
     let items = [];
     try { items = await invoke("list_messages_by_category", { color: c.color }); } catch (_) { continue; }
+    if (gen !== state.ribbonGen) return;
     const mine = items.filter((it) => it.message.conversation_id === state.peerConvId);
     if (!mine.length) continue;
     state.ribbonMsgs[c.color] = mine;
