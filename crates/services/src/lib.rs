@@ -9160,8 +9160,13 @@ mod clip_bounded_and_batch_tests {
         );
         assert_eq!(out, 3);
         assert_eq!(n, 3);
-        // 开：一直占用，窗口耗尽才放弃且确实重试过多次
+        // 开：一直占用，窗口耗尽才放弃且确实重试过。
+        // 断言只验骨架构造保证的事实——至少重试一次、且窗口未满
+        // 绝不提前放弃；不验具体次数：共享 CI 机上 sleep 严重过冲
+        // （macOS 实测 10ms 睡成 40ms+，120ms 窗口只塞下 3 次），
+        // 次数断言必然偶发误报（2026-12-02 v1.1.0 CI 实栽）。
         let mut n = 0;
+        let t0 = std::time::Instant::now();
         clip_occupied_retry(
             true,
             Duration::from_millis(120),
@@ -9171,7 +9176,12 @@ mod clip_bounded_and_batch_tests {
                 ((), true)
             },
         );
-        assert!(n > 3, "窗口内应多次重试，实际 {n} 次");
+        assert!(n >= 2, "窗口内应至少重试一次，实际 {n} 次");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(120),
+            "窗口未耗尽不许提前放弃，实际 {:?}",
+            t0.elapsed()
+        );
         // 非占用失败：开了也不重试
         let mut n = 0;
         clip_occupied_retry(
