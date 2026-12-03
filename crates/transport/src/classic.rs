@@ -224,6 +224,12 @@ mod imp {
     /// 服务端 RFCOMM 端口（老版本固定用 7；SDP 注册会把实际地址发布出去，
     /// 客户端经 SDP 解析通道，不依赖端口写死）。
     const SERVER_PORT: u32 = 7;
+    /// QA 264 发送切片的上下界：写泵每次 send() 的字节数取协商 MTU，
+    /// 但不小于 512（防异常小的协商值把调用次数放大到无意义）、不
+    /// 大于 8192（8KB 是 v1.1.2 真机验证过可用的上限；MTU 读取失败
+    /// 时也回落到 8192，即上一版的行为）。
+    const SEND_SLICE_CAP: usize = 8192;
+    const SEND_SLICE_FLOOR: usize = 512;
     /// Inquiry 超时倍数（单位 1.28 秒）：8 ≈ 10.2 秒一轮，与老版本 10 秒扫描相当。
     const INQUIRY_TIMEOUT_MULTIPLIER: u8 = 8;
 
@@ -311,11 +317,15 @@ mod imp {
                 std::mem::size_of::<u32>() as i32,
             );
         }
-        // QA 264 诊断：读栈协商出的 RFCOMM 帧长（SO_BTH_MTU），为后续
-        // 按帧长标定发送切片提供真机数据。纯只读诊断：失败只记一行、
-        // 不影响连接。level 常量官方元数据记 SOL_RFCOMM=3，旧头文件
-        // 另有 0xFF03 一说，两者依次尝试、哪个通记哪个。
-        {
+        // QA 264：读栈协商出的 RFCOMM 帧长（SO_BTH_MTU），写泵切片
+        // 直接按它走（v1.1.3）：v1.1.2 真机实测 MTU=1011、8KB 切片
+        // 同文件 186 秒（老版 103 秒），梯度证据（64KB→238 秒、
+        // 8KB→186 秒）指向切片继续缩小到帧长。level 常量官方元数据
+        // 记 SOL_RFCOMM=3，旧头文件另有 0xFF03 一说，两者依次尝试、
+        // 哪个通记哪个；读失败回落 8KB 切片（v1.1.2 的行为），只记
+        // 一行、不影响连接。切片只决定 send() 的调用粒度，字节流
+        // 本身一字不变，协议与接收端无感知。
+        let send_slice: usize = {
             let mut mtu: u32 = 0;
             let mut len = std::mem::size_of::<u32>() as i32;
             let mut level = SOL_RFCOMM;
@@ -342,20 +352,25 @@ mod imp {
                 };
             }
             if rc == 0 {
+                let slice = mtu.clamp(SEND_SLICE_FLOOR as u32, SEND_SLICE_CAP as u32) as usize;
                 crate::probe::log(
                     "transport",
                     &format!(
-                        "essential: 经典连接协商 RFCOMM MTU {mtu} 字节（level {level}，发送切片上限 {SEND_SLICE} 字节，对端 {peer}）"
+                        "essential: 经典连接协商 RFCOMM MTU {mtu} 字节（level {level}，发送切片 {slice} 字节，对端 {peer}）"
                     ),
                 );
+                slice
             } else {
                 let code = unsafe { WSAGetLastError() };
                 crate::probe::log(
                     "transport",
-                    &format!("essential: 读取协商 RFCOMM MTU 失败（WSA 错误 {code}，对端 {peer}）"),
+                    &format!(
+                        "essential: 读取协商 RFCOMM MTU 失败（WSA 错误 {code}，对端 {peer}），发送切片回落 {SEND_SLICE_CAP} 字节"
+                    ),
                 );
+                SEND_SLICE_CAP
             }
-        }
+        };
         let (stream, ends) = channel_stream();
         let StreamEnds {
             incoming_tx,
@@ -380,14 +395,11 @@ mod imp {
             });
         }
         // 写泵：通道 → socket
-        // QA 264：每次 send() 最多喂 8KB——微软 RFCOMM 栈对大块 send
-        // 的排空节奏明显劣化：本泵旧版整条 64KB 帧一次喂入，真机同
-        // 一安装包（6.5MB）要 238 秒（约 27KB/s）；原版 Java 用 8KB
-        // 一包一 send、同机同链路只要 103 秒（约 63KB/s）。本地三组
-        // 基准（服务层/通道层/同构泵走 TCP）均在 2 万 KB/s 以上，
-        // 瓶颈只在这处喂法，遂与原版对齐。切小后 send 次数变多，
-        // 但每次都整段吃下，总量不变。
-        const SEND_SLICE: usize = 8192;
+        // QA 264：每次 send() 按连接协商帧长切片（send_slice 在上方
+        // 读 MTU 时定下）——微软 RFCOMM 栈对大块 send 的排空节奏明
+        // 显劣化：整条 64KB 一次喂入真机 238 秒、8KB 切片 186 秒、
+        // 老版 Java 8KB 喂法 103 秒（同机同链路同文件）。切片只改
+        // 调用粒度：部分写仍按 off 续写，字节流一字不变。
         let aired_w = aired_bytes.clone();
         std::thread::spawn(move || {
             while let Some((bytes, _slot)) = outgoing_rx.blocking_recv() {
@@ -398,7 +410,7 @@ mod imp {
                         send(
                             sock,
                             bytes[off..].as_ptr(),
-                            (bytes.len() - off).min(SEND_SLICE) as i32,
+                            (bytes.len() - off).min(send_slice) as i32,
                             0,
                         )
                     };
