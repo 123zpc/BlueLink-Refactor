@@ -1490,6 +1490,14 @@ fn log_frontend(msg: String) {
     bluelink_services::log_line("ui", &brief);
 }
 
+/// 前端诊断日志（仅开发者模式落盘）：窗口恢复还焦点这类高频自检
+/// 流水走这里，普通模式不记——用户口径：普通日志只留重要的。
+#[tauri::command]
+fn log_frontend_verbose(msg: String) {
+    let brief: String = msg.chars().take(300).collect();
+    bluelink_services::log_verbose("ui", &brief);
+}
+
 /// 图片查看器「复制图片」（⑱）：按路径把当前显示的那张图经原生通道
 /// 写进系统剪贴板（解码 + arboard 写图都在 services，阻塞活放
 /// spawn_blocking）。成功返回尺寸文案供前端 toast。
@@ -2643,6 +2651,28 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     }
 }
 
+/// 优雅退出（QA 263）：托盘「退出」与无托盘时关窗口都走这里——先走
+/// Node::disconnect 把 Goodbye 告别帧发给对端再退出进程。旧版直接
+/// app.exit(0)，对端只见链路戛然而止、按意外中断进入自动重连，可
+/// 退出的一方明明是手动关的软件（用户实报）。disconnect 内部对
+/// Goodbye 发送已有 300ms best-effort 超时；这里再套 2 秒总超时，
+/// 断开流程万一卡住也不许拖住退出本身。
+fn graceful_quit(app: &AppHandle) {
+    use tauri::Manager as _;
+    // 防重入：连点关闭/托盘退出重复触发时只跑一遍退出流程（评审整改）
+    static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let handle = app.clone();
+    let node = app.state::<AppState>().node.clone();
+    bluelink_services::log_line("app", "用户退出应用：先通知对端断开，再退出进程");
+    tauri::async_runtime::spawn(async move {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), node.disconnect()).await;
+        handle.exit(0);
+    });
+}
+
 /// 通知被点击后的统一处理（v2.5.2）：把主窗口带回前台（托盘隐藏先恢复
 /// 显示、最小化先还原），并通知前端打开对应会话。Windows 由 WinRT 激活
 /// 回调调用（win_notify 模块）；其他平台暂无点击来源（官方通知插件在
@@ -2974,7 +3004,10 @@ fn main() {
                                 if flag.swap(false, Ordering::SeqCst)
                                     || WINDOW_WAS_HIDDEN.swap(false, Ordering::SeqCst) =>
                             {
-                                bluelink_services::log_line(
+                                // 还焦点流水归开发者模式（用户口径：普通
+                                // 日志只留重要的）；还焦点失败由前端的
+                                // 「仍未恢复」essential 行兜底定案。
+                                bluelink_services::log_verbose(
                                     "app",
                                     "窗口恢复：从最小化/托盘恢复并获得焦点，已通知前端还焦点（window-restored）",
                                 );
@@ -3337,7 +3370,7 @@ fn main() {
                         // + WebView 聚焦）——旧版漏 unminimize，最小化
                         // 状态下点「打开 BlueLink」毫无反应（实报）。
                         "tray_show" => show_main_window(app),
-                        "tray_quit" => app.exit(0),
+                        "tray_quit" => graceful_quit(app),
                         _ => {}
                     })
                     .on_tray_icon_event(|tray, event| {
@@ -3401,6 +3434,19 @@ fn main() {
                     );
                 }
                 // 只有托盘真建好了才拦截关闭；没托盘时关窗口就是退出，不能把窗口藏到找不回来
+                if !tray_ok {
+                    // QA 263：没托盘时关窗口=退出，同样要先发 Goodbye
+                    // 再走，拦下关闭、优雅退出接管（与托盘退出同路）。
+                    if let Some(window) = app.get_webview_window("main") {
+                        let handle = app.handle().clone();
+                        window.on_window_event(move |event| {
+                            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                                api.prevent_close();
+                                graceful_quit(&handle);
+                            }
+                        });
+                    }
+                }
                 if tray_ok {
                     if let Some(window) = app.get_webview_window("main") {
                         let win = window.clone();
@@ -3480,6 +3526,7 @@ fn main() {
             test_ai_connection,
             open_external_url,
             log_frontend,
+            log_frontend_verbose,
             copy_image_clipboard,
             ui_ready,
             list_categories,

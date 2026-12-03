@@ -3,7 +3,7 @@
 
 pub mod log;
 mod machine_id;
-pub use log::log_line;
+pub use log::{log_line, log_verbose};
 
 use bluelink_ai::{AiClient, AiConfig, ChatMessage, RichMessage};
 use bluelink_domain::*;
@@ -4889,7 +4889,9 @@ impl Node {
         // 文件 22.4 秒里大半是这种假校验）。从此先等出站真正排空（泵把
         // 字节全部交给无线电，outbound_lag 归零），排空期间持续发真实
         // 进度；排空后才许进「校验中」。
-        {
+        let mut early_verify: Option<(bool, Option<String>)> = None;
+        // QA 264：排空段耗时由排空块产出，与发片/等校验并列三段计时
+        let drain_ms = {
             let wire_total = (wire_bytes + 256) as f64; // 加控制帧的大致开销
             let drain_start = std::time::Instant::now();
             let mut drained = false;
@@ -4902,6 +4904,24 @@ impl Node {
                     self.verify_waiters.lock().await.remove(&transfer_id);
                     let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
                     return Ok(TransferRun::Cancelled { peer });
+                }
+                // QA 264：回执若已先到（滞留计数比真实抵达慢半拍时
+                // 会有），回执就是抵达的铁证——立刻采用，不许在排空
+                // 轮询里干等计数归零；通道已关同理交等待段收尾报错。
+                match vrx.try_recv() {
+                    Ok(v) => {
+                        // 回执到达即证明字节全部抵达：不论校验成败，
+                        // 进度都如实补满格（评审整改——失败时停在
+                        // 未满格与「已抵达」自相矛盾）。
+                        drained = true;
+                        early_verify = Some(v);
+                        break;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        log::log_verbose("files", "排空段发现校验回执通道已关闭，交等待段收尾");
+                        break;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
                 }
                 let lag = session.conn.outbound_lag();
                 if lag == 0 {
@@ -4935,7 +4955,9 @@ impl Node {
                         total: size,
                     });
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                // QA 264：轮询粒度 120→25ms——排空判定晚一步，
+                // 「校验中」的起点就晚一步，是纯死等。
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
             // 排空完成：进度如实落到已发总量（随后进「校验中」）；
             // 会话死亡/超时跳出的不发满格假进度，交给校验等待收尾报错
@@ -4948,7 +4970,8 @@ impl Node {
                     total: size,
                 });
             }
-        }
+            drain_start.elapsed().as_secs_f64() * 1000.0
+        };
         // 出站已真正排空：这才轮到对方校验，状态如实切「校验中」。
         self.emit(Event::TransferState {
             transfer_id: transfer_id.clone(),
@@ -4960,21 +4983,35 @@ impl Node {
                                                         // 60 秒超时、还误报「校验超时」失败；假唤醒查不到标记
                                                         // 就继续等，截止时刻在循环外钉死、不被唤醒续命。
         let verify_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-        let (ok, verify_reason) = loop {
-            tokio::select! {
-                r = tokio::time::timeout_at(verify_deadline, &mut vrx) => {
-                    break r
-                        .map_err(|_| ServiceError::Other("等待校验结果超时".into()))?
-                        .map_err(|_| ServiceError::Other("校验通道已关闭".into()))?;
+        let early_flag = early_verify.is_some();
+        let (ok, verify_reason) = match early_verify {
+            // QA 264：排空段已先行收到回执，直接采用；但取消若已先行
+            // 登记，仍按取消收尾——与旧版排空段逐轮查取消的口径一致，
+            // 不让先行回执把已登记的取消静默吞掉（评审整改）。
+            Some(v) => {
+                if self.take_cancelled(&transfer_id).await {
+                    self.verify_waiters.lock().await.remove(&transfer_id);
+                    let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                    return Ok(TransferRun::Cancelled { peer });
                 }
-                _ = cancel_notify.notified() => {
-                    if self.take_cancelled(&transfer_id).await {
-                        self.verify_waiters.lock().await.remove(&transfer_id);
-                        let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
-                        return Ok(TransferRun::Cancelled { peer });
+                v
+            }
+            None => loop {
+                tokio::select! {
+                    r = tokio::time::timeout_at(verify_deadline, &mut vrx) => {
+                        break r
+                            .map_err(|_| ServiceError::Other("等待校验结果超时".into()))?
+                            .map_err(|_| ServiceError::Other("校验通道已关闭".into()))?;
+                    }
+                    _ = cancel_notify.notified() => {
+                        if self.take_cancelled(&transfer_id).await {
+                            self.verify_waiters.lock().await.remove(&transfer_id);
+                            let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                            return Ok(TransferRun::Cancelled { peer });
+                        }
                     }
                 }
-            }
+            },
         };
         // 对端落盘失败（字节完整）与哈希不符分开：收尾按
         // save_failed 报，不冒充校验失败。
@@ -4983,11 +5020,13 @@ impl Node {
         log_line(
             "files",
             &format!(
-                "essential: 发送计时 {}（{} 字节）：最后一片发出→收到校验确认 {:.0} ms（发片总耗时 {:.0} ms）",
+                "essential: 发送计时 {}（{} 字节）：最后一片发出→收到校验确认 {:.0} ms（发片总耗时 {:.0} ms，排空 {:.0} ms{}）",
                 name,
                 size,
                 verify_wait_t0.elapsed().as_secs_f64() * 1000.0,
                 send_started.elapsed().as_secs_f64() * 1000.0,
+                drain_ms,
+                if early_flag { "，回执先行" } else { "" },
             ),
         );
         Ok(TransferRun::Done {

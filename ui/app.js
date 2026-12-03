@@ -2732,12 +2732,17 @@ async function loadFavList() {
 }
 
 // ---------- 彩签分类选择层 ----------
+// QA 262：点颜色只选中、不落库，备注填好点「保存」才归类——旧版点一下
+// 颜色立即保存关层，想补备注还得重开。待保存颜色放 catSelColor。
+let catSelColor = -1;
 async function openCatPop(mid, anchor) {
   state.catEditId = mid;
   await loadCategories();
   const mc = await invoke("get_message_category", { messageId: mid }).catch(() => null);
   $("cat-note").value = mc && mc.note ? mc.note : "";
-  renderCatGrid(mc ? mc.color : -1);
+  catSelColor = mc ? mc.color : -1;
+  $("cat-save").disabled = catSelColor < 0;
+  renderCatGrid(catSelColor);
   const pop = $("cat-pop");
   pop.classList.remove("hidden");
   const r = anchor && anchor.getBoundingClientRect ? anchor.getBoundingClientRect() : null;
@@ -2757,18 +2762,28 @@ function renderCatGrid(selected) {
     const b = document.createElement("button");
     b.className = "cat-swatch" + (c.color === selected ? " sel" : "");
     b.innerHTML = `<span class="cs-dot" style="background:${CAT_COLORS[c.color]}"></span><span class="cs-name">${esc(c.name)}</span>`;
-    b.addEventListener("click", async () => {
-      await invoke("set_message_category", {
-        messageId: state.catEditId,
-        color: c.color,
-        note: $("cat-note").value.trim() || null,
-      });
-      $("cat-pop").classList.add("hidden");
-      refreshAllCategoryUI(state.catEditId);
+    b.addEventListener("click", () => {
+      catSelColor = c.color;
+      grid.querySelectorAll(".cat-swatch").forEach((x) => x.classList.remove("sel"));
+      b.classList.add("sel");
+      $("cat-save").disabled = false;
     });
     grid.appendChild(b);
   }
 }
+$("cat-save").addEventListener("click", async () => {
+  if (catSelColor < 0) return;
+  await invoke("set_message_category", {
+    messageId: state.catEditId,
+    color: catSelColor,
+    note: $("cat-note").value.trim() || null,
+  });
+  $("cat-pop").classList.add("hidden");
+  refreshAllCategoryUI(state.catEditId);
+});
+$("cat-note").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("cat-save").click(); }
+});
 $("cat-clear").addEventListener("click", async () => {
   await invoke("set_message_category", { messageId: state.catEditId, color: null, note: null });
   $("cat-pop").classList.add("hidden");
@@ -4121,7 +4136,9 @@ document.addEventListener("visibilitychange", () => {
 const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden)";
 function restoreComposerFocus(source, force) {
   const note = (msg) => {
-    if (source === "backend") invoke("log_frontend", { msg }).catch(() => {});
+    // 还焦点流水归开发者模式（用户口径：普通日志只留重要的）；
+    // 真失败由 verifyComposerFocus 的「仍未恢复」essential 行定案。
+    if (source === "backend") invoke("log_frontend_verbose", { msg }).catch(() => {});
   };
   if (document.querySelector(FOCUS_BLOCKER_SEL)) {
     note("窗口恢复还焦点：有对话框/菜单/查看器打开，跳过");
@@ -4155,7 +4172,7 @@ function restoreComposerFocus(source, force) {
   // 却没回来，照样打不了字。改成先摘、隔一拍再落：blur 后等 60ms
   // 让引擎真正处理完失焦，再 focus 并走原两档复核。
   if (active === el) el.blur(); // 残留焦点先摘
-  invoke("log_frontend", { msg: `窗口恢复还焦点（${source}）：恢复前 activeElement=${activeDesc}，已还给 #${el.id}` }).catch(() => {});
+  invoke("log_frontend_verbose", { msg: `窗口恢复还焦点（${source}）：恢复前 activeElement=${activeDesc}，已还给 #${el.id}` }).catch(() => {});
   setTimeout(() => {
     // 这 60ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
     // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
@@ -4173,7 +4190,8 @@ function restoreComposerFocus(source, force) {
 // 回 BODY/发送按钮——日志全绿、人却打不了字（双机日志定案）。改成
 // 120ms/400ms 两档复核：焦点被抢到非输入元素就再聚焦一次；被用户
 // 点到别处输入控件则尊重用户、不抢；对话框打开则收手。400ms 档落
-// 一条「最终状态」日志，成功失败都如实记，下次真机一眼定案。
+// 一条「最终状态」日志：成功归开发者模式，「仍未恢复」留 essential
+// 定案（用户口径：普通日志只留重要的）。
 let focusVerifySeq = 0;
 function verifyComposerFocus(el) {
   const seq = ++focusVerifySeq;
@@ -4183,18 +4201,23 @@ function verifyComposerFocus(el) {
     const ae = document.activeElement;
     const desc = (n) => (n ? n.tagName + (n.id ? "#" + n.id : "") : "无");
     if (ae === el) {
-      if (final) invoke("log_frontend", { msg: `窗口恢复还焦点：最终确认焦点在 #${el.id}（已恢复）` }).catch(() => {});
+      if (final) invoke("log_frontend_verbose", { msg: `窗口恢复还焦点：最终确认焦点在 #${el.id}（已恢复）` }).catch(() => {});
       return;
     }
     if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA")) {
-      if (final) invoke("log_frontend", { msg: `窗口恢复还焦点：最终焦点在别处输入控件 ${desc(ae)}（用户已自行切换，不再抢）` }).catch(() => {});
+      if (final) invoke("log_frontend_verbose", { msg: `窗口恢复还焦点：最终焦点在别处输入控件 ${desc(ae)}（用户已自行切换，不再抢）` }).catch(() => {});
       return;
     }
     // 焦点落在 BODY/按钮等非输入元素：被异步重置抢走了，再聚焦一次
     el.focus();
     if (final) {
       const ae2 = document.activeElement;
-      invoke("log_frontend", { msg: `窗口恢复还焦点：最终确认焦点在 ${desc(ae2)}（${ae2 === el ? "已恢复" : "仍未恢复"}）` }).catch(() => {});
+      // 成功归开发者模式；「仍未恢复」是故障定案行，留 essential
+      if (ae2 === el) {
+        invoke("log_frontend_verbose", { msg: `窗口恢复还焦点：最终确认焦点在 ${desc(ae2)}（已恢复）` }).catch(() => {});
+      } else {
+        invoke("log_frontend", { msg: `窗口恢复还焦点：最终确认焦点在 ${desc(ae2)}（仍未恢复）` }).catch(() => {});
+      }
     }
   };
   setTimeout(() => check(false), 120);

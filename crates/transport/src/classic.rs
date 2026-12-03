@@ -201,14 +201,15 @@ mod imp {
         BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
         BluetoothFindNextDevice, BluetoothFindRadioClose, AF_BTH, BLUETOOTH_DEVICE_INFO,
         BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS, BTHPROTO_RFCOMM,
-        HBLUETOOTH_RADIO_FIND, NS_BTH, SOCKADDR_BTH,
+        HBLUETOOTH_RADIO_FIND, NS_BTH, SOCKADDR_BTH, SOL_RFCOMM, SO_BTH_MTU,
     };
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Networking::WinSock::{
-        accept, bind, closesocket, connect, getsockname, listen, recv, send, setsockopt, shutdown,
-        socket, WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO, INVALID_SOCKET,
-        RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SD_BOTH, SOCKADDR, SOCKET, SOCKET_ERROR,
-        SOCK_STREAM, SOL_SOCKET, SO_SNDTIMEO, WSADATA, WSAESETSERVICEOP, WSAQUERYSETW,
+        accept, bind, closesocket, connect, getsockname, getsockopt, listen, recv, send,
+        setsockopt, shutdown, socket, WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO,
+        INVALID_SOCKET, RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SD_BOTH, SOCKADDR, SOCKET,
+        SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_SNDTIMEO, WSADATA, WSAESETSERVICEOP,
+        WSAQUERYSETW,
     };
     use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
@@ -310,6 +311,51 @@ mod imp {
                 std::mem::size_of::<u32>() as i32,
             );
         }
+        // QA 264 诊断：读栈协商出的 RFCOMM 帧长（SO_BTH_MTU），为后续
+        // 按帧长标定发送切片提供真机数据。纯只读诊断：失败只记一行、
+        // 不影响连接。level 常量官方元数据记 SOL_RFCOMM=3，旧头文件
+        // 另有 0xFF03 一说，两者依次尝试、哪个通记哪个。
+        {
+            let mut mtu: u32 = 0;
+            let mut len = std::mem::size_of::<u32>() as i32;
+            let mut level = SOL_RFCOMM;
+            let mut rc = unsafe {
+                getsockopt(
+                    sock,
+                    level as i32,
+                    SO_BTH_MTU as i32,
+                    &mut mtu as *mut u32 as *mut u8,
+                    &mut len,
+                )
+            };
+            if rc != 0 {
+                level = 0xFF03;
+                len = std::mem::size_of::<u32>() as i32;
+                rc = unsafe {
+                    getsockopt(
+                        sock,
+                        level as i32,
+                        SO_BTH_MTU as i32,
+                        &mut mtu as *mut u32 as *mut u8,
+                        &mut len,
+                    )
+                };
+            }
+            if rc == 0 {
+                crate::probe::log(
+                    "transport",
+                    &format!(
+                        "essential: 经典连接协商 RFCOMM MTU {mtu} 字节（level {level}，发送切片上限 {SEND_SLICE} 字节，对端 {peer}）"
+                    ),
+                );
+            } else {
+                let code = unsafe { WSAGetLastError() };
+                crate::probe::log(
+                    "transport",
+                    &format!("essential: 读取协商 RFCOMM MTU 失败（WSA 错误 {code}，对端 {peer}）"),
+                );
+            }
+        }
         let (stream, ends) = channel_stream();
         let StreamEnds {
             incoming_tx,
@@ -334,14 +380,28 @@ mod imp {
             });
         }
         // 写泵：通道 → socket
+        // QA 264：每次 send() 最多喂 8KB——微软 RFCOMM 栈对大块 send
+        // 的排空节奏明显劣化：本泵旧版整条 64KB 帧一次喂入，真机同
+        // 一安装包（6.5MB）要 238 秒（约 27KB/s）；原版 Java 用 8KB
+        // 一包一 send、同机同链路只要 103 秒（约 63KB/s）。本地三组
+        // 基准（服务层/通道层/同构泵走 TCP）均在 2 万 KB/s 以上，
+        // 瓶颈只在这处喂法，遂与原版对齐。切小后 send 次数变多，
+        // 但每次都整段吃下，总量不变。
+        const SEND_SLICE: usize = 8192;
         let aired_w = aired_bytes.clone();
         std::thread::spawn(move || {
             while let Some((bytes, _slot)) = outgoing_rx.blocking_recv() {
                 let mut off = 0usize;
                 let mut failed = false;
                 while off < bytes.len() {
-                    let n =
-                        unsafe { send(sock, bytes[off..].as_ptr(), (bytes.len() - off) as i32, 0) };
+                    let n = unsafe {
+                        send(
+                            sock,
+                            bytes[off..].as_ptr(),
+                            (bytes.len() - off).min(SEND_SLICE) as i32,
+                            0,
+                        )
+                    };
                     if n <= 0 {
                         failed = true;
                         break;

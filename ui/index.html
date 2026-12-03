@@ -479,7 +479,7 @@
         </div>
         <p class="muted small">在下方「关于」里连续点击版本号三次，可开启或关闭开发者模式。开启后，连接页可切换蓝牙传输方式（经典 / BLE / SimpleBLE），并多出局域网测试通道（仅供开发调试）。正式使用请用经典蓝牙。</p>
         <h3>关于</h3>
-        <p class="muted small version-line">BlueLink <span id="set-version"></span>（重构版）</p>
+        <p class="muted small version-line">BlueLink <span id="set-version"></span>（Rust 重构版）</p>
         <div class="setting-row"><span>软件更新</span><span class="row-gap"><span id="update-status" class="muted small">仅手动检查，不会自动联网</span><button id="btn-check-update" class="btn small-btn">检查更新</button></span></div>
         <div class="setting-row"><span>作者</span><b>ZPC</b></div>
         <div class="setting-row"><span>邮箱</span><span id="author-email" class="muted small" title="双击复制">privacyporton@proton.me</span></div>
@@ -528,14 +528,15 @@
     <div id="drawer-list"></div>
   </div>
 
-  <!-- 彩签分类选择层：颜色即分类，点颜色即归类；备注优先于分类名展示 -->
+  <!-- 彩签分类选择层：颜色即分类；点颜色只是选中，点保存才归类（QA 262） -->
   <div id="cat-pop" class="hidden">
-    <div class="tag-pop-head">选择分类（点颜色即归类，再点同一颜色可更新备注）</div>
+    <div class="tag-pop-head">选择分类（点颜色选中，备注填好后点保存）</div>
     <div id="cat-grid"></div>
     <label class="field">备注（可选）<input id="cat-note" autocomplete="off" type="text" maxlength="30" placeholder="如：终版合同"></label>
     <div class="row-gap">
       <button id="cat-clear" class="btn small-btn">清除分类</button>
       <button id="cat-cancel" class="btn small-btn">取消</button>
+      <button id="cat-save" class="btn primary small-btn">保存</button>
     </div>
   </div>
 

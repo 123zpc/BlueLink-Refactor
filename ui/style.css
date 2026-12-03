@@ -388,8 +388,12 @@ section { display: flex; flex-direction: column; height: 100%; }
 .bubble.file-card .file-ico.fi-aud  { --fi-bg: rgba(176, 42, 104, 0.10); --fi-fg: #b02a68; --fi-bd: rgba(176, 42, 104, 0.28); --fi-fold: rgba(176, 42, 104, 0.45); }
 .bubble.file-card .file-ico.fi-vid  { --fi-bg: rgba(67, 56, 202, 0.10);  --fi-fg: #4338ca; --fi-bd: rgba(67, 56, 202, 0.28);  --fi-fold: rgba(67, 56, 202, 0.45); }
 .bubble.file-card .file-ico.fi-bin  { --fi-bg: rgba(71, 85, 105, 0.10);  --fi-fg: #475569; --fi-bd: rgba(71, 85, 105, 0.28);  --fi-fold: rgba(71, 85, 105, 0.45); }
-.bubble.file-card .file-ico.fi-txt  { --fi-bg: rgba(91, 99, 110, 0.10);  --fi-fg: #5b636e; --fi-bd: rgba(91, 99, 110, 0.28);  --fi-fold: rgba(91, 99, 110, 0.45); }
-.bubble.file-card .file-ico.fi-code { --fi-bg: rgba(31, 41, 55, 0.08);   --fi-fg: #1f2937; --fi-bd: rgba(31, 41, 55, 0.26);   --fi-fold: rgba(31, 41, 55, 0.42); }
+/* QA 261：txt 与 code 原是灰/深灰两块，用户实报「怎么都是灰色、太丑」——
+ * 这两类恰是最高频（粘贴转的长文.txt、代码片段），并排全灰显脏。
+ * 改配色仍走浅染纸面语言：txt 取纸色赭黄，code 取应用强调蓝；
+ * 真正的未知类型 fi-bin 保留石板灰（灰只留给「无类可归」）。 */
+.bubble.file-card .file-ico.fi-txt  { --fi-bg: rgba(161, 98, 7, 0.10);   --fi-fg: #a16207; --fi-bd: rgba(161, 98, 7, 0.30);   --fi-fold: rgba(161, 98, 7, 0.45); }
+.bubble.file-card .file-ico.fi-code { --fi-bg: rgba(37, 99, 235, 0.10);  --fi-fg: #1d4ed8; --fi-bd: rgba(37, 99, 235, 0.28);  --fi-fold: rgba(37, 99, 235, 0.45); }
 .bubble.file-card .file-ico[class*="fi-"] { background: var(--fi-bg); color: var(--fi-fg); border: 1px solid var(--fi-bd); box-sizing: border-box; position: relative; }
 /* 文档页折角（QA 249）：右上角两片三角——切角露出卡面色、折片是
  * 类别中色，标牌就成了一页被折角的纸，而不是一块色砖。 */
@@ -649,6 +653,7 @@ section { display: flex; flex-direction: column; height: 100%; }
   background: var(--bg); color: var(--text); cursor: pointer; font-size: 12.5px; text-align: left; }
 .cat-swatch:hover { border-color: var(--muted); }
 .cat-swatch.sel { border-color: var(--text); box-shadow: 0 0 0 1px var(--text) inset; }
+#cat-save { margin-left: auto; }
 .cat-swatch .cs-dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
 .cat-swatch .cs-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
