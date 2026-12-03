@@ -477,6 +477,24 @@
           <span>开发者模式</span>
           <span class="muted small">已开启</span>
         </div>
+        <div id="dev-slice-block" class="hidden">
+          <div class="setting-row"><span>当前连接协商 MTU</span><b id="dev-mtu">—</b></div>
+          <div class="setting-row">
+            <span>经典蓝牙发送切片</span>
+            <span id="slice-mode-wrap">
+              <button id="slice-mode-btn" class="btn small-btn" type="button">8192（默认） ▾</button>
+              <span id="slice-mode-menu" class="hidden"></span>
+            </span>
+          </div>
+          <div class="setting-row hidden" id="slice-custom-row">
+            <span>自定义切片（字节）</span>
+            <span class="row-gap">
+              <input id="slice-custom-input" type="number" min="512" max="65536" step="1">
+              <button id="slice-custom-save" class="btn small-btn" type="button">保存</button>
+            </span>
+          </div>
+          <p class="muted small">传文件时每次发送的字节数（512–65536），下一次连接生效。</p>
+        </div>
         <p class="muted small">在下方「关于」里连续点击版本号三次，可开启或关闭开发者模式。开启后，连接页可切换蓝牙传输方式（经典 / BLE / SimpleBLE），并多出局域网测试通道（仅供开发调试）。正式使用请用经典蓝牙。</p>
         <h3>关于</h3>
         <p class="muted small version-line">BlueLink <span id="set-version"></span>（Rust 重构版）</p>

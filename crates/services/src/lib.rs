@@ -1749,6 +1749,23 @@ impl Node {
             log::set_log_dir(std::path::Path::new(&dir));
         }
         log::set_verbose(storage.get_setting("dev_mode").ok().flatten().as_deref() == Some("1"));
+        // 经典蓝牙发送切片偏好（开发者模式 QA 266）：启动时把已保存的
+        // 设置推给传输层；运行中修改在 set_send_slice_pref 命令侧即时
+        // 应用（下一次连接生效）。非法值一律落回默认 8KB。
+        let slice_pref = match storage
+            .get_setting("classic_send_slice")
+            .ok()
+            .flatten()
+            .as_deref()
+        {
+            Some("mtu") => bluelink_transport::classic::SlicePref::FollowMtu,
+            Some(v) => v
+                .parse::<usize>()
+                .map(bluelink_transport::classic::SlicePref::Custom)
+                .unwrap_or_default(),
+            None => bluelink_transport::classic::SlicePref::Default,
+        };
+        bluelink_transport::classic::set_slice_pref(slice_pref);
         // 保存目录：优先用设置里用户自选的目录（建不出来时回落默认），否则默认目录
         let default_download_dir = data_dir.join("downloads");
         let saved_dir = storage

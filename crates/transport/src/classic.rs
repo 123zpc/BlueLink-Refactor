@@ -27,6 +27,83 @@ pub fn classic_supported() -> bool {
     cfg!(windows)
 }
 
+/// 经典蓝牙发送切片偏好（QA 266，开发者模式可调）：决定写泵每次
+/// send() 喂给微软 RFCOMM 栈的字节数。三档真机标定（见 imp 内
+/// SEND_SLICE 注释）后默认固定 8KB；跟随帧长与自定义只供开发者
+/// 模式做标定实验，改后下一次连接生效。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlicePref {
+    /// 固定 8192 字节（真机标定的最优档）。
+    #[default]
+    Default,
+    /// 按连接协商出的 RFCOMM 帧长（钳制到 [SLICE_MIN, 8192]）。
+    FollowMtu,
+    /// 自定义字节数（写入时钳制到 [SLICE_MIN, SLICE_MAX]）。
+    Custom(usize),
+}
+
+/// 自定义切片下限：再小 send() 的调用开销压过收益（1011 实测已明显变慢）。
+pub const SLICE_MIN: usize = 512;
+/// 自定义切片上限：一整条上层消息（64KB）一次喂完，即整帧旧行为。
+pub const SLICE_MAX: usize = 65536;
+
+static SLICE_PREF: std::sync::RwLock<SlicePref> = std::sync::RwLock::new(SlicePref::Default);
+
+/// 设置发送切片偏好（应用启动时从设置载入、开发者模式修改时即时调用）。
+pub fn set_slice_pref(pref: SlicePref) {
+    let pref = match pref {
+        SlicePref::Custom(n) => SlicePref::Custom(n.clamp(SLICE_MIN, SLICE_MAX)),
+        p => p,
+    };
+    if let Ok(mut g) = SLICE_PREF.write() {
+        *g = pref;
+    }
+}
+
+/// 当前发送切片偏好。
+pub fn slice_pref() -> SlicePref {
+    SLICE_PREF.read().map(|g| *g).unwrap_or_default()
+}
+
+/// 当前经典连接协商出的 RFCOMM MTU（字节）；无经典连接时为 None。
+/// 仅供开发者模式展示，连接断开后由泵线程退出时清掉。打包格式：
+/// 高 32 位是连接代际号（每次写入递增）、低 32 位是 MTU 值——清除
+/// 时代际与值都对上才生效：同一对端协商出的 MTU 往往相同，只比
+/// 值的话旧连接的泵晚退出会把新连接的展示值误清（ABA）。
+static ACTIVE_MTU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_MTU_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 读取当前经典连接的协商 MTU（无连接返回 None）。
+pub fn active_mtu() -> Option<u32> {
+    match ACTIVE_MTU.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => None,
+        packed => Some(packed as u32),
+    }
+}
+
+/// 写入本连接的协商 MTU，返回清除时要出示的代际号。
+#[cfg_attr(not(windows), allow(dead_code))] // 仅 Windows imp 调用
+pub(crate) fn set_active_mtu(v: u32) -> u64 {
+    let gen = ACTIVE_MTU_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    ACTIVE_MTU.store(
+        (gen << 32) | u64::from(v),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    gen
+}
+
+/// 清除协商 MTU 记录；代际与值都对上才清（本连接的泵退出时调用，
+/// 读泵写泵各清一次，第二次必然对不上、无害）。
+#[cfg_attr(not(windows), allow(dead_code))] // 仅 Windows imp 调用
+pub(crate) fn clear_active_mtu(gen: u64, mtu: u32) {
+    let _ = ACTIVE_MTU.compare_exchange(
+        (gen << 32) | u64::from(mtu),
+        0,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
 /// 经典设备 ID 前缀：扫描结果与 BLE 的平台 ID 区分，连接时据此解析 MAC。
 #[cfg_attr(not(windows), allow(dead_code))] // 非 Windows 平台仅测试引用
 const ID_PREFIX: &str = "classic:";
@@ -189,8 +266,9 @@ mod imp {
     // 比结构体字面量更不易漏字段，故本模块豁免这条 clippy 规则。
     #![allow(clippy::field_reassign_with_default)]
     use super::{
-        civil_to_unix_secs, device_id, heard_this_round, mac_from_device_id, mac_to_string, Conn,
-        FoundDevice, TransportError,
+        civil_to_unix_secs, clear_active_mtu, device_id, heard_this_round, mac_from_device_id,
+        mac_to_string, set_active_mtu, slice_pref, Conn, FoundDevice, SlicePref, TransportError,
+        SLICE_MIN,
     };
     use crate::ble::{channel_stream, StreamEnds};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -224,12 +302,12 @@ mod imp {
     /// 服务端 RFCOMM 端口（老版本固定用 7；SDP 注册会把实际地址发布出去，
     /// 客户端经 SDP 解析通道，不依赖端口写死）。
     const SERVER_PORT: u32 = 7;
-    /// QA 264 发送切片的上下界：写泵每次 send() 的字节数取协商 MTU，
-    /// 但不小于 512（防异常小的协商值把调用次数放大到无意义）、不
-    /// 大于 8192（8KB 是 v1.1.2 真机验证过可用的上限；MTU 读取失败
-    /// 时也回落到 8192，即上一版的行为）。
-    const SEND_SLICE_CAP: usize = 8192;
-    const SEND_SLICE_FLOOR: usize = 512;
+    /// QA 264 发送切片：写泵每次 send() 最多喂 8KB。真机标定三档
+    /// 的净发片速率（同一 6.5MB 文件）：整条 64KB 约 28KB/s、8KB
+    /// 约 36.6KB/s、按协商帧长 1011 字节约 20KB/s（v1.1.3 三笔实
+    /// 测）——8KB 最优，与原版 Java 的喂法一致。协商 MTU 仍读出
+    /// 来记日志，只作诊断、不再决定切片。
+    const SEND_SLICE: usize = 8192;
     /// Inquiry 超时倍数（单位 1.28 秒）：8 ≈ 10.2 秒一轮，与老版本 10 秒扫描相当。
     const INQUIRY_TIMEOUT_MULTIPLIER: u8 = 8;
 
@@ -317,15 +395,17 @@ mod imp {
                 std::mem::size_of::<u32>() as i32,
             );
         }
-        // QA 264：读栈协商出的 RFCOMM 帧长（SO_BTH_MTU），写泵切片
-        // 直接按它走（v1.1.3）：v1.1.2 真机实测 MTU=1011、8KB 切片
-        // 同文件 186 秒（老版 103 秒），梯度证据（64KB→238 秒、
-        // 8KB→186 秒）指向切片继续缩小到帧长。level 常量官方元数据
-        // 记 SOL_RFCOMM=3，旧头文件另有 0xFF03 一说，两者依次尝试、
-        // 哪个通记哪个；读失败回落 8KB 切片（v1.1.2 的行为），只记
-        // 一行、不影响连接。切片只决定 send() 的调用粒度，字节流
-        // 本身一字不变，协议与接收端无感知。
-        let send_slice: usize = {
+        // QA 264/266：读栈协商出的 RFCOMM 帧长（SO_BTH_MTU），记
+        // 入日志并存下供开发者模式展示；发送切片按偏好定（默认
+        // 8KB；开发者模式可改跟随帧长或自定义，见 SlicePref）。
+        // v1.1.3 曾默认按帧长走（实测 1011），三笔真机数据净发片
+        // 只有约 20KB/s、明显劣于 8KB 的约 36.6KB/s，故默认回
+        // 8KB、帧长只作可选实验档。level 常量官方元数据记
+        // SOL_RFCOMM=3，旧头文件另有 0xFF03 一说，两者依次尝试、
+        // 哪个通记哪个；读失败只记一行、不影响连接。切片只决定
+        // send() 的调用粒度，字节流本身一字不变，协议与接收端
+        // 无感知。
+        let (send_slice, negotiated_mtu): (usize, Option<(u32, u64)>) = {
             let mut mtu: u32 = 0;
             let mut len = std::mem::size_of::<u32>() as i32;
             let mut level = SOL_RFCOMM;
@@ -351,25 +431,34 @@ mod imp {
                     )
                 };
             }
-            if rc == 0 {
-                let slice = mtu.clamp(SEND_SLICE_FLOOR as u32, SEND_SLICE_CAP as u32) as usize;
+            let negotiated = if rc == 0 { Some(mtu) } else { None };
+            // 展示值写入并领代际号；返回值 (MTU, 代际) 随连接带走，
+            // 泵退出时凭它清除（见 clear_active_mtu 的 ABA 说明）。
+            let negotiated = negotiated.map(|m| (m, set_active_mtu(m)));
+            let slice = match slice_pref() {
+                SlicePref::Default => SEND_SLICE,
+                SlicePref::FollowMtu => negotiated
+                    .map(|(m, _)| m.clamp(SLICE_MIN as u32, SEND_SLICE as u32) as usize)
+                    .unwrap_or(SEND_SLICE),
+                SlicePref::Custom(n) => n,
+            };
+            if let Some((m, _)) = negotiated {
                 crate::probe::log(
                     "transport",
                     &format!(
-                        "essential: 经典连接协商 RFCOMM MTU {mtu} 字节（level {level}，发送切片 {slice} 字节，对端 {peer}）"
+                        "essential: 经典连接协商 RFCOMM MTU {m} 字节（level {level}，发送切片 {slice} 字节，对端 {peer}）"
                     ),
                 );
-                slice
             } else {
                 let code = unsafe { WSAGetLastError() };
                 crate::probe::log(
                     "transport",
                     &format!(
-                        "essential: 读取协商 RFCOMM MTU 失败（WSA 错误 {code}，对端 {peer}），发送切片回落 {SEND_SLICE_CAP} 字节"
+                        "essential: 读取协商 RFCOMM MTU 失败（WSA 错误 {code}，对端 {peer}），发送切片 {slice} 字节"
                     ),
                 );
-                SEND_SLICE_CAP
             }
+            (slice, negotiated)
         };
         let (stream, ends) = channel_stream();
         let StreamEnds {
@@ -391,15 +480,19 @@ mod imp {
                         break;
                     }
                 }
+                // 连接已断：清掉本连接的协商 MTU 展示值（QA 266）
+                if let Some((m, g)) = negotiated_mtu {
+                    clear_active_mtu(g, m);
+                }
                 // 本线程的 tx 随线程结束丢弃；conn_from_socket 里那份也已丢弃 → 读端 EOF
             });
         }
         // 写泵：通道 → socket
-        // QA 264：每次 send() 按连接协商帧长切片（send_slice 在上方
-        // 读 MTU 时定下）——微软 RFCOMM 栈对大块 send 的排空节奏明
-        // 显劣化：整条 64KB 一次喂入真机 238 秒、8KB 切片 186 秒、
-        // 老版 Java 8KB 喂法 103 秒（同机同链路同文件）。切片只改
-        // 调用粒度：部分写仍按 off 续写，字节流一字不变。
+        // QA 264：每次 send() 最多喂 8KB（send_slice，三档真机标定
+        // 的最优值，见 SEND_SLICE 注释）——整条 64KB 一次喂入真机
+        // 238 秒、8KB 切片 186 秒、老版 Java 8KB 喂法 103 秒（同机
+        // 同链路同文件）。切片只改调用粒度：部分写仍按 off 续写，
+        // 字节流一字不变。
         let aired_w = aired_bytes.clone();
         std::thread::spawn(move || {
             while let Some((bytes, _slot)) = outgoing_rx.blocking_recv() {
@@ -425,6 +518,10 @@ mod imp {
                 }
                 // 整条消息已交给套接字：记空中字节（#12 排空判定）
                 aired_w.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            // 写泵退出 = 连接收尾：清掉本连接的协商 MTU 展示值（QA 266）
+            if let Some((m, g)) = negotiated_mtu {
+                clear_active_mtu(g, m);
             }
             unsafe {
                 shutdown(sock, SD_BOTH);
@@ -1430,6 +1527,34 @@ pub use imp::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 切片偏好默认与自定义钳制() {
+        // QA 266：出厂默认 Default（8KB）；Custom 写入时钳制到
+        // [SLICE_MIN, SLICE_MAX]；测完恢复默认，不污染其他测试。
+        assert_eq!(slice_pref(), SlicePref::Default);
+        set_slice_pref(SlicePref::Custom(100));
+        assert_eq!(slice_pref(), SlicePref::Custom(SLICE_MIN));
+        set_slice_pref(SlicePref::Custom(999_999));
+        assert_eq!(slice_pref(), SlicePref::Custom(SLICE_MAX));
+        set_slice_pref(SlicePref::Custom(4096));
+        assert_eq!(slice_pref(), SlicePref::Custom(4096));
+        set_slice_pref(SlicePref::FollowMtu);
+        assert_eq!(slice_pref(), SlicePref::FollowMtu);
+        set_slice_pref(SlicePref::Default);
+        assert_eq!(slice_pref(), SlicePref::Default);
+        // 协商 MTU 展示值：未连接为 None（本测试环境无真实连接）
+        assert_eq!(active_mtu(), None);
+        // 代际令牌（评审修复）：同值重写后，旧连接的代际清不掉新值，
+        // 只有本连接的代际才清得掉——防快速重连同设备时 ABA 误清。
+        let g1 = set_active_mtu(1011);
+        assert_eq!(active_mtu(), Some(1011));
+        let g2 = set_active_mtu(1011);
+        clear_active_mtu(g1, 1011);
+        assert_eq!(active_mtu(), Some(1011));
+        clear_active_mtu(g2, 1011);
+        assert_eq!(active_mtu(), None);
+    }
 
     #[test]
     fn mac格式化与解析互逆() {

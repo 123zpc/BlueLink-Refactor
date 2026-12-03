@@ -330,6 +330,20 @@ section { display: flex; flex-direction: column; height: 100%; }
   border: none; background: none; color: var(--text); font-size: 13px; border-radius: 6px;
   cursor: pointer; white-space: nowrap; }
 #clip-mode-menu button:hover, #clip-count-menu button:hover { background: var(--hover); }
+/* 开发者模式发送切片自绘下拉（QA 266）：与 #clip-mode-menu 同一套视觉令牌与实现 */
+#slice-mode-wrap { position: relative; display: inline-flex; flex: none; }
+#slice-mode-btn { white-space: nowrap; }
+#slice-mode-menu { position: absolute; right: 0; top: calc(100% + 6px); min-width: 168px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18); z-index: 5; padding: 4px; }
+#slice-mode-menu.hidden { display: none; }
+#slice-mode-menu button { display: block; width: 100%; text-align: left; padding: 7px 10px;
+  border: none; background: none; color: var(--text); font-size: 13px; border-radius: 6px;
+  cursor: pointer; white-space: nowrap; }
+#slice-mode-menu button:hover { background: var(--hover); }
+#slice-custom-input { width: 110px; padding: 7px 10px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--panel); color: var(--text); font-size: 13px; }
+#slice-custom-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
 /* 快捷键录制框：只读输入，点中后按组合键录入；录制中描边提示 */
 #clip-hotkey-input { width: 170px; padding: 7px 10px; border: 1px solid var(--border);
   border-radius: 8px; background: var(--panel); color: var(--text); font-size: 13px; cursor: pointer; }

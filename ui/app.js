@@ -1082,6 +1082,8 @@ function syncPeerHead() {
     txt.textContent = "已连接";
   }
   $("nav-conn-dot").classList.toggle("on", !!state.connected);
+  // 连接状态变化时顺手刷新开发者区的协商 MTU 展示（QA 266）
+  refreshDevMtu();
 }
 $("btn-go-connect").addEventListener("click", () => switchView("connect"));
 document.querySelector(".capsule").addEventListener("click", () => switchView("connect"));
@@ -1119,6 +1121,8 @@ function switchView(view) {
   syncSettingsLiveTimer();
   // 置顶栏按视图各一份（⑲）：进聊天/AI 页时都刷新到本会话的置顶
   if (view === "ai" || view === "chat") refreshPinBar();
+  // 进设置页时刷新开发者区的协商 MTU 展示（QA 266，非开发者模式内部会跳过）
+  if (view === "settings") refreshDevMtu();
   // #21：切页后可见中的 toast 按新页面的输入框重新锚定
   if (typeof toastVisible === "function" && toastVisible()) positionToast();
 }
@@ -2365,6 +2369,10 @@ function applyDevMode(on) {
   }
   const row = $("dev-mode-row");
   if (row) row.classList.toggle("hidden", !on);
+  // 发送切片偏好块（QA 266）随开发者模式显隐；开启时载入当前值与协商 MTU
+  const sliceBlock = $("dev-slice-block");
+  if (sliceBlock) sliceBlock.classList.toggle("hidden", !on);
+  if (on) { loadSlicePref(); refreshDevMtu(); }
   // 状态卡的 SimpleBLE 行、传输选择随开发者模式重新计算
   refreshBtState();
   // 上次连接卡的可见性与开发者模式相关（局域网/SimpleBLE 记录），一并刷新
@@ -4133,7 +4141,7 @@ let pageWasHidden = false;
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) pageWasHidden = true;
 });
-const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden)";
+const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden), #slice-mode-menu:not(.hidden)";
 function restoreComposerFocus(source, force) {
   const note = (msg) => {
     // 还焦点流水归开发者模式（用户口径：普通日志只留重要的）；
@@ -4608,6 +4616,78 @@ setupMenuDropdown("clip-count-btn", "clip-count-menu",
     showToast(`每次同步条数已设为：最新 ${v} 条`);
     loadClipboardSync();
   });
+// ---------- 开发者模式：经典蓝牙发送切片偏好（QA 266） ----------
+// 存后端设置 classic_send_slice："default"（8KB）/ "mtu"（跟随协商
+// 帧长）/ 数字字符串（自定义）。改后下一次连接生效（写泵在连接
+// 建立时读偏好定切片）。协商 MTU 展示值取自当前经典连接，进设置
+// 页、开关开发者模式与连接状态变化时刷新。
+let slicePref = "default";
+const SLICE_PRESETS = ["1024", "2048", "4096", "16384", "32768", "65536"];
+function slicePrefLabel(v) {
+  if (v === "mtu") return "跟随协商帧长";
+  if (v === "default") return "8192（默认）";
+  if (v === "65536") return "65536（整帧）";
+  return String(v);
+}
+function sliceMenuCurrent() {
+  if (slicePref === "default" || slicePref === "mtu") return slicePref;
+  return SLICE_PRESETS.includes(slicePref) ? slicePref : "custom";
+}
+function renderSlicePref() {
+  $("slice-mode-btn").textContent = slicePrefLabel(slicePref) + " ▾";
+  const custom = sliceMenuCurrent() === "custom";
+  $("slice-custom-row").classList.toggle("hidden", !custom);
+  if (custom) $("slice-custom-input").value = slicePref;
+}
+async function loadSlicePref() {
+  try { slicePref = await invoke("get_send_slice_pref"); }
+  catch { slicePref = "default"; }
+  renderSlicePref();
+}
+async function saveSlicePref(v) {
+  try {
+    await invoke("set_send_slice_pref", { pref: v });
+    slicePref = v;
+    renderSlicePref();
+    showToast("发送切片已设为 " + slicePrefLabel(v) + "，下一次连接生效");
+  } catch (e) { showToast("保存发送切片失败：" + e); }
+}
+setupMenuDropdown("slice-mode-btn", "slice-mode-menu",
+  [["default", "8192（默认）"], ["mtu", "跟随协商帧长"],
+   ["1024", "1024"], ["2048", "2048"], ["4096", "4096"],
+   ["16384", "16384"], ["32768", "32768"], ["65536", "65536（整帧）"],
+   ["custom", "自定义…"]],
+  () => sliceMenuCurrent(),
+  async (v) => {
+    if (v === "custom") {
+      $("slice-custom-row").classList.remove("hidden");
+      const inp = $("slice-custom-input");
+      if (!inp.value) inp.value = (slicePref === "default" || slicePref === "mtu") ? "8192" : slicePref;
+      inp.focus();
+      inp.select();
+      return;
+    }
+    await saveSlicePref(v);
+  });
+$("slice-custom-save").addEventListener("click", async () => {
+  const raw = Number($("slice-custom-input").value);
+  if (!Number.isInteger(raw)) { showToast("请输入 512–65536 之间的整数"); return; }
+  const n = Math.min(65536, Math.max(512, raw));
+  $("slice-custom-input").value = n;
+  await saveSlicePref(String(n));
+});
+$("slice-custom-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); $("slice-custom-save").click(); }
+});
+async function refreshDevMtu() {
+  if (!state.devMode) return;
+  const el = $("dev-mtu");
+  if (!el) return;
+  try {
+    const v = await invoke("get_classic_mtu");
+    el.textContent = v ? v + " 字节" : "—（未连接）";
+  } catch { el.textContent = "—"; }
+}
 // ---------- 输入框发送/换行键（v1.0.4 复测 #4，用户拍板自由录制）
 // 口径：只能设回车键的组合（裸 Enter 或带 Ctrl/Alt/Shift/Super 的
 // Enter），发送键与换行键不得相同；默认 Enter 发送、Shift+Enter

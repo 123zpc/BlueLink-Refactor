@@ -419,6 +419,66 @@ fn set_bt_transport(state: State<'_, AppState>, transport: String) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
+/// 读取开发者模式的经典蓝牙发送切片偏好（设置键 classic_send_slice）：
+/// "default"（固定 8KB）/ "mtu"（跟随协商帧长）/ 数字字符串（自定义
+/// 字节数）。非法或未设置一律按 "default" 返回。
+#[tauri::command]
+fn get_send_slice_pref(state: State<'_, AppState>) -> Result<String, String> {
+    let raw = state
+        .node
+        .storage
+        .get_setting("classic_send_slice")
+        .map_err(|e| e.to_string())?;
+    // 数字一律先钳制再返回：设置被外部改出界时，展示值与实际生效
+    // 值（传输层载入时钳制）保持一致。
+    Ok(match raw.as_deref() {
+        Some("mtu") => "mtu".to_string(),
+        Some(v) => v
+            .parse::<usize>()
+            .map(|n| {
+                n.clamp(
+                    bluelink_transport::classic::SLICE_MIN,
+                    bluelink_transport::classic::SLICE_MAX,
+                )
+                .to_string()
+            })
+            .unwrap_or_else(|_| "default".to_string()),
+        None => "default".to_string(),
+    })
+}
+
+/// 保存发送切片偏好并即时推给传输层（下一次连接生效）；仅开发者
+/// 模式可用。自定义值钳制到 [512, 65536]，非法值落回默认。
+#[tauri::command]
+fn set_send_slice_pref(state: State<'_, AppState>, pref: String) -> Result<(), String> {
+    require_dev_mode(&state)?;
+    use bluelink_transport::classic::SlicePref;
+    let (stored, tpref) = if pref == "mtu" {
+        ("mtu".to_string(), SlicePref::FollowMtu)
+    } else if let Ok(n) = pref.parse::<usize>() {
+        let n = n.clamp(
+            bluelink_transport::classic::SLICE_MIN,
+            bluelink_transport::classic::SLICE_MAX,
+        );
+        (n.to_string(), SlicePref::Custom(n))
+    } else {
+        ("default".to_string(), SlicePref::Default)
+    };
+    state
+        .node
+        .storage
+        .set_setting("classic_send_slice", &stored)
+        .map_err(|e| e.to_string())?;
+    bluelink_transport::classic::set_slice_pref(tpref);
+    Ok(())
+}
+
+/// 当前经典连接协商出的 RFCOMM MTU（开发者模式展示用；未连接为 null）。
+#[tauri::command]
+fn get_classic_mtu() -> Option<u32> {
+    bluelink_transport::classic::active_mtu()
+}
+
 fn require_dev_mode(state: &AppState) -> Result<(), String> {
     if dev_mode_on(state) {
         Ok(())
@@ -3481,6 +3541,9 @@ fn main() {
             bt_connect,
             get_dev_mode,
             set_dev_mode,
+            get_send_slice_pref,
+            set_send_slice_pref,
+            get_classic_mtu,
             get_bt_transport,
             set_bt_transport,
             start_listening,
