@@ -689,7 +689,7 @@ enum TransferRun {
     },
 }
 
-/// 已备好的待发文件（消息已落库上屏、尚未开传）：prepare_file_send
+/// 已备好的待发文件（消息已落库上屏、尚未开传）：complete_file_send
 /// 的产物，send_file / send_files_batch 据此跑传输并收尾。
 struct PreparedFileSend {
     msg_id: String,
@@ -698,6 +698,21 @@ struct PreparedFileSend {
     sha: String,
     transfer_id: String,
     path: PathBuf,
+}
+
+/// 已宣布的待发文件（QA 267 气泡先行）：消息与文件记录已落库、
+/// MessageNew 已上屏，哈希还在后台任务里算——complete_file_send
+/// 拿到哈希、回写记录并派生传输 ID 后才成为 PreparedFileSend。
+/// 文件记录先以空哈希落库：哈希窗口期内气泡被点开（file_info/
+/// 改名/预览）也查得到记录，不会报缺失。
+struct AnnouncedFileSend {
+    msg_id: String,
+    file_id: String,
+    name: String,
+    size: u64,
+    path: PathBuf,
+    /// 后台哈希任务：产出（哈希，耗时毫秒）。
+    hash_task: tokio::task::JoinHandle<Result<(String, u128), ServiceError>>,
 }
 
 pub fn derive_transfer_id(file_sha: &str, peer_id: &str) -> String {
@@ -775,9 +790,61 @@ fn zstd_compress(data: &[u8]) -> Option<Vec<u8>> {
     zstd::bulk::compress(data, ZSTD_LEVEL).ok()
 }
 
+/// 剪贴板图片备料：zstd 压缩，压完不更小则直传原始 RGBA。
+/// 返回实际发送的字节与压缩标志——大小上限按这份字节算。
+fn clip_image_payload(rgba: Vec<u8>) -> (Vec<u8>, u8) {
+    match zstd_compress(&rgba).filter(|c| c.len() < rgba.len()) {
+        Some(c) => (c, COMP_ZSTD),
+        None => (rgba, COMP_NONE),
+    }
+}
+
 /// 剪贴板单份内容上限（2MB）：文字按字节数、图片按压缩后实际发送大小算，
-/// 超限跳过同步并记日志（不打扰用户）。
+/// 超限跳过同步并记日志（不打扰用户）。接收侧始终按这个硬顶验收，
+/// 保证对端无论把发送上限设成多少都接得住；它同时是两个可调上限
+/// 的钳制上限。
 pub const CLIPBOARD_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// 同步上限的可调范围与默认（单位 KB）：自动/手动两个设置共用，
+/// 分别存设置键 clip_auto_max_kb / clip_manual_max_kb（KB 整数串）。
+const CLIP_MAX_MIN_KB: usize = 16;
+const CLIP_MAX_MAX_KB: usize = CLIPBOARD_MAX_BYTES / 1024;
+const CLIP_MAX_DEFAULT_KB: usize = 64;
+
+/// 自动同步单份上限的默认值（64KB）：设置缺失/非法时的兜底。
+pub const CLIPBOARD_AUTO_MAX_BYTES: usize = CLIP_MAX_DEFAULT_KB * 1024;
+
+/// 上限设置值的钳制：0 与负数视为无效落默认，其余钳到可调范围。
+fn clamp_clip_max_kb(n: i64) -> usize {
+    if n <= 0 {
+        CLIP_MAX_DEFAULT_KB
+    } else {
+        (n as usize).clamp(CLIP_MAX_MIN_KB, CLIP_MAX_MAX_KB)
+    }
+}
+
+/// 解析设置库里的上限字符串：解析不了（缺失/空/非数字）落默认。
+fn parse_clip_max_kb(raw: Option<&str>) -> usize {
+    match raw.and_then(|s| s.trim().parse::<i64>().ok()) {
+        Some(n) => clamp_clip_max_kb(n),
+        None => CLIP_MAX_DEFAULT_KB,
+    }
+}
+
+/// 大小门：线上字节数超过给定上限即超限（自动/手动路径共用，
+/// 上限由各自的运行时设置给出）。
+fn clip_over_limit(wire_len: usize, limit: usize) -> bool {
+    wire_len > limit
+}
+
+/// 上限字节数的人话写法（日志用）：整 MB 写 MB，其余写 KB。
+fn clip_limit_label(bytes: usize) -> String {
+    if bytes.is_multiple_of(1024 * 1024) {
+        format!("{}MB", bytes / (1024 * 1024))
+    } else {
+        format!("{}KB", bytes / 1024)
+    }
+}
 
 /// 一份剪贴板内容（本轮只同步文字与位图，文件列表不做）。
 #[derive(Debug, Clone, PartialEq)]
@@ -1298,12 +1365,14 @@ struct ClipGuard {
     write_backoff_until: Option<std::time::Instant>,
     /// 上次记录「读剪贴板被占用」的时刻（限频：每分钟至多一条）。
     last_read_fail_log: Option<std::time::Instant>,
-    /// 剪贴板图片因出站繁忙被延后的次数（v2.6.5，#18）：BLE 家族上大图
-    /// 是背景流量，出站队列有货时先让行聊天/控制帧，延后不丢、下一拍
-    /// 再试；连续延后到上限后照常发送，不许饿死。
+    /// 剪贴板内容因出站繁忙被延后的次数（v2.6.5，#18；QA 268 起文字
+    /// 图片共用）：剪贴板同步是背景流量，出站队列有货时先让行聊天/
+    /// 控制帧，延后不丢、下一拍再试；连续延后到上限后照常发送，
+    /// 不许饿死。裁决见 defer_verdict。
     clip_defer_count: u32,
-    /// 正在延后的图片哈希（v2.6.5 评审补强）：延后期间用户复制了新图
-    /// （哈希变了）要把延后计数清零重新让行，不能继承旧图的计数。
+    /// 正在延后的内容哈希（v2.6.5 评审补强）：延后期间用户复制了新
+    /// 内容（哈希变了）要把延后计数清零重新让行，不能继承旧内容的
+    /// 延后进度。
     clip_defer_hash: Option<String>,
     /// 本进程经同步路径实际写入系统剪贴板的累计次数（#16 埋点）：
     /// 真机再现「历史多一条」时，日志里第 N 次写入可逐次对账。
@@ -1327,6 +1396,21 @@ const CLIP_HISTORY_CAP: usize = 10;
 
 /// 应用哈希账容量：覆盖整批（最大 5 条 × 线缆+回读两哈希）再留余量。
 const CLIP_APPLIED_CAP: usize = 16;
+
+/// #18 让行阈值：出站滞留超过 64KB 视为繁忙（多半是文件传输在跑）。
+const CLIP_DEFER_LAG_BYTES: u64 = 64 * 1024;
+
+/// #18 防饿死上限：连续延后满 15 拍（约 10 秒）后照常发送。
+const CLIP_DEFER_MAX_TICKS: u32 = 15;
+
+/// #18 延后裁决（文字/图片共用，见 ClipGuard::defer_verdict）。
+enum ClipDefer {
+    /// 本拍照常发送（不繁忙，或连延到上限强发）；延后账已清零。
+    Send,
+    /// 本拍延后：不发送、不登记任何账，下一拍凭序号差重试。
+    /// first 表示这份内容第一次被延后（调用方据此记一行日志）。
+    Defer { first: bool },
+}
 
 impl ClipGuard {
     /// 发送/观察落实后推进序号基线（与 note_sent/note_observed 分开
@@ -1421,6 +1505,28 @@ impl ClipGuard {
                 self.sent.pop_front();
             }
         }
+    }
+
+    /// #18 延后裁决（文字/图片共用）：出站繁忙时本拍让行还是照发。
+    /// 按内容哈希记账：延后期间换了新内容，计数清零重新让行，不
+    /// 继承旧内容的进度；连延到上限强发，不许饿死。判 Send 时顺手
+    /// 把延后账清零（旧文字路径发送前手动清账即此语义）。
+    fn defer_verdict(&mut self, hash: &str, lag: u64) -> ClipDefer {
+        if lag > CLIP_DEFER_LAG_BYTES {
+            if self.clip_defer_hash.as_deref() != Some(hash) {
+                self.clip_defer_hash = Some(hash.to_string());
+                self.clip_defer_count = 0;
+            }
+            if self.clip_defer_count < CLIP_DEFER_MAX_TICKS {
+                self.clip_defer_count += 1;
+                return ClipDefer::Defer {
+                    first: self.clip_defer_count == 1,
+                };
+            }
+        }
+        self.clip_defer_count = 0;
+        self.clip_defer_hash = None;
+        ClipDefer::Send
     }
 
     /// apply 裁决：回声/本机已有/真新内容。
@@ -1955,6 +2061,33 @@ impl Node {
     /// 是否已连接。
     pub async fn is_connected(&self) -> bool {
         self.peer.lock().await.is_some()
+    }
+
+    /// 当前会话的对端名与传输方式（QA 269 适配器看门狗附上下文
+    /// 用，只读快照；未连接返回 None）。传输方式按设备 ID 前缀
+    /// 粗分：classic: = 经典蓝牙、tcp: = 局域网、其余 = BLE 家族。
+    pub async fn session_context(&self) -> Option<(String, String)> {
+        let session = self.peer.lock().await.clone()?;
+        let peer = &session.peer;
+        let kind = if peer.device_id.starts_with("classic:") {
+            "经典蓝牙"
+        } else if peer.device_id.starts_with("tcp:") {
+            "局域网"
+        } else {
+            "BLE"
+        };
+        Some((peer.name.clone(), kind.to_string()))
+    }
+
+    /// 是否有文件传输在飞（发送或接收，QA 269 看门狗附上下文用，
+    /// 只读快照；口径与心跳判死的 busy 守卫一致取发送+接收两账）。
+    pub async fn any_transfer_in_flight(&self) -> bool {
+        let send_busy = self
+            .send_active
+            .lock()
+            .map(|m| !m.is_empty())
+            .unwrap_or(false);
+        send_busy || !self.recv_files.lock().await.is_empty()
     }
 
     /// 登记一次出站连接尝试（双边同连仲裁用）：bt_connect 在传输连接前
@@ -2714,7 +2847,15 @@ impl Node {
             );
             let dialer = self.reconnect_dialer.lock().await.clone();
             let Some(dialer) = dialer else { break false };
-            let _ = dialer(self.clone(), target.clone(), gen).await;
+            // 逐次失败留痕（QA 269）：过去拨号结果被直接丢弃，日志
+            // 里只有「第 N 次尝试」没有失败原因——适配器消失时每
+            // 次撞到的错误码正是定案证据，必须逐次记下。
+            let dial_result = dialer(self.clone(), target.clone(), gen).await;
+            if let Err(e) = &dial_result {
+                if !self.is_connected().await {
+                    log::log_line("conn", &format!("自动重连：第 {attempt} 次尝试失败：{e}"));
+                }
+            }
             if self.is_connected().await {
                 log::log_line(
                     "conn",
@@ -3728,6 +3869,57 @@ impl Node {
         Ok(())
     }
 
+    /// 自动同步单份上限（设置键 clip_auto_max_kb，存 KB 整数）：只
+    /// 约束自动单条路径。与其他剪贴板设置同口径——每次直读设置
+    /// 库，改完即时生效、不用重启；非法/缺失落默认 64KB。
+    pub fn clipboard_auto_max_kb(&self) -> usize {
+        parse_clip_max_kb(
+            self.storage
+                .get_setting("clip_auto_max_kb")
+                .ok()
+                .flatten()
+                .as_deref(),
+        )
+    }
+
+    /// 自动同步单份上限（字节口径，大小门用）。
+    pub fn clipboard_auto_max_bytes(&self) -> usize {
+        self.clipboard_auto_max_kb() * 1024
+    }
+
+    pub fn set_clipboard_auto_max_kb(&self, kb: usize) -> Result<(), ServiceError> {
+        let kb = clamp_clip_max_kb(kb as i64);
+        self.storage
+            .set_setting("clip_auto_max_kb", &kb.to_string())?;
+        log::log_line("clipboard", &format!("剪贴板自动同步上限：{kb} KB"));
+        Ok(())
+    }
+
+    /// 手动同步单份上限（设置键 clip_manual_max_kb，存 KB 整数）：
+    /// 约束手动/批量发送路径。接收侧不跟它走（始终 2MB 硬顶）。
+    pub fn clipboard_manual_max_kb(&self) -> usize {
+        parse_clip_max_kb(
+            self.storage
+                .get_setting("clip_manual_max_kb")
+                .ok()
+                .flatten()
+                .as_deref(),
+        )
+    }
+
+    /// 手动同步单份上限（字节口径，大小门用）。
+    pub fn clipboard_manual_max_bytes(&self) -> usize {
+        self.clipboard_manual_max_kb() * 1024
+    }
+
+    pub fn set_clipboard_manual_max_kb(&self, kb: usize) -> Result<(), ServiceError> {
+        let kb = clamp_clip_max_kb(kb as i64);
+        self.storage
+            .set_setting("clip_manual_max_kb", &kb.to_string())?;
+        log::log_line("clipboard", &format!("剪贴板手动同步上限：{kb} KB"));
+        Ok(())
+    }
+
     /// 手动同步快捷键（设置键 clipboard_sync_hotkey，显示格式如
     /// "Ctrl+Alt+V"）：默认 Ctrl+Alt+V；空值回落默认。
     pub fn clipboard_sync_hotkey(&self) -> String {
@@ -3746,25 +3938,30 @@ impl Node {
     }
 
     /// 把一批剪贴板内容按时间正序（旧→新）依次发给对方，返回实际
-    /// 发出的条数。逐条走既有口径：超 2MB 跳过并记日志、发送成功
-    /// 才登记（note_sent，整批哈希全进发送登记——对方回声抑制的
-    /// 第一道闸）。图片不走自动单条路径的出站延后（#18）：批量里
-    /// 除最新一条外都是「补发的历史」，再延后只会乱序；手动触发
-    /// 更是用户明确指令，不让行。
+    /// 发出的条数。逐条走既有口径：超手动同步上限跳过并记日志、
+    /// 发送成功才登记（note_sent，整批哈希全进发送登记——对方
+    /// 回声抑制的第一道闸）。图片不走自动单条路径的出站延后
+    /// （#18）：批量里除最新一条外都是「补发的历史」，再延后只
+    /// 会乱序；手动触发更是用户明确指令，不让行。
     async fn send_clip_contents(
         &self,
         session: &Arc<PeerSession>,
         items: Vec<ClipContent>,
     ) -> usize {
+        let manual_max = self.clipboard_manual_max_bytes();
         let mut sent = 0usize;
         for content in items {
             let hash = content.hash();
             let ok = match content {
                 ClipContent::Text(text) => {
-                    if text.len() > CLIPBOARD_MAX_BYTES {
+                    if clip_over_limit(text.len(), manual_max) {
                         log::log_line(
                             "clipboard",
-                            &format!("剪贴板文字 {} 字节，超过 2MB 上限，跳过同步", text.len()),
+                            &format!(
+                                "剪贴板文字 {} 字节，超过手动同步上限 {}，跳过同步",
+                                text.len(),
+                                clip_limit_label(manual_max)
+                            ),
                         );
                         false
                     } else {
@@ -3789,12 +3986,13 @@ impl Node {
                         Some(c) => (c.clone(), COMP_ZSTD),
                         None => (rgba, COMP_NONE),
                     };
-                    if data.len() > CLIPBOARD_MAX_BYTES {
+                    if clip_over_limit(data.len(), manual_max) {
                         log::log_line(
                             "clipboard",
                             &format!(
-                                "剪贴板图片 {width}x{height}（发送大小 {} 字节），超过 2MB 上限，跳过同步",
-                                data.len()
+                                "剪贴板图片 {width}x{height}（发送大小 {} 字节），超过手动同步上限 {}，跳过同步",
+                                data.len(),
+                                clip_limit_label(manual_max)
                             ),
                         );
                         false
@@ -4079,19 +4277,34 @@ impl Node {
             }
             return;
         }
+        let auto_max = self.clipboard_auto_max_bytes();
         match content {
             ClipContent::Text(text) => {
-                if text.len() > CLIPBOARD_MAX_BYTES {
+                if clip_over_limit(text.len(), auto_max) {
                     log::log_line(
                         "clipboard",
-                        &format!("剪贴板文字 {} 字节，超过 2MB 上限，跳过同步", text.len()),
+                        &format!(
+                            "剪贴板文字 {} 字节，超过自动同步上限 {}，跳过自动同步",
+                            text.len(),
+                            clip_limit_label(auto_max)
+                        ),
                     );
                     return;
                 }
+                // 让行（#18，QA 268 起文字与图片同规）：出站繁忙先延
+                // 后，不登记已发/序号账，下一拍重试；连延到上限强发。
+                let lag = session.conn.outbound_lag();
                 {
                     let mut g = self.clip_guard.lock().await;
-                    g.clip_defer_count = 0;
-                    g.clip_defer_hash = None;
+                    if let ClipDefer::Defer { first } = g.defer_verdict(&hash, lag) {
+                        if first {
+                            log::log_verbose(
+                                "clipboard",
+                                "剪贴板文字延后发送：出站队列繁忙（背景优先级）",
+                            );
+                        }
+                        return;
+                    }
                 }
                 let n = text.len();
                 // 发送登记在发送成功后才记（第三方评审采纳）：先登记
@@ -4118,38 +4331,27 @@ impl Node {
             } => {
                 // 位图先 zstd 压缩（截图类内容压缩率高），上限按实际发送大小算
                 let digest = clip_image_digest(width, height, &rgba);
-                let compressed = zstd_compress(&rgba).filter(|c| c.len() < rgba.len());
-                let (data, comp_algo) = match &compressed {
-                    Some(c) => (c.clone(), COMP_ZSTD),
-                    None => (rgba, COMP_NONE),
-                };
-                if data.len() > CLIPBOARD_MAX_BYTES {
+                let (data, comp_algo) = clip_image_payload(rgba);
+                if clip_over_limit(data.len(), auto_max) {
                     log::log_line(
                         "clipboard",
                         &format!(
-                            "剪贴板图片 {width}x{height}（发送大小 {} 字节），超过 2MB 上限，跳过同步",
-                            data.len()
+                            "剪贴板图片 {width}x{height}（发送大小 {} 字节），超过自动同步上限 {}，跳过自动同步",
+                            data.len(),
+                            clip_limit_label(auto_max)
                         ),
                     );
                     return;
                 }
-                // 背景优先级（#18）：出站还有大批字节没上空（多半是文件
-                // 传输在跑）时，大图先延后，别去和聊天/控制帧抢无线电；
-                // 延后期间不登记 last_seen，下一拍内容还在就重试，用户
-                // 若已复制新内容则自然换成新内容。连续延后 15 拍（约
-                // 10 秒）后照常发送，不许饿死。
+                // 背景优先级（#18）：出站繁忙先延后，别去和聊天/控制帧
+                // 抢无线电；延后期间不登记 last_seen，下一拍内容还在就
+                // 重试，用户若已复制新内容则自然换成新内容。连延到上
+                // 限后照常发送，不许饿死（裁决见 defer_verdict）。
                 let lag = session.conn.outbound_lag();
-                if lag > 64 * 1024 {
+                {
                     let mut g = self.clip_guard.lock().await;
-                    // 延后的是另一张图（用户刚复制了新图）：计数清零
-                    // 重新让行，不继承旧图的延后进度（评审采纳）
-                    if g.clip_defer_hash.as_deref() != Some(hash.as_str()) {
-                        g.clip_defer_hash = Some(hash.clone());
-                        g.clip_defer_count = 0;
-                    }
-                    if g.clip_defer_count < 15 {
-                        g.clip_defer_count += 1;
-                        if g.clip_defer_count == 1 {
+                    if let ClipDefer::Defer { first } = g.defer_verdict(&hash, lag) {
+                        if first {
                             log::log_verbose(
                                 "clipboard",
                                 "剪贴板图片延后发送：出站队列繁忙（背景优先级）",
@@ -4157,11 +4359,6 @@ impl Node {
                         }
                         return;
                     }
-                }
-                {
-                    let mut g = self.clip_guard.lock().await;
-                    g.clip_defer_count = 0;
-                    g.clip_defer_hash = None;
                 }
                 let n = data.len();
                 let frame = Frame::ClipboardImage(ClipboardImage {
@@ -4405,7 +4602,17 @@ impl Node {
     /// 发送文件：流式分片、断点续传、选择性压缩。返回传输 ID。
     pub async fn send_file(&self, path: &Path) -> Result<String, ServiceError> {
         let session = self.session().await?;
-        let prep = self.prepare_file_send(&session, path).await?;
+        let ann = self.announce_file_send(&session, path).await?;
+        let msg_id = ann.msg_id.clone();
+        let prep = match self.complete_file_send(&session, ann).await {
+            Ok(p) => p,
+            Err(e) => {
+                // 哈希/读文件失败：气泡已经上屏，按发送失败收尾
+                // （与传输主体出错同口径），错误照旧抛给调用方。
+                self.fail_file_send_before_start(&msg_id, None);
+                return Err(e);
+            }
+        };
         let run = self
             .run_file_transfer(
                 &session,
@@ -4447,9 +4654,27 @@ impl Node {
                     .collect();
             }
         };
-        let mut prepared: Vec<PreparedFileSend> = Vec::with_capacity(paths.len());
+        // 第一段（QA 267）：整批先宣布——消息全部落库上屏、每个
+        // 文件的哈希随即在后台开算，气泡不再被整文件首读门控。
+        let mut announced: Vec<AnnouncedFileSend> = Vec::with_capacity(paths.len());
         for p in paths {
-            match self.prepare_file_send(&session, p).await {
+            match self.announce_file_send(&session, p).await {
+                Ok(ann) => announced.push(ann),
+                Err(e) => errors.push(format!(
+                    "文件「{}」发送失败：{e}",
+                    p.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.to_string_lossy().to_string())
+                )),
+            }
+        }
+        // 第二段：逐个等哈希落地、补全记录并挂「排队中」环；哈希
+        // 失败的当场按发送失败收尾、不堵后面。
+        let mut prepared: Vec<PreparedFileSend> = Vec::with_capacity(announced.len());
+        for ann in announced {
+            let name = ann.name.clone();
+            let msg_id = ann.msg_id.clone();
+            match self.complete_file_send(&session, ann).await {
                 Ok(prep) => {
                     self.emit(Event::TransferState {
                         transfer_id: prep.transfer_id.clone(),
@@ -4458,12 +4683,10 @@ impl Node {
                     });
                     prepared.push(prep);
                 }
-                Err(e) => errors.push(format!(
-                    "文件「{}」发送失败：{e}",
-                    p.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| p.to_string_lossy().to_string())
-                )),
+                Err(e) => {
+                    self.fail_file_send_before_start(&msg_id, None);
+                    errors.push(format!("文件「{name}」发送失败：{e}"));
+                }
             }
         }
         for prep in &prepared {
@@ -4491,18 +4714,7 @@ impl Node {
                 Err(e) => {
                     // 传输主体出错（如会话中断）：消息标失败并清掉
                     // 气泡上的环，失败记入说明；后面的照常逐个尝试
-                    let _ = self
-                        .storage
-                        .update_message_status(&prep.msg_id, MessageStatus::Failed);
-                    self.emit(Event::MessageStatus {
-                        id: prep.msg_id.clone(),
-                        status: MessageStatus::Failed,
-                    });
-                    self.emit(Event::TransferState {
-                        transfer_id: prep.transfer_id.clone(),
-                        state: "cancelled".into(),
-                        msg_id: prep.msg_id.clone(),
-                    });
+                    self.fail_file_send_before_start(&prep.msg_id, Some(&prep.transfer_id));
                     errors.push(format!("文件「{}」发送失败：{e}", prep.name));
                 }
             }
@@ -4510,27 +4722,28 @@ impl Node {
         errors
     }
 
-    /// 备好一个待发文件：读元数据、算哈希、落文件记录与消息并发
-    /// MessageNew。send_file 与 send_files_batch 共用。
-    async fn prepare_file_send(
+    /// 宣布一个待发文件（QA 267 第一段）：只读元数据、落文件记录
+    /// （哈希先空）与消息并发 MessageNew——点发送气泡即上屏，不再
+    /// 等整文件首读。哈希随即在 spawn_blocking 里开算（不占异步
+    /// 运行时、不排在任何其他工作后面），由 complete_file_send 收。
+    /// send_file 与 send_files_batch 共用。
+    async fn announce_file_send(
         &self,
         session: &Arc<PeerSession>,
         path: &Path,
-    ) -> Result<PreparedFileSend, ServiceError> {
+    ) -> Result<AnnouncedFileSend, ServiceError> {
         let meta = std::fs::metadata(path)?;
         let size = meta.len();
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .ok_or_else(|| ServiceError::Other("文件名无效".into()))?;
-        let sha = sha256_file(path)?;
-        let transfer_id = derive_transfer_id(&sha, &session.peer.device_id);
         let file_id = new_id();
         self.storage.save_file(&FileMeta {
             id: file_id.clone(),
             name: name.clone(),
             size,
-            sha256: sha.clone(),
+            sha256: String::new(),
             path: path.to_string_lossy().to_string(),
             mime: None,
         })?;
@@ -4540,7 +4753,7 @@ impl Node {
             sender: Sender::Me,
             kind: MessageKind::File,
             body: name.clone(),
-            file_id: Some(file_id),
+            file_id: Some(file_id.clone()),
             reply_to: None,
             status: MessageStatus::Sending,
             created_at: now_ms(),
@@ -4548,14 +4761,70 @@ impl Node {
         };
         msg.seq = self.storage.insert_message(&msg)?;
         self.emit(Event::MessageNew(msg.clone()));
-        Ok(PreparedFileSend {
+        // 气泡已上屏，哈希立刻在阻塞池开算：仍是 1MB 缓冲流式
+        // 算法，耗时随结果带回供计时日志（真机被杀毒拖慢时可见）。
+        let hash_path = path.to_path_buf();
+        let hash_task = tokio::task::spawn_blocking(move || {
+            let t0 = std::time::Instant::now();
+            sha256_file(&hash_path).map(|sha| (sha, t0.elapsed().as_millis()))
+        });
+        Ok(AnnouncedFileSend {
             msg_id: msg.id,
+            file_id,
             name,
             size,
+            path: path.to_path_buf(),
+            hash_task,
+        })
+    }
+
+    /// 补全一个已宣布的待发文件（QA 267 第二段）：等后台哈希落地、
+    /// 记一行计时日志、回写文件记录、派生传输 ID。哈希失败原样
+    /// 上抛，调用方按发送失败收尾（fail_file_send_before_start）。
+    async fn complete_file_send(
+        &self,
+        session: &Arc<PeerSession>,
+        ann: AnnouncedFileSend,
+    ) -> Result<PreparedFileSend, ServiceError> {
+        let (sha, hash_ms) = ann
+            .hash_task
+            .await
+            .map_err(|_| ServiceError::Other("哈希任务异常结束".into()))??;
+        log::log_line(
+            "files",
+            &format!(
+                "essential: 发送哈希计时 {}（{} 字节）：耗时 {} ms",
+                ann.name, ann.size, hash_ms
+            ),
+        );
+        self.storage.update_file_sha256(&ann.file_id, &sha)?;
+        let transfer_id = derive_transfer_id(&sha, &session.peer.device_id);
+        Ok(PreparedFileSend {
+            msg_id: ann.msg_id,
+            name: ann.name,
+            size: ann.size,
             sha,
             transfer_id,
-            path: path.to_path_buf(),
+            path: ann.path,
         })
+    }
+
+    /// 起传前的失败收尾：消息标 Failed 并清掉气泡上的环。传输 ID
+    /// 还没派生（哈希失败）时传 None——前端按 msg_id 单独记账落定
+    /// （与「从未真正启动的传输」补终态同一口径）。
+    fn fail_file_send_before_start(&self, msg_id: &str, transfer_id: Option<&str>) {
+        let _ = self
+            .storage
+            .update_message_status(msg_id, MessageStatus::Failed);
+        self.emit(Event::MessageStatus {
+            id: msg_id.to_string(),
+            status: MessageStatus::Failed,
+        });
+        self.emit(Event::TransferState {
+            transfer_id: transfer_id.unwrap_or("").to_string(),
+            state: "cancelled".into(),
+            msg_id: msg_id.to_string(),
+        });
     }
 
     /// 一次文件发送跑完后按结果收尾（完成日志、消息状态、状态事件）：
@@ -8314,6 +8583,114 @@ mod compression_tests {
 }
 
 #[cfg(test)]
+mod announce_send_tests {
+    use super::*;
+
+    fn temp_node(name: &str) -> (Arc<Node>, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("bl-announce-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        node.storage
+            .create_conversation(&Conversation {
+                id: "conv-t".to_string(),
+                kind: ConversationKind::Peer,
+                peer_device_id: Some("peer-dev".to_string()),
+                title: "对端".to_string(),
+                draft: String::new(),
+                last_read_id: None,
+                created_at: 0,
+            })
+            .unwrap();
+        (node, base)
+    }
+
+    fn test_session() -> Arc<PeerSession> {
+        let (conn, _peer_conn) = bluelink_transport::loopback_pair();
+        Arc::new(PeerSession {
+            conn: Arc::new(conn),
+            peer: Device {
+                device_id: "peer-dev".to_string(),
+                name: "对端".to_string(),
+                code: "000000".to_string(),
+                last_seen: 0,
+            },
+            conversation_id: "conv-t".to_string(),
+            last_inbound_ms: AtomicU64::new(0),
+            peer_goodbye: AtomicBool::new(false),
+            peer_app_version: String::new(),
+            peer_relay_update: false,
+            peer_relay_update_v2: false,
+        })
+    }
+
+    /// QA 267 两段式顺序：宣布返回时消息已落库（Sending）、文件
+    /// 记录已在且哈希为空（回写只发生在补全段，与后台算没算完
+    /// 无关）；补全后哈希回写、传输 ID 按哈希+对端派生。
+    #[tokio::test]
+    async fn 宣布先落库上屏补全才回写哈希() {
+        let (node, base) = temp_node("顺序");
+        let file = base.join("安装包.exe");
+        std::fs::write(&file, b"fake-installer-bytes").unwrap();
+        let session = test_session();
+        let ann = node
+            .announce_file_send(&session, &file)
+            .await
+            .expect("宣布");
+        let msg = node
+            .storage
+            .get_message(&ann.msg_id)
+            .unwrap()
+            .expect("消息已落库");
+        assert_eq!(msg.status, MessageStatus::Sending);
+        assert_eq!(msg.kind, MessageKind::File);
+        let file_id = msg.file_id.clone().expect("消息带文件 ID");
+        assert_eq!(file_id, ann.file_id);
+        let meta = node
+            .storage
+            .get_file(&file_id)
+            .unwrap()
+            .expect("文件记录已落库");
+        assert_eq!(meta.sha256, "", "宣布段不回写哈希");
+        assert_eq!(meta.size, 20);
+        let prep = node.complete_file_send(&session, ann).await.expect("补全");
+        let want_sha = sha256_file(&file).unwrap();
+        assert_eq!(prep.sha, want_sha);
+        assert_eq!(prep.transfer_id, derive_transfer_id(&want_sha, "peer-dev"));
+        let meta = node.storage.get_file(&file_id).unwrap().unwrap();
+        assert_eq!(meta.sha256, want_sha, "补全段已回写哈希");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// QA 267 失败收尾：源路径是目录（元数据可读、内容永远读不出，
+    /// 失败与机器速度无关）→ 补全报错；按发送失败收尾后消息落
+    /// Failed，文件记录保留（重发还能凭路径重试）。
+    #[tokio::test]
+    async fn 哈希失败消息落失败且记录保留() {
+        let (node, base) = temp_node("失败");
+        let file = base.join("读不出的.bin");
+        std::fs::create_dir(&file).unwrap();
+        let session = test_session();
+        let ann = node
+            .announce_file_send(&session, &file)
+            .await
+            .expect("宣布");
+        let msg_id = ann.msg_id.clone();
+        let file_id = ann.file_id.clone();
+        let err = node.complete_file_send(&session, ann).await;
+        assert!(err.is_err(), "目录读不出内容，哈希必须失败");
+        node.fail_file_send_before_start(&msg_id, None);
+        let msg = node.storage.get_message(&msg_id).unwrap().unwrap();
+        assert_eq!(msg.status, MessageStatus::Failed);
+        assert!(
+            node.storage.get_file(&file_id).unwrap().is_some(),
+            "文件记录保留，重发可凭路径重试"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
 mod group_save_tests {
     use super::*;
 
@@ -8979,6 +9356,145 @@ mod clip_state_tests {
             ClipPollDecision::Send
         ));
         assert!(matches!(g.apply_decide(&fresh), ClipApplyDecision::Proceed));
+    }
+
+    /// QA 268：大小门按线上字节判（以默认上限 64KB 为例）——文字看
+    /// 原始字节（恰好 64KB 可发、+1 超限）；图片看 zstd 压缩后的
+    /// 实际发送大小（原始 256KB 的纯色图压后远小于 64KB 不算超，
+    /// 压不动的随机数据按原大小判超）。超限分支在 poll 路径里先于
+    /// 任何登记 return，已发账不进、手动同步仍可发（结构保证，
+    /// 无系统剪贴板不做集成测）。
+    #[test]
+    fn 自动上限按线上字节判() {
+        // 边界：恰好 64KB 可发、+1 超限（字面量钉死数值，防常量被误改）
+        assert!(!clip_over_limit(64 * 1024, 64 * 1024));
+        assert!(clip_over_limit(64 * 1024 + 1, 64 * 1024));
+        // 文字：原始字节即线上字节
+        let text_ok = "x".repeat(64 * 1024);
+        assert!(!clip_over_limit(text_ok.len(), 64 * 1024));
+        let text_big = "x".repeat(64 * 1024 + 1);
+        assert!(clip_over_limit(text_big.len(), 64 * 1024));
+        // 图片（纯色）：原始 256KB，压缩后按实际发送大小判、不过限
+        let (data, algo) = clip_image_payload(vec![7u8; 256 * 1024]);
+        assert_eq!(algo, COMP_ZSTD);
+        assert!(
+            !clip_over_limit(data.len(), 64 * 1024),
+            "纯色图压缩后 {} 字节，应按压缩后大小判过",
+            data.len()
+        );
+        // 图片（随机数据压不动）：线上字节仍超 64KB，判超
+        let mut rnd = vec![0u8; 80 * 1024];
+        let mut s: u32 = 0x1234_5678;
+        for b in rnd.iter_mut() {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *b = (s >> 24) as u8;
+        }
+        let (data2, _) = clip_image_payload(rnd);
+        assert!(clip_over_limit(data2.len(), 64 * 1024));
+    }
+
+    /// QA 268 追加：上限设置值的解析与钳制——缺失/空/非法串与 0、
+    /// 负数落默认 64KB，范围外正数钳到 [16KB, 2MB] 两端，范围内
+    /// 原样（字面量钉死，防范围/默认被误改）。
+    #[test]
+    fn 上限设置解析与钳制() {
+        assert_eq!(parse_clip_max_kb(None), 64);
+        assert_eq!(parse_clip_max_kb(Some("")), 64);
+        assert_eq!(parse_clip_max_kb(Some("abc")), 64);
+        assert_eq!(parse_clip_max_kb(Some("64.5")), 64);
+        assert_eq!(parse_clip_max_kb(Some("0")), 64);
+        assert_eq!(parse_clip_max_kb(Some("-5")), 64);
+        assert_eq!(parse_clip_max_kb(Some("16")), 16);
+        assert_eq!(parse_clip_max_kb(Some("64")), 64);
+        assert_eq!(parse_clip_max_kb(Some("2048")), 2048);
+        assert_eq!(parse_clip_max_kb(Some("1")), 16);
+        assert_eq!(parse_clip_max_kb(Some("15")), 16);
+        assert_eq!(parse_clip_max_kb(Some("4096")), 2048);
+        // 写入侧钳制同口径
+        assert_eq!(clamp_clip_max_kb(0), 64);
+        assert_eq!(clamp_clip_max_kb(-1), 64);
+        assert_eq!(clamp_clip_max_kb(8), 16);
+        assert_eq!(clamp_clip_max_kb(99999), 2048);
+        // 默认字节常量与标签写法
+        assert_eq!(CLIPBOARD_AUTO_MAX_BYTES, 64 * 1024);
+        assert_eq!(clip_limit_label(64 * 1024), "64KB");
+        assert_eq!(clip_limit_label(128 * 1024), "128KB");
+        assert_eq!(clip_limit_label(2 * 1024 * 1024), "2MB");
+    }
+
+    /// QA 268 追加：两个上限设置在 Node 上的往返——未设时默认
+    /// 64KB；写入后直读即新值（即时生效口径）；越界写入被钳制；
+    /// 自动/手动互不串扰。
+    #[test]
+    fn 上限设置读写往返() {
+        let base = std::env::temp_dir().join(format!(
+            "bl-clipmax-test-{}-{}",
+            std::process::id(),
+            "roundtrip"
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        assert_eq!(node.clipboard_auto_max_kb(), 64);
+        assert_eq!(node.clipboard_manual_max_kb(), 64);
+        assert_eq!(node.clipboard_auto_max_bytes(), 64 * 1024);
+        assert_eq!(node.clipboard_manual_max_bytes(), 64 * 1024);
+        node.set_clipboard_auto_max_kb(128).expect("写自动上限");
+        assert_eq!(node.clipboard_auto_max_kb(), 128);
+        assert_eq!(node.clipboard_auto_max_bytes(), 128 * 1024);
+        assert_eq!(node.clipboard_manual_max_kb(), 64, "自动写入不应动手动");
+        node.set_clipboard_manual_max_kb(99999).expect("写手动上限");
+        assert_eq!(node.clipboard_manual_max_kb(), 2048, "越界写入应钳到 2MB");
+        assert_eq!(node.clipboard_manual_max_bytes(), 2 * 1024 * 1024);
+        node.set_clipboard_manual_max_kb(1).expect("写手动上限");
+        assert_eq!(node.clipboard_manual_max_kb(), 16, "低于下限应钳到 16KB");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// QA 268 / #18：延后裁决（文字图片共用）——不繁忙直发；繁忙时
+    /// 同一内容连延 15 拍（仅第一拍带 first）后强发防饿死，裁决后账
+    /// 清零；延后中途换内容计数清零重新让行，不继承旧进度。
+    #[test]
+    fn 延后裁决让行与防饿死() {
+        let mut g = ClipGuard::default();
+        let busy = CLIP_DEFER_LAG_BYTES + 1;
+        // 不繁忙：直发
+        assert!(matches!(g.defer_verdict("h1", 0), ClipDefer::Send));
+        // 繁忙：连延 15 拍，第 16 拍强发，账清零
+        for i in 1..=CLIP_DEFER_MAX_TICKS {
+            match g.defer_verdict("h1", busy) {
+                ClipDefer::Defer { first } => {
+                    assert_eq!(first, i == 1, "第 {i} 拍的 first 标记不对")
+                }
+                ClipDefer::Send => panic!("第 {i} 拍应延后"),
+            }
+        }
+        assert!(
+            matches!(g.defer_verdict("h1", busy), ClipDefer::Send),
+            "连延到上限必须强发"
+        );
+        assert_eq!(g.clip_defer_count, 0);
+        assert!(g.clip_defer_hash.is_none());
+        // 延后中途换内容：重新计数，不继承
+        assert!(matches!(
+            g.defer_verdict("h1", busy),
+            ClipDefer::Defer { first: true }
+        ));
+        assert!(matches!(
+            g.defer_verdict("h1", busy),
+            ClipDefer::Defer { first: false }
+        ));
+        assert!(
+            matches!(
+                g.defer_verdict("h2", busy),
+                ClipDefer::Defer { first: true }
+            ),
+            "换内容应清零重新让行"
+        );
+        assert_eq!(g.clip_defer_hash.as_deref(), Some("h2"));
+        // 繁忙解除：立刻直发并清账
+        assert!(matches!(g.defer_verdict("h2", 0), ClipDefer::Send));
+        assert_eq!(g.clip_defer_count, 0);
+        assert!(g.clip_defer_hash.is_none());
     }
 }
 

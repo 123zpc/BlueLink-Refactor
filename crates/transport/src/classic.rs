@@ -104,6 +104,46 @@ pub(crate) fn clear_active_mtu(gen: u64, mtu: u32) {
     );
 }
 
+/// 适配器探活三态（QA 269 看门狗）：Present = 枚举到适配器；
+/// Absent = 枚举正常走完但系统里没有适配器；Error = 枚举调用
+/// 本身失败（附 Win32 错误码）。消失与报错必须分开记——前者是
+/// 适配器整体掉线，后者是栈/调用出问题，定案方向完全不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RadioProbe {
+    Present,
+    Absent,
+    Error(i32),
+}
+
+/// 看门狗迁移判定（纯逻辑，与平台探活解耦以便单测）：逐个喂入
+/// 探活结果，只在状态变化时返回 (旧状态, 新状态)；首次喂入返回
+/// (None, 当前) 作为基线，记不记由调用方按基线内容决定。同一
+/// 状态反复喂入不重复报，Error 的错误码变了算一次新迁移。
+pub struct RadioWatch {
+    prev: Option<RadioProbe>,
+}
+
+impl Default for RadioWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RadioWatch {
+    pub fn new() -> Self {
+        Self { prev: None }
+    }
+
+    /// 喂入一次探活结果；状态变化（含首次）返回 (旧, 新)。
+    pub fn observe(&mut self, cur: RadioProbe) -> Option<(Option<RadioProbe>, RadioProbe)> {
+        if self.prev == Some(cur) {
+            return None;
+        }
+        let old = self.prev.replace(cur);
+        Some((old, cur))
+    }
+}
+
 /// 经典设备 ID 前缀：扫描结果与 BLE 的平台 ID 区分，连接时据此解析 MAC。
 #[cfg_attr(not(windows), allow(dead_code))] // 非 Windows 平台仅测试引用
 const ID_PREFIX: &str = "classic:";
@@ -267,8 +307,8 @@ mod imp {
     #![allow(clippy::field_reassign_with_default)]
     use super::{
         civil_to_unix_secs, clear_active_mtu, device_id, heard_this_round, mac_from_device_id,
-        mac_to_string, set_active_mtu, slice_pref, Conn, FoundDevice, SlicePref, TransportError,
-        SLICE_MIN,
+        mac_to_string, set_active_mtu, slice_pref, Conn, FoundDevice, RadioProbe, SlicePref,
+        TransportError, SLICE_MIN,
     };
     use crate::ble::{channel_stream, StreamEnds};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -281,7 +321,7 @@ mod imp {
         BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS, BTHPROTO_RFCOMM,
         HBLUETOOTH_RADIO_FIND, NS_BTH, SOCKADDR_BTH, SOL_RFCOMM, SO_BTH_MTU,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_ITEMS, HANDLE};
     use windows_sys::Win32::Networking::WinSock::{
         accept, bind, closesocket, connect, getsockname, getsockopt, listen, recv, send,
         setsockopt, shutdown, socket, WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO,
@@ -360,6 +400,27 @@ mod imp {
                 }
                 Err(_) => false,
             }
+        }
+    }
+
+    /// 适配器探活三态版（QA 269 看门狗用）：与 radio_present 同一
+    /// 次轻量枚举（FindFirstRadio 拿到即关），但把失败原因带出来：
+    /// 错误码 ERROR_NO_MORE_ITEMS 是枚举正常走完、系统里确实没有
+    /// 适配器（Absent）；其余错误码是枚举调用本身失败（Error）。
+    pub fn radio_probe() -> RadioProbe {
+        let mut params = BLUETOOTH_FIND_RADIO_PARAMS::default();
+        params.dwSize = std::mem::size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32;
+        let mut radio = std::ptr::null_mut();
+        let find = unsafe { BluetoothFindFirstRadio(&params, &mut radio) };
+        if !find.is_null() {
+            unsafe { close_radio(find, radio) };
+            return RadioProbe::Present;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_NO_MORE_ITEMS {
+            RadioProbe::Absent
+        } else {
+            RadioProbe::Error(err as i32)
         }
     }
 
@@ -469,17 +530,29 @@ mod imp {
         // 读泵：socket → 通道
         {
             let tx = incoming_tx.clone();
+            let peer_read = peer.clone();
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
-                loop {
+                // 退出原因留痕（QA 269）：适配器消失/链路死亡的瞬间，
+                // 读泵是最先撞上错误的一环——过去静默 break，出事
+                // 机器自己的日志里什么都查不到。退出必记一行。
+                let reason = loop {
                     let n = unsafe { recv(sock, buf.as_mut_ptr(), buf.len() as i32, 0) };
-                    if n <= 0 {
-                        break; // 0 = 对端关闭，<0 = 出错或本端已关
+                    if n == 0 {
+                        break "对端关闭连接（recv 返回 0）".to_string();
+                    }
+                    if n < 0 {
+                        let code = unsafe { WSAGetLastError() };
+                        break format!("recv 出错（WSA 错误 {code}）");
                     }
                     if tx.blocking_send(buf[..n as usize].to_vec()).is_err() {
-                        break;
+                        break "上层通道已关闭".to_string();
                     }
-                }
+                };
+                crate::probe::log(
+                    "transport",
+                    &format!("essential: 经典读泵退出：{reason}（对端 {peer_read}）"),
+                );
                 // 连接已断：清掉本连接的协商 MTU 展示值（QA 266）
                 if let Some((m, g)) = negotiated_mtu {
                     clear_active_mtu(g, m);
@@ -494,7 +567,11 @@ mod imp {
         // 同链路同文件）。切片只改调用粒度：部分写仍按 off 续写，
         // 字节流一字不变。
         let aired_w = aired_bytes.clone();
+        let peer_write = peer.clone();
         std::thread::spawn(move || {
+            // 退出原因留痕（QA 269）：与读泵同理，send 撞到的 WSA
+            // 错误码是链路死亡定案的关键一行，过去只置位不记录。
+            let mut reason = "发送通道关闭（会话收尾）".to_string();
             while let Some((bytes, _slot)) = outgoing_rx.blocking_recv() {
                 let mut off = 0usize;
                 let mut failed = false;
@@ -508,6 +585,8 @@ mod imp {
                         )
                     };
                     if n <= 0 {
+                        let code = unsafe { WSAGetLastError() };
+                        reason = format!("send 出错（WSA 错误 {code}）");
                         failed = true;
                         break;
                     }
@@ -519,6 +598,10 @@ mod imp {
                 // 整条消息已交给套接字：记空中字节（#12 排空判定）
                 aired_w.fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             }
+            crate::probe::log(
+                "transport",
+                &format!("essential: 经典写泵退出：{reason}（对端 {peer_write}）"),
+            );
             // 写泵退出 = 连接收尾：清掉本连接的协商 MTU 展示值（QA 266）
             if let Some((m, g)) = negotiated_mtu {
                 clear_active_mtu(g, m);
@@ -562,6 +645,9 @@ mod imp {
             if self.scanning.swap(true, Ordering::SeqCst) {
                 return Ok(()); // 已在扫描
             }
+            // 发现启停留痕（QA 269）：低频事件，出事时要能看出消失
+            // 前应用有没有在对蓝牙栈做 Inquiry。只记真迁移。
+            crate::probe::log("classic", "essential: 经典发现开始（Inquiry 扫描启动）");
             let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
             let scanning = self.scanning.clone();
             let generation = self.generation.clone();
@@ -569,26 +655,47 @@ mod imp {
             std::thread::spawn(move || {
                 // SCANPROBE（仅日志）：每次扫描只 dump 第一轮 Inquiry 的原始全字段
                 let mut dumped = false;
+                // 本轮 Inquiry 是否已进入失败态（QA 269）：失败/恢复
+                // 只在迁移时各记一行——适配器消失后每轮都会失败，
+                // 逐轮记会刷屏，逐轮不记则消失前栈在报什么错无从查。
+                let mut failing = false;
                 // 首次发现序：跨轮保持列表顺序稳定，新设备追加在后，
                 // 不许每轮按 Inquiry 返回序重排导致列表跳动（与 BLE 同口径）
                 let mut order: Vec<String> = Vec::new();
                 while scanning.load(Ordering::SeqCst) && generation.load(Ordering::SeqCst) == gen {
                     // 单轮失败（适配器忙等）不终止扫描，下一轮重试——与 BLE 轮询容错一致
-                    if let Ok((mut devs, dump)) = run_inquiry() {
-                        if !dumped {
-                            dumped = true;
-                            dump.into_iter().for_each(crate::probe::push_line);
-                        }
-                        for d in &devs {
-                            if !order.contains(&d.id) {
-                                order.push(d.id.clone());
+                    match run_inquiry() {
+                        Ok((mut devs, dump)) => {
+                            if failing {
+                                failing = false;
+                                crate::probe::log("classic", "essential: 经典发现恢复正常");
+                            }
+                            if !dumped {
+                                dumped = true;
+                                dump.into_iter().for_each(crate::probe::push_line);
+                            }
+                            for d in &devs {
+                                if !order.contains(&d.id) {
+                                    order.push(d.id.clone());
+                                }
+                            }
+                            let idx =
+                                |id: &str| order.iter().position(|x| x == id).unwrap_or(usize::MAX);
+                            devs.sort_by_key(|d| idx(&d.id));
+                            if let Ok(mut slot) = found.lock() {
+                                *slot = devs;
                             }
                         }
-                        let idx =
-                            |id: &str| order.iter().position(|x| x == id).unwrap_or(usize::MAX);
-                        devs.sort_by_key(|d| idx(&d.id));
-                        if let Ok(mut slot) = found.lock() {
-                            *slot = devs;
+                        Err(e) => {
+                            if !failing {
+                                failing = true;
+                                crate::probe::log(
+                                    "classic",
+                                    &format!(
+                                        "essential: 经典发现本轮失败：{e}（后续轮次继续重试，只记首轮）"
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -598,8 +705,15 @@ mod imp {
 
         /// 停止扫描（当前轮 Inquiry 跑完后线程退出）。
         pub fn stop_scan(&self) -> Result<(), TransportError> {
-            self.scanning.store(false, Ordering::SeqCst);
+            if self.scanning.swap(false, Ordering::SeqCst) {
+                crate::probe::log("classic", "essential: 经典发现停止");
+            }
             Ok(())
+        }
+
+        /// 此刻是否正在发现扫描（QA 269 看门狗附上下文用，只读）。
+        pub fn is_scanning(&self) -> bool {
+            self.scanning.load(Ordering::SeqCst)
         }
 
         /// 最新一轮 Inquiry 的设备快照：已在 inquiry 建表处过在场门（只滤
@@ -966,7 +1080,22 @@ mod imp {
                 )
             };
             if client == INVALID_SOCKET {
-                // stop() 关监听 socket 时 accept 在此失败退出；其余错误同样结束本轮服务
+                // stop() 关监听 socket 时 accept 在此失败退出，属正常
+                // 收尾、不记；监听 socket 还在册却是 accept 失败（适
+                // 配器消失等）必须留痕（QA 269）：服务端在出事时是
+                // 死是活，过去完全看不出来。
+                let stopped = shared
+                    .listen_sock
+                    .lock()
+                    .map(|slot| slot.is_none())
+                    .unwrap_or(false);
+                if !stopped {
+                    let code = unsafe { WSAGetLastError() };
+                    crate::probe::log(
+                        "classic",
+                        &format!("essential: 经典服务端 accept 出错（WSA 错误 {code}），监听结束"),
+                    );
+                }
                 break;
             }
             let conn =
@@ -1476,6 +1605,11 @@ mod imp {
         false
     }
 
+    /// 非 Windows 恒无经典蓝牙适配器（与 radio_present 同口径）。
+    pub fn radio_probe() -> super::RadioProbe {
+        super::RadioProbe::Absent
+    }
+
     impl ClassicCentral {
         pub fn start_scan(&self) -> Result<(), TransportError> {
             Err(unsupported())
@@ -1483,6 +1617,10 @@ mod imp {
 
         pub fn stop_scan(&self) -> Result<(), TransportError> {
             Err(unsupported())
+        }
+
+        pub fn is_scanning(&self) -> bool {
+            false
         }
 
         pub fn list_found(&self) -> Result<Vec<FoundDevice>, TransportError> {
@@ -1520,8 +1658,8 @@ fn unsupported() -> TransportError {
 }
 
 pub use imp::{
-    classic_central, radio_present, spawn_aep_probe, start_classic_server, ClassicCentral,
-    ClassicServer,
+    classic_central, radio_present, radio_probe, spawn_aep_probe, start_classic_server,
+    ClassicCentral, ClassicServer,
 };
 
 #[cfg(test)]
@@ -1682,6 +1820,37 @@ mod tests {
         assert_eq!(
             civil_to_unix_secs(2026, 11, 19, 9, 30, 0),
             Some(1_795_080_600)
+        );
+    }
+
+    #[test]
+    fn 看门狗只在状态迁移时报() {
+        // QA 269：首次喂入是基线 (None, 当前)；同状态反复喂入不
+        // 重复报；消失/恢复/报错各算一次迁移；Error 错误码变了
+        // 算新迁移、同码不算。
+        let mut w = RadioWatch::new();
+        assert_eq!(
+            w.observe(RadioProbe::Present),
+            Some((None, RadioProbe::Present))
+        );
+        assert_eq!(w.observe(RadioProbe::Present), None);
+        assert_eq!(
+            w.observe(RadioProbe::Absent),
+            Some((Some(RadioProbe::Present), RadioProbe::Absent))
+        );
+        assert_eq!(w.observe(RadioProbe::Absent), None);
+        assert_eq!(
+            w.observe(RadioProbe::Error(5)),
+            Some((Some(RadioProbe::Absent), RadioProbe::Error(5)))
+        );
+        assert_eq!(w.observe(RadioProbe::Error(5)), None);
+        assert_eq!(
+            w.observe(RadioProbe::Error(6)),
+            Some((Some(RadioProbe::Error(5)), RadioProbe::Error(6)))
+        );
+        assert_eq!(
+            w.observe(RadioProbe::Present),
+            Some((Some(RadioProbe::Error(6)), RadioProbe::Present))
         );
     }
 }

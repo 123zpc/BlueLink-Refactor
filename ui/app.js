@@ -2050,6 +2050,9 @@ function updateCapsule() {
     else { dot.className = "status-dot warn"; txt.textContent = "SimpleBLE 已开启 · 广播未启动"; }
   } else {
     if (s.advertising) { dot.className = "status-dot on"; txt.textContent = "蓝牙已开启 · 可被发现"; }
+    // QA 270：门控未启动且适配器本身正常（经典可用）时如实说未启动；
+    // 适配器真不在时仍报「未检测到蓝牙」，不许让门控文案盖掉真故障
+    else if (!s.available && s.ble_deferred && s.classic_available) { dot.className = "status-dot"; txt.textContent = "BLE 未启动（普通模式）"; }
     else if (!s.available) { dot.className = "status-dot off"; txt.textContent = "未检测到蓝牙"; }
     else { dot.className = "status-dot warn"; txt.textContent = "蓝牙已开启 · 广播未启动"; }
   }
@@ -2086,6 +2089,10 @@ function renderStatusCard(s) {
   // BLE 行
   if (s.advertising) {
     lines.push(line("on", "BLE：已开启"));
+  } else if (s.ble_deferred) {
+    // QA 270：普通模式门控未启动是故意而非故障——灰点 + 如实文案，
+    // 不许显示成「未检测到适配器」
+    lines.push(line("", "BLE：未启动（普通模式）", false, "开启开发者模式并重启应用后可用"));
   } else if (!s.available) {
     lines.push(line("off", "BLE：未检测到蓝牙适配器或蓝牙未开启"));
   } else {
@@ -2096,6 +2103,7 @@ function renderStatusCard(s) {
     if (s.simpleble_serving) lines.push(line("on", "SimpleBLE：已开启"));
     else if (!s.simpleble_compiled) lines.push(line("warn", "SimpleBLE：未编译进本版本，已回落经典蓝牙", true));
     else if (String(s.simpleble_message).includes("启动失败")) lines.push(line("warn", "SimpleBLE：启动失败，已回落经典蓝牙", true, s.simpleble_message));
+    else if (s.ble_deferred) lines.push(line("warn", "SimpleBLE：未启动（普通模式）", true, s.simpleble_message));
     else if (!s.simpleble_available) lines.push(line("off", "SimpleBLE：未检测到蓝牙适配器或蓝牙未开启"));
     else lines.push(line("warn", "SimpleBLE：广播未启动", true, s.simpleble_message));
   }
@@ -2115,7 +2123,9 @@ async function refreshBtState() {
     const t = effectiveTransport();
     $("btn-scan").disabled = (t === "classic" && !s.classic_available) || (t === "ble" && !s.available);
     if (t === "ble" && !s.available) {
-      $("bt-empty").textContent = "未检测到可用的蓝牙：请确认设备有蓝牙并已在系统中开启。";
+      $("bt-empty").textContent = s.ble_deferred
+        ? "BLE 未启动（普通模式）：开启开发者模式并重启应用后可用。"
+        : "未检测到可用的蓝牙：请确认设备有蓝牙并已在系统中开启。";
     }
   } catch (_) { btStateLoaded = true; }
 }
@@ -4141,7 +4151,7 @@ let pageWasHidden = false;
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) pageWasHidden = true;
 });
-const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden), #slice-mode-menu:not(.hidden)";
+const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden), #clip-auto-max-menu:not(.hidden), #clip-manual-max-menu:not(.hidden), #slice-mode-menu:not(.hidden)";
 function restoreComposerFocus(source, force) {
   const note = (msg) => {
     // 还焦点流水归开发者模式（用户口径：普通日志只留重要的）；
@@ -4425,7 +4435,7 @@ function clipStatusText(v) {
 }
 const CLIP_MODE_LABEL = { auto: "自动", manual: "手动" };
 const CLIP_COUNT_LABEL = { 1: "最新 1 条", 2: "最新 2 条", 3: "最新 3 条", 5: "最新 5 条" };
-let clipView = { mode: "auto", count: 1, hotkey: "Ctrl+Alt+V" };
+let clipView = { mode: "auto", count: 1, hotkey: "Ctrl+Alt+V", auto_max_kb: 64, manual_max_kb: 64 };
 async function loadClipboardSync() {
   try {
     const v = await invoke("get_clipboard_sync");
@@ -4435,6 +4445,10 @@ async function loadClipboardSync() {
     $("clip-sync-status").textContent = clipStatusText(v);
     $("clip-mode-btn").textContent = `${CLIP_MODE_LABEL[v.mode] || "自动"} ▾`;
     $("clip-count-btn").textContent = `${CLIP_COUNT_LABEL[v.count] || CLIP_COUNT_LABEL[1]} ▾`;
+    clipAutoMaxKb = v.auto_max_kb || 64;
+    clipManualMaxKb = v.manual_max_kb || 64;
+    renderClipAutoMax();
+    renderClipManualMax();
     const manual = v.mode === "manual";
     $("clip-hotkey-row").classList.toggle("hidden", !manual);
     $("clip-mode-hint").textContent = manual
@@ -4616,6 +4630,64 @@ setupMenuDropdown("clip-count-btn", "clip-count-menu",
     showToast(`每次同步条数已设为：最新 ${v} 条`);
     loadClipboardSync();
   });
+// ---------- 剪贴板同步上限：自动/手动各一份（QA 268 追加） ----------
+// 存后端设置 clip_auto_max_kb / clip_manual_max_kb（KB 整数）：
+// 预设下拉 + 自定义输入（16–2048），前端先钳制、后端再钳制，
+// 改完即时生效。两份控件同构，共用 setupClipMax 接线（与发送
+// 切片偏好同款交互）。
+const CLIP_MAX_PRESETS = [16, 32, 64, 128, 256, 512, 1024, 2048];
+let clipAutoMaxKb = 64;
+let clipManualMaxKb = 64;
+function clipMaxLabel(kb) {
+  if (kb === 64) return "64 KB（默认）";
+  if (kb === 2048) return "2048 KB（2MB）";
+  return kb + " KB";
+}
+function renderClipMax(prefix, kb) {
+  $(prefix + "-btn").textContent = clipMaxLabel(kb) + " ▾";
+  const custom = !CLIP_MAX_PRESETS.includes(kb);
+  $(prefix + "-custom-row").classList.toggle("hidden", !custom);
+  if (custom) $(prefix + "-input").value = kb;
+}
+function renderClipAutoMax() { renderClipMax("clip-auto-max", clipAutoMaxKb); }
+function renderClipManualMax() { renderClipMax("clip-manual-max", clipManualMaxKb); }
+function setupClipMax(prefix, cmd, name, getKb, applyKb) {
+  const save = async (kb) => {
+    try {
+      await invoke(cmd, { kb });
+      applyKb(kb);
+      showToast(`${name}已设为 ${kb} KB`);
+    } catch (e) { showToast(`保存${name}失败：` + e); }
+  };
+  setupMenuDropdown(prefix + "-btn", prefix + "-menu",
+    [...CLIP_MAX_PRESETS.map((n) => [n, clipMaxLabel(n)]), ["custom", "自定义…"]],
+    () => (CLIP_MAX_PRESETS.includes(getKb()) ? getKb() : "custom"),
+    async (v) => {
+      if (v === "custom") {
+        $(prefix + "-custom-row").classList.remove("hidden");
+        const inp = $(prefix + "-input");
+        if (!inp.value) inp.value = getKb();
+        inp.focus();
+        inp.select();
+        return;
+      }
+      await save(v);
+    });
+  $(prefix + "-save").addEventListener("click", async () => {
+    const raw = Number($(prefix + "-input").value);
+    if (!Number.isInteger(raw)) { showToast("请输入 16–2048 之间的整数（KB）"); return; }
+    const n = Math.min(2048, Math.max(16, raw));
+    $(prefix + "-input").value = n;
+    await save(n);
+  });
+  $(prefix + "-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); $(prefix + "-save").click(); }
+  });
+}
+setupClipMax("clip-auto-max", "set_clipboard_auto_max_kb", "自动同步上限",
+  () => clipAutoMaxKb, (kb) => { clipAutoMaxKb = kb; renderClipAutoMax(); });
+setupClipMax("clip-manual-max", "set_clipboard_manual_max_kb", "手动同步上限",
+  () => clipManualMaxKb, (kb) => { clipManualMaxKb = kb; renderClipManualMax(); });
 // ---------- 开发者模式：经典蓝牙发送切片偏好（QA 266） ----------
 // 存后端设置 classic_send_slice："default"（8KB）/ "mtu"（跟随协商
 // 帧长）/ 数字字符串（自定义）。改后下一次连接生效（写泵在连接

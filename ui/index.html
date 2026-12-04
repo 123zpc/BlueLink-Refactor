@@ -422,7 +422,7 @@
         </div>
         <div class="setting-row"><span>今日已转发</span><span id="proxy-stats" class="muted small">0 次 · 约 0 tokens</span></div>
         <h3>剪贴板同步</h3>
-        <p class="muted small">开启后与已连接的设备双向同步剪贴板（文字与图片）：在一台上复制，另一台就能直接粘贴。必须双方都开启才生效；单份内容上限 2MB，超限跳过。默认关闭，关闭时不会读取你的剪贴板。</p>
+        <p class="muted small">开启后与已连接的设备双向同步剪贴板（文字与图片）：在一台上复制，另一台就能直接粘贴。必须双方都开启才生效；自动与手动的同步上限可调，默认均为 64KB。默认关闭，关闭时不会读取你的剪贴板。</p>
         <div class="setting-row">
           <span>剪贴板同步</span>
           <label class="switch"><input type="checkbox" id="clip-sync-toggle"><span class="switch-track"></span></label>
@@ -444,6 +444,34 @@
           </span>
         </div>
         <p class="muted small">条数是什么意思：比如选了「最新 2 条」，你最近复制的两段内容会按先后顺序发给对方，对方那边最后停在最新的一段；要是对方电脑开着 Windows 剪贴板历史（按 Win+V 能看），先发的那段也能在历史里找到。</p>
+        <div class="setting-row">
+          <span>自动同步上限</span>
+          <span id="clip-auto-max-wrap">
+            <button id="clip-auto-max-btn" class="btn small-btn" type="button">64 KB ▾</button>
+            <span id="clip-auto-max-menu" class="hidden"></span>
+          </span>
+        </div>
+        <div class="setting-row hidden" id="clip-auto-max-custom-row">
+          <span>自定义自动上限（KB）</span>
+          <span class="row-gap">
+            <input id="clip-auto-max-input" type="number" min="16" max="2048" step="1">
+            <button id="clip-auto-max-save" class="btn small-btn" type="button">保存</button>
+          </span>
+        </div>
+        <div class="setting-row">
+          <span>手动同步上限</span>
+          <span id="clip-manual-max-wrap">
+            <button id="clip-manual-max-btn" class="btn small-btn" type="button">64 KB ▾</button>
+            <span id="clip-manual-max-menu" class="hidden"></span>
+          </span>
+        </div>
+        <div class="setting-row hidden" id="clip-manual-max-custom-row">
+          <span>自定义手动上限（KB）</span>
+          <span class="row-gap">
+            <input id="clip-manual-max-input" type="number" min="16" max="2048" step="1">
+            <button id="clip-manual-max-save" class="btn small-btn" type="button">保存</button>
+          </span>
+        </div>
         <div class="setting-row">
           <span>占用时强制同步</span>
           <label class="switch"><input type="checkbox" id="clip-force-toggle"><span class="switch-track"></span></label>
@@ -496,6 +524,7 @@
           <p class="muted small">传文件时每次发送的字节数（512–65536），下一次连接生效。</p>
         </div>
         <p class="muted small">在下方「关于」里连续点击版本号三次，可开启或关闭开发者模式。开启后，连接页可切换蓝牙传输方式（经典 / BLE / SimpleBLE），并多出局域网测试通道（仅供开发调试）。正式使用请用经典蓝牙。</p>
+        <p class="muted small">BLE / SimpleBLE 组件只在开发者模式开启时随应用启动（普通模式不启动），开关后重启应用才生效。</p>
         <h3>关于</h3>
         <p class="muted small version-line">BlueLink <span id="set-version"></span>（Rust 重构版）</p>
         <div class="setting-row"><span>软件更新</span><span class="row-gap"><span id="update-status" class="muted small">仅手动检查，不会自动联网</span><button id="btn-check-update" class="btn small-btn">检查更新</button></span></div>

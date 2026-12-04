@@ -31,6 +31,10 @@ struct AppState {
     /// 蓝牙广播未启动但不是失败（如启动时选了 SimpleBLE 而主动跳过）时的说明，
     /// 界面据此如实展示，别让用户对着「未启动」猜原因。
     server_note: Option<String>,
+    /// BLE 家族因普通模式门控未启动（QA 270）：central/server 等为 None
+    /// 是故意而非故障，bt_state 与各 BLE 路径的错误文案据此如实说明，
+    /// 不许误报「未检测到适配器 / 蓝牙不可用」。
+    ble_deferred: bool,
     /// 连接尝试令牌（取消机制）：每次发起连接领取一个新代号，点「取消」即
     /// 把代号作废；连接命令在关键节点核对代号，作废的尝试即使迟到成功
     /// 也必须自行断开、不进会话（经典 connect 阻塞在系统调用里掐不断，
@@ -92,6 +96,9 @@ struct BtState {
     available: bool,
     advertising: bool,
     message: String,
+    /// BLE 家族因普通模式门控未启动（QA 270）：前端据此把 BLE 行
+    /// 显示为「未启动（普通模式）」，不许显示成「未检测到适配器」。
+    ble_deferred: bool,
     classic_available: bool,
     classic_serving: bool,
     classic_message: String,
@@ -108,7 +115,14 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
     let available = state.central.is_some();
     // start_ble_server 只有在广播真正启动后才返回 Ok，server 存在即正在广播
     let advertising = state.server.is_some();
-    let message = if !available {
+    // QA 270：普通模式门控未启动时 central 为 None 是故意而非故障，
+    // 门控说明（server_note）优先，绝不落到「未检测到适配器」分支。
+    let message = if state.ble_deferred {
+        state
+            .server_note
+            .clone()
+            .unwrap_or_else(|| "BLE 未启动（普通模式）".to_string())
+    } else if !available {
         "未检测到蓝牙适配器或蓝牙未开启".to_string()
     } else if advertising {
         "蓝牙已开启，本机可被附近设备发现".to_string()
@@ -161,6 +175,9 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
     let simpleble_serving = state.sble_server.is_some();
     let simpleble_message = if !simpleble_compiled {
         "SimpleBLE 未编译进此版本（构建时未开启 simpleble feature），已回落经典蓝牙".to_string()
+    } else if state.ble_deferred {
+        // QA 270 门控未启动：与「未检测到适配器」「初始化失败」分开说
+        "SimpleBLE 未启动（普通模式）：开启开发者模式并重启应用后可用".to_string()
     } else if let Some(err) = &state.sble_central_error {
         // 已编译但初始化失败：与「未检测到蓝牙」严格区分，带原始错误 + 回落去向
         format!("SimpleBLE 启动失败：{err}，已回落经典蓝牙")
@@ -178,6 +195,7 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
         available,
         advertising,
         message,
+        ble_deferred: state.ble_deferred,
         classic_available,
         classic_serving,
         classic_message,
@@ -237,7 +255,10 @@ fn resolve_transport(state: &AppState, requested: &str) -> &'static str {
             if compiled && state.sble_central.is_some() {
                 "simpleble"
             } else {
-                let reason = if compiled {
+                let reason = if state.ble_deferred {
+                    // QA 270 门控未启动不是初始化失败，原因如实分开
+                    "普通模式未启动 SimpleBLE（开发者模式未开启）".to_string()
+                } else if compiled {
                     format!(
                         "SimpleBLE 初始化失败（{}）",
                         state.sble_central_error.as_deref().unwrap_or("未知原因")
@@ -285,13 +306,13 @@ async fn bt_start_scan(
             state
                 .sble_central
                 .clone()
-                .ok_or_else(|| "SimpleBLE 不可用".to_string())?,
+                .ok_or_else(|| ble_absent_err(&state, "SimpleBLE 不可用"))?,
         ),
         _ => ScanCentral::Ble(
             state
                 .central
                 .clone()
-                .ok_or_else(|| "蓝牙不可用".to_string())?,
+                .ok_or_else(|| ble_absent_err(&state, "蓝牙不可用"))?,
         ),
     };
     // 上一轮扫描可能有没写完的 SCANPROBE 诊断行，先补写
@@ -372,6 +393,25 @@ fn dev_mode_on(state: &AppState) -> bool {
         .get_setting("dev_mode")
         .map(|v| v.as_deref() == Some("1"))
         .unwrap_or(false)
+}
+
+/// BLE 家族（内置 BLE 中心端/服务端、SimpleBLE 运行时）的启动门控
+/// （QA 270）：普通模式不启动、开发者模式才启动——BLE 常驻是适配器
+/// 消失的嫌疑之一，关掉兼作 A/B 定案。但无经典蓝牙的平台（非
+/// Windows）上 BLE 是唯一蓝牙通道（前端在经典不可用时本就回落
+/// BLE），普通模式也必须照常启动，否则那些平台蓝牙功能整体失效。
+fn ble_family_enabled(dev_mode: bool, classic_supported: bool) -> bool {
+    dev_mode || !classic_supported
+}
+
+/// BLE 家族组件缺席时的如实错误：普通模式门控未启动与真故障
+/// （未检测到适配器等）严格分开说，不许谎报适配器缺失。
+fn ble_absent_err(state: &AppState, unavailable: &str) -> String {
+    if state.ble_deferred {
+        "BLE 未启动：开启开发者模式后重启应用生效".to_string()
+    } else {
+        unavailable.to_string()
+    }
 }
 
 #[tauri::command]
@@ -764,7 +804,7 @@ async fn bt_connect_once(
             let central = state
                 .sble_central
                 .clone()
-                .ok_or_else(|| "SimpleBLE 不可用".to_string())?;
+                .ok_or_else(|| ble_absent_err(state, "SimpleBLE 不可用"))?;
             central.connect(device_id).await.map_err(|e| {
                 let m = format!("SimpleBLE 连接失败：{e}");
                 bluelink_services::log_line("app", &m);
@@ -775,7 +815,7 @@ async fn bt_connect_once(
             let central = state
                 .central
                 .clone()
-                .ok_or_else(|| "蓝牙不可用".to_string())?;
+                .ok_or_else(|| ble_absent_err(state, "蓝牙不可用"))?;
             central.connect(device_id).await.map_err(|e| {
                 let m = format!("蓝牙连接失败：{e}");
                 bluelink_services::log_line("app", &m);
@@ -2223,6 +2263,8 @@ struct ClipboardSyncView {
     hotkey: String,
     hotkey_registered: bool,
     force: bool,
+    auto_max_kb: u32,
+    manual_max_kb: u32,
 }
 
 #[tauri::command]
@@ -2242,6 +2284,8 @@ async fn get_clipboard_sync(state: State<'_, AppState>) -> Result<ClipboardSyncV
         hotkey,
         hotkey_registered,
         force: state.node.clipboard_force_sync(),
+        auto_max_kb: state.node.clipboard_auto_max_kb() as u32,
+        manual_max_kb: state.node.clipboard_manual_max_kb() as u32,
     })
 }
 
@@ -2293,6 +2337,24 @@ async fn set_clipboard_sync_count(state: State<'_, AppState>, count: u32) -> Res
     state
         .node
         .set_clipboard_sync_count(count as usize)
+        .map_err(|e| e.to_string())
+}
+
+/// 设置自动同步单份上限（KB，钳制与落库在服务层，即时生效）。
+#[tauri::command]
+async fn set_clipboard_auto_max_kb(state: State<'_, AppState>, kb: u32) -> Result<(), String> {
+    state
+        .node
+        .set_clipboard_auto_max_kb(kb as usize)
+        .map_err(|e| e.to_string())
+}
+
+/// 设置手动同步单份上限（KB，钳制与落库在服务层，即时生效）。
+#[tauri::command]
+async fn set_clipboard_manual_max_kb(state: State<'_, AppState>, kb: u32) -> Result<(), String> {
+    state
+        .node
+        .set_clipboard_manual_max_kb(kb as usize)
         .map_err(|e| e.to_string())
 }
 
@@ -3142,9 +3204,38 @@ fn main() {
                 .flatten()
                 .unwrap_or_else(|| "classic".to_string());
             let want_sble_server = sble_compiled && saved_bt_transport == "simpleble";
+            // QA 270 启动门控：普通模式不启动 BLE 家族，开发者模式才
+            // 启动（判定见 ble_family_enabled；无经典蓝牙的平台 BLE
+            // 是唯一通道、不在此列）。按启动时已保存的 dev_mode 判定，
+            // 运行中切换开关在重启应用后生效（与 SimpleBLE 服务端
+            // 切换的既有口径一致）；反之启动时已开启的，运行中关掉
+            // 开发者模式也不强行停，避免半路掐断已建立的 BLE 链路。
+            let dev_mode_saved = node
+                .storage
+                .get_setting("dev_mode")
+                .map(|v| v.as_deref() == Some("1"))
+                .unwrap_or(false);
+            let ble_deferred = !ble_family_enabled(
+                dev_mode_saved,
+                bluelink_transport::classic::classic_supported(),
+            );
             // 蓝牙运行时：中心端（扫描/连出）+ 服务端（广播/被连入）。
             // 无适配器或未开启时为 None，应用照常启动，界面如实提示（bt_state）。
-            let (central, server, server_error, server_note) =
+            let (central, server, server_error, server_note) = if ble_deferred {
+                bluelink_services::log_line(
+                    "ble",
+                    "普通模式：BLE 中心端与服务端未启动（开启开发者模式并重启应用后生效）",
+                );
+                (
+                    None,
+                    None,
+                    None,
+                    Some(
+                        "BLE 未启动（普通模式）：开启开发者模式并重启应用后可用"
+                            .to_string(),
+                    ),
+                )
+            } else {
                 tauri::async_runtime::block_on(async {
                 // ㉘ 中心端与服务端互不依赖，并行初始化（旧版串行 await，
                 // 启动墙钟是两者之和；真机上 GATT 注册并不便宜）
@@ -3204,7 +3295,8 @@ fn main() {
                 let (central, (server, server_error, server_note)) =
                     tokio::join!(central_fut, server_fut);
                 (central, server, server_error, server_note)
-            });
+                })
+            };
             // 经典蓝牙运行时（仅 Windows）：Inquiry 中心端 + RFCOMM 服务端（SDP 注册 SPP）。
             // 与 BLE 服务端并行存在：哪个通道连进来就走哪个，入站一律走服务层宿主握手。
             // 非 Windows 平台 classic_supported() 为 false，三个字段恒为 None，界面不显示经典选项。
@@ -3262,8 +3354,11 @@ fn main() {
                     "设置选择了 SimpleBLE，但此版本未编译 SimpleBLE（构建时未开启 simpleble feature），已回落经典蓝牙",
                 );
             }
+            // QA 270 门控同样覆盖 SimpleBLE 运行时：普通模式下中心端
+            // 也不初始化（与未编译时同为全 None，bt_state 靠 ble_deferred
+            // 把文案说成「未启动」而非「初始化失败 / 未检测到适配器」）。
             let (sble_central, sble_server, sble_server_error, sble_central_error) =
-                if sble_compiled {
+                if sble_compiled && !ble_deferred {
                     tauri::async_runtime::block_on(async {
                         let mut central_error = None;
                         let central = match bluelink_transport::simpleble::sble_central().await {
@@ -3367,6 +3462,72 @@ fn main() {
                     node_reg.set_reconnect_dialer(dialer).await;
                 });
             }
+            // 适配器看门狗（QA 269，纯观察，绝不触发任何动作）：
+            // 每 30 秒探活一次蓝牙适配器——三套蓝牙栈共用同一块
+            // 物理适配器，这一处探活全覆盖。只在状态迁移时记
+            // essential 并附当时上下文（连接/传输/扫描）。适配器
+            // 整体消失时，出事机器自己的日志过去几乎空白，这条
+            // 线专为下次定案留。间隔取 30 秒：消失是持续状态，
+            // 30 秒粒度足够与心跳判死（约 19 秒静默）等会话日志
+            // 对上时刻；探活本身只是一次 FindFirstRadio 枚举。
+            if bluelink_transport::classic::classic_supported() {
+                let node_wd = node.clone();
+                let classic_wd = classic_central.clone();
+                tauri::async_runtime::spawn(async move {
+                    use bluelink_transport::classic::RadioProbe as Probe;
+                    let mut watch = bluelink_transport::classic::RadioWatch::new();
+                    loop {
+                        let cur = bluelink_transport::classic::radio_probe();
+                        if let Some((prev, next)) = watch.observe(cur) {
+                            let ctx = {
+                                let conn = match node_wd.session_context().await {
+                                    Some((name, kind)) => {
+                                        format!("已连接 {name}（{kind}）")
+                                    }
+                                    None => "未连接".to_string(),
+                                };
+                                let flying = if node_wd.any_transfer_in_flight().await {
+                                    "有传输在飞"
+                                } else {
+                                    "无传输"
+                                };
+                                let scanning = if classic_wd
+                                    .as_ref()
+                                    .map(|c| c.is_scanning())
+                                    .unwrap_or(false)
+                                {
+                                    "经典扫描中"
+                                } else {
+                                    "未扫描"
+                                };
+                                format!("{conn}，{flying}，{scanning}")
+                            };
+                            let line = match (prev, next) {
+                                (None, Probe::Present) => None, // 正常基线不记
+                                (None, Probe::Absent) => Some(format!(
+                                    "适配器看门狗：启动时蓝牙适配器就不在（枚举无适配器）；当时：{ctx}"
+                                )),
+                                (None, Probe::Error(code)) => Some(format!(
+                                    "适配器看门狗：启动时探活枚举失败（Win32 错误 {code}）；当时：{ctx}"
+                                )),
+                                (_, Probe::Absent) => Some(format!(
+                                    "适配器看门狗：蓝牙适配器消失（枚举无适配器）；当时：{ctx}"
+                                )),
+                                (_, Probe::Error(code)) => Some(format!(
+                                    "适配器看门狗：探活枚举失败（Win32 错误 {code}）；当时：{ctx}"
+                                )),
+                                (_, Probe::Present) => Some(format!(
+                                    "适配器看门狗：蓝牙适配器已恢复；当时：{ctx}"
+                                )),
+                            };
+                            if let Some(line) = line {
+                                bluelink_services::log_line("classic", &line);
+                            }
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    }
+                });
+            }
             app.manage(AppState {
                 node,
                 data_dir,
@@ -3375,6 +3536,7 @@ fn main() {
                 server,
                 server_error,
                 server_note,
+                ble_deferred,
                 connect_gen: std::sync::atomic::AtomicU64::new(0),
                 classic_central,
                 classic_server,
@@ -3641,6 +3803,8 @@ fn main() {
             set_clipboard_sync,
             set_clipboard_sync_mode,
             set_clipboard_sync_count,
+            set_clipboard_auto_max_kb,
+            set_clipboard_manual_max_kb,
             set_clipboard_force_sync,
             set_clipboard_sync_hotkey,
             sync_clipboard_now,
@@ -3710,5 +3874,17 @@ mod tests {
             notify_body(&msg(MessageKind::Text, "你好\n  世界".into())),
             "你好 世界"
         );
+    }
+
+    /// QA 270 门控真值表：开发者模式恒启动；有经典蓝牙的平台普通
+    /// 模式不启动（本改动的核心）；无经典蓝牙的平台 BLE 是唯一
+    /// 通道，普通模式也必须启动，不许被门控误伤。
+    #[test]
+    fn ble_family_gate_truth_table() {
+        use super::ble_family_enabled;
+        assert!(ble_family_enabled(true, true));
+        assert!(ble_family_enabled(true, false));
+        assert!(!ble_family_enabled(false, true));
+        assert!(ble_family_enabled(false, false));
     }
 }

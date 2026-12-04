@@ -656,6 +656,17 @@ impl Storage {
         Ok(())
     }
 
+    /// 回写文件哈希（发送侧气泡先行：记录先以空哈希落库，后台
+    /// 算完再补全，QA 267）。
+    pub fn update_file_sha256(&self, file_id: &str, sha256: &str) -> Result<(), StorageError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE files SET sha256=?1 WHERE id=?2",
+            params![sha256, file_id],
+        )?;
+        Ok(())
+    }
+
     /// 消息统计（设置页存储区）：条数与正文总字节数。
     pub fn message_stats(&self) -> Result<(i64, i64), StorageError> {
         let conn = self.lock();
@@ -1102,6 +1113,29 @@ mod tests {
             created_at: ts,
             seq: 0,
         }
+    }
+
+    /// QA 267：文件记录先以空哈希落库、后台算完回写——回写只动
+    /// 哈希一列，其余字段原样；不存在的 ID 回写不报错（0 行受影响）。
+    #[test]
+    fn 文件哈希回写只动哈希列() {
+        let (s, _c) = 准备();
+        s.save_file(&FileMeta {
+            id: "f1".into(),
+            name: "安装包.exe".into(),
+            size: 123,
+            sha256: String::new(),
+            path: "D:/tmp/安装包.exe".into(),
+            mime: None,
+        })
+        .unwrap();
+        s.update_file_sha256("f1", "abc123").unwrap();
+        let f = s.get_file("f1").unwrap().expect("记录在");
+        assert_eq!(f.sha256, "abc123");
+        assert_eq!(f.name, "安装包.exe");
+        assert_eq!(f.size, 123);
+        assert_eq!(f.path, "D:/tmp/安装包.exe");
+        s.update_file_sha256("不存在", "x").unwrap();
     }
 
     /// #14 范围清理：只删 cutoff 之后的消息及其彩签/标记，范围外完好。
