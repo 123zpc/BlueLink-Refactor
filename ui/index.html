@@ -108,7 +108,7 @@
         </div>
         <div class="connect-cols">
           <!-- 左栏：设备列表面板 -->
-          <div class="device-panel">
+          <div class="device-panel panel-card">
             <div class="device-panel-head">
               <b>附近的设备</b>
               <span id="device-count" class="muted small"></span>
@@ -117,7 +117,7 @@
             </div>
             <div id="bt-device-list"></div>
             <div id="bt-empty-state" class="hidden">
-              <span class="empty-ico"><svg class="ico ico-28"><use href="#i-bt"/></svg></span>
+              <span class="empty-ico icon-tile"><svg class="ico ico-28"><use href="#i-bt"/></svg></span>
               <div class="empty-title">没有发现附近的设备</div>
               <p class="muted small">确认对方已打开 BlueLink 并开启蓝牙</p>
               <button id="btn-rescan" class="btn primary">重新扫描</button>
@@ -131,7 +131,7 @@
           <!-- 右栏：信息卡滚动列（超高栏内滚动；末卡吃剩余高度） -->
           <div class="connect-side">
             <!-- 开发者卡：仅开发者模式显示（传输切换 + 局域网测试入口） -->
-            <div id="dev-card" class="side-card hidden">
+            <div id="dev-card" class="side-card panel-card hidden">
               <div class="side-card-title">开发者模式</div>
               <div id="bt-transport-row">
                 <div class="seg-group">
@@ -149,8 +149,8 @@
                   <span class="muted small">或输入对方地址发起连接</span>
                 </div>
                 <div class="connect-form">
-                  <input id="peer-addr" autocomplete="off" type="text" placeholder="对方地址，如 192.168.1.10:7800">
-                  <input id="peer-code" autocomplete="off" type="text" placeholder="对方连接码（6 位）" maxlength="7">
+                  <input class="text-input wide" id="peer-addr" autocomplete="off" type="text" placeholder="对方地址，如 192.168.1.10:7800">
+                  <input class="text-input wide" id="peer-code" autocomplete="off" type="text" placeholder="对方连接码（6 位）" maxlength="7">
                   <div class="card-btns">
                     <button id="btn-connect" class="btn small-btn">发起连接</button>
                     <button id="btn-lan-cancel" class="btn small-btn hidden">取消</button>
@@ -160,7 +160,7 @@
             </div>
 
             <!-- 已连接卡：连接成功后替换本机设备卡的位置 -->
-            <div id="connected-card" class="side-card hidden">
+            <div id="connected-card" class="side-card panel-card hidden">
               <div class="side-card-title">已连接</div>
               <div id="connected-name" class="side-name">—</div>
               <div id="connected-sub" class="muted small"></div>
@@ -171,9 +171,9 @@
             </div>
 
             <!-- 输码卡：点设备后出现在本机设备卡正上方（本机卡保持可见），输入对方连接码 -->
-            <div id="bt-code-card" class="side-card hidden">
+            <div id="bt-code-card" class="side-card panel-card hidden">
               <div class="side-card-title strong" id="code-card-title">连接到</div>
-              <input id="bt-peer-code" autocomplete="off" type="text" placeholder="输入对方的连接码" maxlength="7" inputmode="numeric">
+              <input class="text-input wide" id="bt-peer-code" autocomplete="off" type="text" placeholder="输入对方的连接码" maxlength="7" inputmode="numeric">
               <p id="code-error" class="error-text hidden"></p>
               <div class="card-btns">
                 <button id="btn-bt-connect" class="btn primary">连接</button>
@@ -183,7 +183,7 @@
             </div>
 
             <!-- 本机设备卡：设备名 + 大号连接码 -->
-            <div id="my-card" class="side-card">
+            <div id="my-card" class="side-card panel-card">
               <div class="side-card-title">本机设备</div>
               <div id="my-name" class="side-name">-</div>
               <div id="my-code" class="my-code-big">--- ---</div>
@@ -191,7 +191,7 @@
             </div>
 
             <!-- 上次连接卡：记住上次成功连上的设备，点一下直接重连，不必重新扫描/输入 -->
-            <div id="last-peer" class="side-card hidden">
+            <div id="last-peer" class="side-card panel-card hidden">
               <div class="side-card-title">上次连接</div>
               <div id="last-peer-name" class="side-name">—</div>
               <div id="last-peer-sub" class="muted small"></div>
@@ -203,14 +203,14 @@
             </div>
 
             <!-- 连接状态卡：各传输的服务状态（人话文案，异常时带说明） -->
-            <div class="side-card" id="status-card">
+            <div class="side-card panel-card" id="status-card">
               <div class="side-card-title">连接状态</div>
               <div id="status-lines"><p class="muted small">正在检测蓝牙…</p></div>
             </div>
 
             <!-- 连接步骤卡（末卡）：吃掉右栏剩余高度，内容排到卡底；
                  没有上次连接记录时换成详细指南版（教对方怎么连本机） -->
-            <div class="side-card steps-card" id="steps-card">
+            <div class="side-card steps-card panel-card" id="steps-card">
               <div class="side-card-title">连接步骤</div>
               <div id="steps-short" class="steps-list">
                 <div class="step-row"><span class="step-num">1</span><span>对方打开 BlueLink 并点扫描</span></div>
@@ -245,10 +245,10 @@
         </div>
       </header>
       <div id="pin-bar" class="hidden"></div>
-      <div id="pin-list" class="hidden"></div>
+      <div id="pin-list" class="panel-card pop-panel hidden"></div>
       <div id="messages"></div>
       <div id="tag-ribbon"></div>
-      <div id="ribbon-list" class="hidden"></div>
+      <div id="ribbon-list" class="panel-card pop-panel hidden"></div>
       <button id="back-to-reply" class="btn small-btn hidden">回到回复</button>
       <button id="btn-bottom" class="btn small-btn hidden">↓ 回到底部</button>
       <div id="date-rail"></div>
@@ -268,7 +268,7 @@
         </div>
         <div id="reply-bar" class="hidden"></div>
         <div id="ai-route-bar" class="hidden"></div>
-        <div id="ai-pick" class="hidden"></div>
+        <div id="ai-pick" class="panel-card pop-panel hidden"></div>
         <div id="doc-bar" class="hidden">
           <span id="doc-bar-text"></span>
           <button id="doc-bar-cancel" class="btn small-btn">仍按文本发送</button>
@@ -293,7 +293,7 @@
           <label class="muted small ai-source-label">默认AI
             <span id="ai-source-wrap">
               <button id="ai-source-btn" class="btn small-btn" type="button" title="默认 AI 来源">自动 ▾</button>
-              <span id="ai-source-menu" class="hidden"></span>
+              <span id="ai-source-menu" class="menu-dropdown hidden"></span>
             </span>
           </label>
           <button id="btn-local-api" class="btn small-btn">本地 API</button>
@@ -302,7 +302,7 @@
       </header>
       <div id="ai-conv-bar"><div id="ai-conv-list"></div><button id="btn-ai-new-conv" class="btn small-btn">＋ 新建会话</button></div>
       <div id="ai-pin-bar" class="hidden"></div>
-      <div id="ai-pin-list" class="hidden"></div>
+      <div id="ai-pin-list" class="panel-card pop-panel hidden"></div>
       <div id="ai-messages"></div>
       <button id="btn-ai-bottom" class="hidden" title="回到最新">回到最新</button>
       <div id="ai-think-note" class="hidden">当前接口不支持思考模式开关，本次已忽略该设置</div>
@@ -353,13 +353,13 @@
         <div class="setting-row">
           <span>发送键</span>
           <span class="row-gap">
-            <input id="send-key-input" class="key-rec" type="text" readonly value="Enter" title="点一下，再按下想用的组合键">
+            <input id="send-key-input" class="text-input panel key-rec" type="text" readonly value="Enter" title="点一下，再按下想用的组合键">
           </span>
         </div>
         <div class="setting-row">
           <span>换行键</span>
           <span class="row-gap">
-            <input id="newline-key-input" class="key-rec" type="text" readonly value="Shift+Enter" title="点一下，再按下想用的组合键">
+            <input id="newline-key-input" class="text-input panel key-rec" type="text" readonly value="Shift+Enter" title="点一下，再按下想用的组合键">
           </span>
         </div>
         <div class="setting-row">
@@ -377,15 +377,15 @@
         </div>
         <p class="muted small">收到对方新消息时，若窗口不在前台（托盘/最小化/失焦）弹系统通知；正看着应用时不弹。默认开启。</p>
         <h3>AI 接口（OpenAI 兼容）</h3>
-        <label class="field">接口地址<input id="ai-base" autocomplete="off" type="text" placeholder="https://api.openai.com/v1"></label>
-        <label class="field">密钥<input id="ai-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
-        <label class="field">模型<input id="ai-model" autocomplete="off" type="text" placeholder="如 gpt-4o-mini"></label>
+        <label class="field">接口地址<input class="text-input wide on-panel" id="ai-base" autocomplete="off" type="text" placeholder="https://api.openai.com/v1"></label>
+        <label class="field">密钥<input class="text-input wide on-panel" id="ai-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
+        <label class="field">模型<input class="text-input wide on-panel" id="ai-model" autocomplete="off" type="text" placeholder="如 gpt-4o-mini"></label>
         <div class="setting-row">
           <span>温度 <b id="ai-temp-val">0.7</b></span>
           <input id="ai-temp" type="range" min="0" max="2" step="0.1" value="0.7" class="range-input">
         </div>
-        <label class="field">最大回复长度（tokens，留空不限）<input id="ai-max-tokens" autocomplete="off" type="text" inputmode="numeric" placeholder="不限"></label>
-        <label class="field">系统提示词<textarea id="ai-prompt" rows="2" placeholder="如：你是一个简洁的助手，回答尽量短"></textarea></label>
+        <label class="field">最大回复长度（tokens，留空不限）<input class="text-input wide on-panel" id="ai-max-tokens" autocomplete="off" type="text" inputmode="numeric" placeholder="不限"></label>
+        <label class="field">系统提示词<textarea class="text-input" id="ai-prompt" rows="2" placeholder="如：你是一个简洁的助手，回答尽量短"></textarea></label>
         <div class="setting-row">
           <span>流式输出</span>
           <label class="switch"><input type="checkbox" id="ai-stream" checked><span class="switch-track"></span></label>
@@ -408,7 +408,7 @@
         </div>
         <div class="setting-row"><span>服务状态</span><span id="local-api-status" class="muted small">未开启</span></div>
         <div class="setting-row"><span>可用模型</span><span id="local-api-model" class="muted small">开启后显示</span></div>
-        <label class="field">本机访问密钥（可空，设置后调用需带此密钥）<input id="local-api-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
+        <label class="field">本机访问密钥（可空，设置后调用需带此密钥）<input class="text-input wide on-panel" id="local-api-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
         <div class="row-gap">
           <button id="btn-local-api-save" class="btn">保存密钥</button>
           <button id="btn-local-api-clear" class="btn hidden">清除密钥</button>
@@ -432,7 +432,7 @@
           <span>同步方式</span>
           <span id="clip-mode-wrap">
             <button id="clip-mode-btn" class="btn small-btn" type="button">自动 ▾</button>
-            <span id="clip-mode-menu" class="hidden"></span>
+            <span id="clip-mode-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
         <p class="muted small" id="clip-mode-hint">自动：这边一复制，那边马上就能粘贴。</p>
@@ -440,7 +440,7 @@
           <span>每次同步条数</span>
           <span id="clip-count-wrap">
             <button id="clip-count-btn" class="btn small-btn" type="button">最新 1 条 ▾</button>
-            <span id="clip-count-menu" class="hidden"></span>
+            <span id="clip-count-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
         <p class="muted small">条数是什么意思：比如选了「最新 2 条」，你最近复制的两段内容会按先后顺序发给对方，对方那边最后停在最新的一段；要是对方电脑开着 Windows 剪贴板历史（按 Win+V 能看），先发的那段也能在历史里找到。</p>
@@ -448,13 +448,13 @@
           <span>自动同步上限</span>
           <span id="clip-auto-max-wrap">
             <button id="clip-auto-max-btn" class="btn small-btn" type="button">64 KB ▾</button>
-            <span id="clip-auto-max-menu" class="hidden"></span>
+            <span id="clip-auto-max-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
         <div class="setting-row hidden" id="clip-auto-max-custom-row">
           <span>自定义自动上限（KB）</span>
           <span class="row-gap">
-            <input id="clip-auto-max-input" type="number" min="16" max="2048" step="1">
+            <input class="text-input panel" id="clip-auto-max-input" type="number" min="16" max="2048" step="1">
             <button id="clip-auto-max-save" class="btn small-btn" type="button">保存</button>
           </span>
         </div>
@@ -462,13 +462,13 @@
           <span>手动同步上限</span>
           <span id="clip-manual-max-wrap">
             <button id="clip-manual-max-btn" class="btn small-btn" type="button">64 KB ▾</button>
-            <span id="clip-manual-max-menu" class="hidden"></span>
+            <span id="clip-manual-max-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
         <div class="setting-row hidden" id="clip-manual-max-custom-row">
           <span>自定义手动上限（KB）</span>
           <span class="row-gap">
-            <input id="clip-manual-max-input" type="number" min="16" max="2048" step="1">
+            <input class="text-input panel" id="clip-manual-max-input" type="number" min="16" max="2048" step="1">
             <button id="clip-manual-max-save" class="btn small-btn" type="button">保存</button>
           </span>
         </div>
@@ -480,7 +480,7 @@
         <div class="setting-row hidden" id="clip-hotkey-row">
           <span>手动同步快捷键</span>
           <span class="row-gap">
-            <input id="clip-hotkey-input" type="text" readonly value="Ctrl+Alt+V" title="点一下，再按下想用的组合键">
+            <input class="text-input panel" id="clip-hotkey-input" type="text" readonly value="Ctrl+Alt+V" title="点一下，再按下想用的组合键">
             <button id="clip-hotkey-reset" class="btn small-btn" type="button">恢复默认</button>
           </span>
         </div>
@@ -511,13 +511,13 @@
             <span>经典蓝牙发送切片</span>
             <span id="slice-mode-wrap">
               <button id="slice-mode-btn" class="btn small-btn" type="button">8192（默认） ▾</button>
-              <span id="slice-mode-menu" class="hidden"></span>
+              <span id="slice-mode-menu" class="menu-dropdown wide hidden"></span>
             </span>
           </div>
           <div class="setting-row hidden" id="slice-custom-row">
             <span>自定义切片（字节）</span>
             <span class="row-gap">
-              <input id="slice-custom-input" type="number" min="512" max="65536" step="1">
+              <input class="text-input panel" id="slice-custom-input" type="number" min="512" max="65536" step="1">
               <button id="slice-custom-save" class="btn small-btn" type="button">保存</button>
             </span>
           </div>
@@ -537,8 +537,8 @@
   </main>
 
   <!-- 命令面板（Ctrl+K） -->
-  <div id="palette" class="hidden">
-    <div class="palette-box">
+  <div id="palette" class="overlay top hidden">
+    <div class="palette-box panel-card pop-panel">
       <div class="palette-head">
         <svg class="ico ico-16"><use href="#i-search"/></svg>
         <input id="palette-input" autocomplete="off" type="text" placeholder="输入命令或搜索标签…">
@@ -549,9 +549,9 @@
   </div>
 
   <!-- 分类改名层：挂在顶层而非聊天页内，否则彩签页等其他页面打开时它被藏在 display:none 的子树里看不见 -->
-  <div id="rename-pop" class="hidden">
+  <div id="rename-pop" class="panel-card pop-panel hidden">
     <div class="tag-pop-head">分类改名（全部分类消息同步）</div>
-    <input id="rename-input" autocomplete="off" type="text" maxlength="16">
+    <input class="text-input" id="rename-input" autocomplete="off" type="text" maxlength="16">
     <div class="row-gap">
       <button id="rename-save" class="btn primary small-btn">保存</button>
       <button id="rename-cancel" class="btn small-btn">取消</button>
@@ -565,7 +565,7 @@
         <b id="drawer-title">标签</b>
         <button id="btn-cat-rename" class="btn small-btn">重命名</button>
         <span id="cat-rename-edit" class="hidden">
-          <input id="cat-rename-input" autocomplete="off" type="text" maxlength="16" placeholder="分类名称">
+          <input id="cat-rename-input" class="text-input" autocomplete="off" type="text" maxlength="16" placeholder="分类名称">
           <button id="cat-rename-save" class="btn primary small-btn" title="保存（Enter）"><svg class="ico ico-14"><use href="#i-check"/></svg></button>
           <button id="cat-rename-cancel" class="btn small-btn" title="取消（Esc）"><svg class="ico ico-14"><use href="#i-x"/></svg></button>
         </span>
@@ -576,10 +576,10 @@
   </div>
 
   <!-- 彩签分类选择层：颜色即分类；点颜色只是选中，点保存才归类（QA 262） -->
-  <div id="cat-pop" class="hidden">
+  <div id="cat-pop" class="panel-card pop-panel hidden">
     <div class="tag-pop-head">选择分类（点颜色选中，备注填好后点保存）</div>
     <div id="cat-grid"></div>
-    <label class="field">备注（可选）<input id="cat-note" autocomplete="off" type="text" maxlength="30" placeholder="如：终版合同"></label>
+    <label class="field">备注（可选）<input class="text-input" id="cat-note" autocomplete="off" type="text" maxlength="30" placeholder="如：终版合同"></label>
     <div class="row-gap">
       <button id="cat-clear" class="btn small-btn">清除分类</button>
       <button id="cat-cancel" class="btn small-btn">取消</button>
@@ -588,10 +588,10 @@
   </div>
 
   <!-- 文件菜单 -->
-  <div id="file-menu" class="hidden"></div>
+  <div id="file-menu" class="panel-card pop-panel hidden"></div>
 
   <!-- 通用二次确认框 -->
-  <div id="modal" class="hidden">
+  <div id="modal" class="overlay hidden">
     <div class="modal-box">
       <p id="modal-text"></p>
       <div class="row-gap modal-btns">
@@ -601,7 +601,7 @@
     </div>
   </div>
   <!-- 清空聊天记录范围选择（v2.6.5，#14；v1.0.2 ④ 加删文件勾选与会话模式）：先选范围再走通用确认框 -->
-  <div id="clear-modal" class="hidden">
+  <div id="clear-modal" class="overlay hidden">
     <div class="modal-box">
       <h3 id="clear-title">清空聊天记录</h3>
       <p id="clear-desc" class="muted small">只清除所选范围内的消息，范围外的记录不动。此操作不可恢复。</p>
@@ -619,7 +619,7 @@
     </div>
   </div>
   <!-- 软件更新框（v2.5.2）：检查/下载/安装三态共用，逻辑在 app.js 的 updater 段 -->
-  <div id="update-modal" class="hidden">
+  <div id="update-modal" class="overlay hidden">
     <div class="modal-box">
       <h3 id="update-title">发现新版本</h3>
       <div id="update-notes"></div>
@@ -649,7 +649,7 @@
       <span id="viewer-sub" class="muted small"></span>
       <button id="viewer-rename-btn" class="icon-btn hidden" title="改名：修改文件名与后缀（改后即为最终身份）"><svg class="ico ico-16"><use href="#i-edit"/></svg></button>
       <span id="viewer-rename-wrap" class="hidden">
-        <input id="viewer-rename-input" autocomplete="off" type="text" maxlength="160" spellcheck="false">
+        <input id="viewer-rename-input" class="text-input" autocomplete="off" type="text" maxlength="160" spellcheck="false">
         <button id="viewer-rename-ok" class="btn small-btn">保存</button>
         <button id="viewer-rename-cancel" class="btn small-btn">取消</button>
       </span>
@@ -657,7 +657,7 @@
       <span id="viewer-tools" class="hidden">
         <span id="viewer-fmt-wrap">
           <button id="viewer-fmt-btn" class="btn small-btn" title="格式化与快捷处理（只改显示，原文不动）">格式化 ▾</button>
-          <div id="viewer-fmt-menu" class="hidden"></div>
+          <div id="viewer-fmt-menu" class="menu-dropdown xwide hidden"></div>
         </span>
         <button id="viewer-find-btn" class="btn small-btn">查找</button>
         <button id="viewer-copy-all" class="btn small-btn">复制全文</button>

@@ -649,8 +649,8 @@ function buildMessageEl(m, opts = {}) {
   } else if (m.kind === "file") {
     const ft = fileTypeIcon(m.body);
     const icoHtml = ft
-      ? `<span class="file-ico fi-${ft.cls}"><span class="fi-label">${ft.label}</span></span>`
-      : `<span class="file-ico">${iconUse("i-file", "ico ico-20")}</span>`;
+      ? `<span class="file-ico icon-tile fi-${ft.cls}"><span class="fi-label">${ft.label}</span></span>`
+      : `<span class="file-ico icon-tile">${iconUse("i-file", "ico ico-20")}</span>`;
     bubble.innerHTML = `<div class="file-card-inner">${icoHtml}<span class="file-main"><span class="file-name" title="${esc(m.body)}">${fileNameHtml(m.body)}</span><span class="file-meta">文件</span></span></div>`;
     // ㉑ 单张图片在气泡里直接出预览（详见 attachImagePreview）
     if (isImageExt(fileExt(m.body))) attachImagePhoto(bubble, m.id);
@@ -2244,7 +2244,7 @@ function renderBtDevices(devices) {
       && (state.lastPeer.deviceId === d.id || (state.lastPeer.name && state.lastPeer.name === d.name));
     const row = document.createElement("div");
     row.className = "bt-device" + (state.btDevice === d.id ? " selected" : "");
-    row.innerHTML = `<span class="bt-device-ico">${iconUse("i-bt", "ico ico-20")}</span>
+    row.innerHTML = `<span class="bt-device-ico icon-tile">${iconUse("i-bt", "ico ico-20")}</span>
       <span class="bt-device-main"><span class="bt-device-name"><span class="nm">${esc(d.name)}</span>${
         isConnectedPeer ? `<span class="peer-badge connected">已连接</span>`
           : isLastPeer ? `<span class="peer-badge">上次连接</span>` : ""
@@ -2267,7 +2267,7 @@ function renderBtDevices(devices) {
     for (let i = 0; i < skelCount; i++) {
       const skel = document.createElement("div");
       skel.className = "bt-skeleton";
-      skel.innerHTML = `<span class="skel skel-ico"></span><span style="flex:1"><span class="skel skel-line" style="display:block;width:45%;margin-bottom:8px"></span><span class="skel skel-line" style="display:block;width:28%"></span></span>`;
+      skel.innerHTML = `<span class="skel skel-ico"></span><span class="skel-main"><span class="skel skel-line" style="width:45%;margin-bottom:8px"></span><span class="skel skel-line" style="width:28%"></span></span>`;
       list.appendChild(skel);
     }
   }
@@ -3373,6 +3373,7 @@ function renameAiChip(chip, conv) {
   // v2.6.6 #10② 纵深防御：默认会话任何路径都不进改名（后端亦有守卫）
   if (conv.id === "ai-default") { showToast("「AI 助手」是默认会话，不能改名"); return; }
   const input = document.createElement("input");
+  input.className = "text-input";
   input.value = conv.title || "";
   chip.textContent = "";
   chip.appendChild(input);
