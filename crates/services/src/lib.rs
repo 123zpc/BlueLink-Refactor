@@ -1648,6 +1648,11 @@ enum ProxyRecv {
     Done {
         error: Option<String>,
         thinking_applied: Option<bool>,
+        /// 结构化工具调用（QA 276）：新版宿主随 Done 整段回传；
+        /// 旧版宿主无此字段，恒 None（退化为纯文本）。
+        tool_calls: Option<serde_json::Value>,
+        /// 上游真实结束原因（QA 276）：同上。
+        finish_reason: Option<String>,
     },
 }
 
@@ -1656,6 +1661,12 @@ enum ProxyRecv {
 pub struct AiOutcome {
     pub text: String,
     pub thinking_applied: Option<bool>,
+    /// 结构化工具调用（QA 276）：仅网关本机直连路径在上游返回时填充
+    /// （OpenAI 形态 tool_calls 数组原样）；AI 页与对端转发路径恒为 None。
+    pub tool_calls: Option<serde_json::Value>,
+    /// 上游真实结束原因（QA 276）：同上，其余路径为 None，
+    /// 出口侧按无工具调用兜底为 "stop"（与旧版写死口径一致）。
+    pub finish_reason: Option<String>,
 }
 
 /// AI 请求级选项的服务层别名（与 ai 层同构，直接透传）。
@@ -3190,6 +3201,8 @@ impl Node {
                 temperature,
                 max_tokens,
                 top_p,
+                tools,
+                tool_choice,
                 ..
             }) => {
                 let node = self.clone();
@@ -3199,6 +3212,10 @@ impl Node {
                     temperature,
                     max_tokens,
                     top_p,
+                    // 工具声明随帧透传（QA 276）；旧版请求方无此字段、
+                    // serde default 得 None，按纯聊天处理
+                    tools,
+                    tool_choice,
                 };
                 tokio::spawn(async move {
                     let _ = node
@@ -3214,11 +3231,15 @@ impl Node {
                 request_id,
                 error,
                 thinking_applied,
+                tool_calls,
+                finish_reason,
             }) => {
                 self.handle_ai_proxy_frame(Control::AiProxyDone {
                     request_id,
                     error,
                     thinking_applied,
+                    tool_calls,
+                    finish_reason,
                 })
                 .await;
             }
@@ -8046,6 +8067,8 @@ impl Node {
                     return Ok(AiOutcome {
                         text: full,
                         thinking_applied: applied_of(applied),
+                        tool_calls: None,
+                        finish_reason: None,
                     });
                 }
                 let (full, applied) = client.chat_once_opts(msgs, opts).await.map_err(|e| {
@@ -8058,6 +8081,8 @@ impl Node {
                 return Ok(AiOutcome {
                     text: full,
                     thinking_applied: applied_of(applied),
+                    tool_calls: None,
+                    finish_reason: None,
                 });
             }
             if source == AiSource::Local {
@@ -8118,13 +8143,13 @@ impl Node {
         msgs: &[RichMessage],
         opts: &AiCallOptions,
         on_delta: &mut (dyn FnMut(&str) + Send),
-    ) -> Result<String, ServiceError> {
+    ) -> Result<AiOutcome, ServiceError> {
         log::log_line("api", &format!("本地 API 网关请求：{} 条消息", msgs.len()));
         let outcome = self.gateway_core(msgs, on_delta, opts).await.map_err(|e| {
             log::log_line("api", &format!("本地 API 网关请求失败：{e}"));
             e
         })?;
-        Ok(outcome.text)
+        Ok(outcome)
     }
 
     /// 网关富消息路由（v2.6.2，#13）：与 chat_core_src 的 Auto 路由同构
@@ -8151,7 +8176,7 @@ impl Node {
             let client = AiClient::new(cfg.clone());
             let applied_of = |applied: bool| opts.thinking.map(|_| applied);
             if cfg.stream {
-                let (full, applied) = client
+                let out = client
                     .chat_rich_stream_opts(msgs, opts, |d| on_delta(d))
                     .await
                     .map_err(|e| {
@@ -8159,18 +8184,22 @@ impl Node {
                         e
                     })?;
                 return Ok(AiOutcome {
-                    text: full,
-                    thinking_applied: applied_of(applied),
+                    text: out.text,
+                    thinking_applied: applied_of(out.thinking_applied),
+                    tool_calls: out.tool_calls,
+                    finish_reason: out.finish_reason,
                 });
             }
-            let (full, applied) = client.chat_rich_once_opts(msgs, opts).await.map_err(|e| {
+            let out = client.chat_rich_once_opts(msgs, opts).await.map_err(|e| {
                 log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
                 e
             })?;
-            on_delta(&full);
+            on_delta(&out.text);
             return Ok(AiOutcome {
-                text: full,
-                thinking_applied: applied_of(applied),
+                text: out.text,
+                thinking_applied: applied_of(out.thinking_applied),
+                tool_calls: out.tool_calls,
+                finish_reason: out.finish_reason,
             });
         }
         if self.is_connected().await {
@@ -8220,6 +8249,10 @@ impl Node {
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 top_p: opts.top_p,
+                // 工具声明随帧带给对端（QA 276）；旧版对端忽略该字段、
+                // 按纯文本回复，本侧据 Done 里有无 tool_calls 如实退化
+                tools: opts.tools.clone(),
+                tool_choice: opts.tool_choice.clone(),
             }))
             .await
         {
@@ -8228,6 +8261,8 @@ impl Node {
         }
         let mut full = String::new();
         let mut thinking_applied: Option<bool> = None;
+        let mut tool_calls: Option<serde_json::Value> = None;
+        let mut finish_reason: Option<String> = None;
         while let Some(item) = rx.recv().await {
             match item {
                 ProxyRecv::Delta(delta) => {
@@ -8239,8 +8274,12 @@ impl Node {
                 ProxyRecv::Done {
                     error,
                     thinking_applied: applied,
+                    tool_calls: tc,
+                    finish_reason: fr,
                 } => {
                     thinking_applied = applied;
+                    tool_calls = tc;
+                    finish_reason = fr;
                     if let Some(e) = error {
                         self.proxy_waiters.lock().await.remove(&request_id);
                         return Err(ServiceError::Other(e));
@@ -8250,12 +8289,15 @@ impl Node {
             }
         }
         self.proxy_waiters.lock().await.remove(&request_id);
-        if full.is_empty() {
+        // 纯工具调用回复正文可为空：正文与工具调用都空才算对方没给出东西
+        if full.is_empty() && tool_calls.is_none() {
             return Err(ServiceError::Other("对方未能提供 AI 代理".into()));
         }
         Ok(AiOutcome {
             text: full,
             thinking_applied,
+            tool_calls,
+            finish_reason,
         })
     }
 
@@ -8300,6 +8342,9 @@ impl Node {
                 temperature: opts.temperature,
                 max_tokens: opts.max_tokens,
                 top_p: opts.top_p,
+                // 纯文本路径不发起工具调用（QA 276）：恒不带
+                tools: None,
+                tool_choice: None,
             }))
             .await
         {
@@ -8319,6 +8364,7 @@ impl Node {
                 ProxyRecv::Done {
                     error,
                     thinking_applied: applied,
+                    ..
                 } => {
                     thinking_applied = applied;
                     if let Some(e) = error {
@@ -8336,6 +8382,8 @@ impl Node {
         Ok(AiOutcome {
             text: full,
             thinking_applied,
+            tool_calls: None,
+            finish_reason: None,
         })
     }
 
@@ -8354,12 +8402,16 @@ impl Node {
                 request_id,
                 error,
                 thinking_applied,
+                tool_calls,
+                finish_reason,
             } => {
                 if let Some(tx) = self.proxy_waiters.lock().await.get(&request_id) {
                     let _ = tx
                         .send(ProxyRecv::Done {
                             error,
                             thinking_applied,
+                            tool_calls,
+                            finish_reason,
                         })
                         .await;
                 }
@@ -8431,6 +8483,8 @@ impl Node {
                         "对方未开启 AI 转发许可：请让对方在设置的「AI 转发」里打开允许开关".into(),
                     ),
                     thinking_applied: None,
+                    tool_calls: None,
+                    finish_reason: None,
                 }))
                 .await?;
             return Ok(());
@@ -8444,6 +8498,8 @@ impl Node {
                     request_id,
                     error: Some("对方未配置 AI".into()),
                     thinking_applied: None,
+                    tool_calls: None,
+                    finish_reason: None,
                 }))
                 .await?;
             return Ok(());
@@ -8497,24 +8553,31 @@ impl Node {
             .await;
         drop(tx);
         let _ = forwarder.await;
-        let (error, thinking_applied) = match &result {
-            Ok((full, applied)) => {
-                self.add_proxy_stats(prompt_chars + full.chars().count() as u64);
+        let (error, thinking_applied, tool_calls, finish_reason) = match &result {
+            Ok(out) => {
+                self.add_proxy_stats(prompt_chars + out.text.chars().count() as u64);
                 log::log_line(
                     "ai",
                     &format!(
                         "AI 转发完成：上游模型 {}，回答 {} 字",
                         cfg.model,
-                        full.chars().count()
+                        out.text.chars().count()
                     ),
                 );
-                (None, opts.thinking.map(|_| *applied))
+                (
+                    None,
+                    opts.thinking.map(|_| out.thinking_applied),
+                    // 工具调用整段随 Done 回传（QA 276）；旧版请求方
+                    // 忽略该字段、退化为纯文本，不假装成功
+                    out.tool_calls.clone(),
+                    out.finish_reason.clone(),
+                )
             }
             Err(e) => {
                 // 上游错误原文截断后记日志（文案含状态码、不含密钥）
                 let brief: String = e.to_string().chars().take(120).collect();
                 log::log_line("ai", &format!("AI 转发失败：上游返回 {brief}"));
-                (Some(e.to_string()), None)
+                (Some(e.to_string()), None, None, None)
             }
         };
         session
@@ -8523,6 +8586,8 @@ impl Node {
                 request_id,
                 error,
                 thinking_applied,
+                tool_calls,
+                finish_reason,
             }))
             .await?;
         Ok(())
@@ -9829,5 +9894,165 @@ mod v265_tests {
         assert_eq!(a.outbound_lag(), 0);
         assert_eq!(b.recv().await.unwrap(), Frame::Control(Control::Ping));
         assert!(b.last_inbound_byte_ms() > 0, "入站字节活动应被记录");
+    }
+}
+
+/// QA 276 网关直连路径：桩上游 → Node 网关 → AiOutcome。
+/// 断言工具调用能结构化穿过网关层（客户端层与本地 API 出口层另有专测），
+/// 且纯聊天经网关的口径与改前一致。
+#[cfg(test)]
+mod qa276_gateway_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// 本地桩上游：随机端口收一次请求（记录请求体），按给定正文回一次。
+    fn 桩上游(
+        响应正文: String, 内容类型: &str
+    ) -> (String, Arc<std::sync::Mutex<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(std::sync::Mutex::new(String::new()));
+        let cap2 = captured.clone();
+        let ctype = 内容类型.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            if let Some(he) = header_end {
+                *cap2.lock().unwrap() = String::from_utf8_lossy(&buf[he..]).to_string();
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{响应正文}",
+                响应正文.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        (format!("http://127.0.0.1:{port}"), captured)
+    }
+
+    async fn 桩节点(地址: String, 流式: bool, 区分: &str) -> Arc<Node> {
+        let base = std::env::temp_dir().join(format!(
+            "bl-qa276-test-{}-{}-{}",
+            区分,
+            流式,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        node.set_ai_config(Some(bluelink_ai::AiConfig {
+            base_url: 地址,
+            api_key: "k".into(),
+            model: "m".into(),
+            stream: 流式,
+            ..Default::default()
+        }))
+        .await;
+        node
+    }
+
+    fn echo选项() -> AiCallOptions {
+        AiCallOptions {
+            tools: Some(serde_json::json!([{
+                "type": "function",
+                "function": {"name": "echo", "parameters": {"type": "object"}}
+            }])),
+            ..Default::default()
+        }
+    }
+
+    /// 非流式：网关把结构化 tool_calls 与真实结束原因带回 AiOutcome。
+    #[tokio::test]
+    async fn 网关非流式带回工具调用() {
+        let resp = r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"echo","arguments":"{\"text\":\"hi\"}"}}]},"finish_reason":"tool_calls"}]}"#;
+        let (addr, captured) = 桩上游(resp.to_string(), "application/json");
+        let node = 桩节点(addr, false, "once").await;
+        let msgs = vec![RichMessage::text("user", "回声 hi")];
+        let mut sink = |_: &str| {};
+        let out = node
+            .gateway_chat(&msgs, &echo选项(), &mut sink)
+            .await
+            .expect("网关调用应成功");
+        assert_eq!(out.text, "");
+        assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = out.tool_calls.expect("AiOutcome 应带 tool_calls");
+        assert_eq!(calls[0]["function"]["name"], "echo");
+        let sent: serde_json::Value =
+            serde_json::from_str(&captured.lock().unwrap()).expect("请求体应为 JSON");
+        assert_eq!(sent["tools"][0]["function"]["name"], "echo");
+    }
+
+    /// 流式：分片经网关拼好后整段带回，正文增量回调口径不变。
+    #[tokio::test]
+    async fn 网关流式带回工具调用() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"hi\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (addr, _) = 桩上游(sse.to_string(), "text/event-stream");
+        let node = 桩节点(addr, true, "stream").await;
+        let msgs = vec![RichMessage::text("user", "回声 hi")];
+        let mut deltas: Vec<String> = Vec::new();
+        let out = {
+            let mut cb = |d: &str| deltas.push(d.to_string());
+            node.gateway_chat(&msgs, &echo选项(), &mut cb)
+                .await
+                .expect("网关调用应成功")
+        };
+        assert_eq!(out.text, "");
+        assert!(deltas.is_empty());
+        assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = out.tool_calls.expect("AiOutcome 应带 tool_calls");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"text\":\"hi\"}");
+    }
+
+    /// 回归：不带工具声明的纯聊天经网关，正文照旧、tool_calls 恒 None。
+    #[tokio::test]
+    async fn 网关纯聊天回归() {
+        let resp = r#"{"choices":[{"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}]}"#;
+        let (addr, captured) = 桩上游(resp.to_string(), "application/json");
+        let node = 桩节点(addr, false, "plain").await;
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let out = node
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink)
+            .await
+            .expect("网关调用应成功");
+        assert_eq!(out.text, "你好");
+        assert_eq!(out.tool_calls, None);
+        let sent: serde_json::Value =
+            serde_json::from_str(&captured.lock().unwrap()).expect("请求体应为 JSON");
+        assert!(sent.get("tools").is_none());
     }
 }

@@ -225,6 +225,15 @@ pub enum Control {
         /// 请求级 top_p（本地 API 网关透传用）。
         #[serde(default)]
         top_p: Option<f32>,
+        /// 工具声明（QA 276）：网关透传的 tools 数组原样 JSON，让经对端
+        /// 转发的请求也能发起工具调用。serde default + 跳过空序列化：
+        /// 旧版对端忽略未知字段（退化为纯文本聊天、不报错）、新版读
+        /// 旧帧得 None，混版不破。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<serde_json::Value>,
+        /// 工具选择策略（QA 276）：与 tools 配套，同上混版兼容。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_choice: Option<serde_json::Value>,
     },
     AiProxyChunk {
         request_id: String,
@@ -238,6 +247,15 @@ pub enum Control {
         /// 请求方据此如实提示用户，不许假装生效。
         #[serde(default)]
         thinking_applied: Option<bool>,
+        /// 结构化工具调用（QA 276）：宿主侧上游返回时整段随 Done 回传
+        /// （流式分片仍只走文本增量，工具调用不在蓝牙上逐片拆）。
+        /// serde default：旧版请求方忽略未知字段（退化为纯文本）、
+        /// 新版读旧宿主的帧得 None，混版不破。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_calls: Option<serde_json::Value>,
+        /// 上游真实结束原因（QA 276）：同上混版兼容。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        finish_reason: Option<String>,
     },
     /// 中继更新·查版本请求（内网机→外网机）：请对端代取更新信息
     /// （latest.json），platform 是请求方需要的安装包平台键
@@ -1168,5 +1186,142 @@ mod tests {
             !bytes.windows(10).any(|w| w == b"update_pkg"),
             "普通要约不应出现 update_pkg 字段"
         );
+    }
+
+    /// QA 276 混版：AiProxy 两帧的新字段（请求侧 tools/tool_choice、
+    /// 完成侧 tool_calls/finish_reason）双向兼容——旧帧喂新解析得
+    /// None（退化纯文本）、新帧喂旧解析被忽略未知字段（不断连）。
+    #[test]
+    fn ai代理工具字段混版兼容() {
+        // ① 旧格式帧（无新字段的原始 JSON）→ 新版解析：新字段为 None
+        let old_req = br#"{"t":"ai_proxy_request","request_id":"r1","messages":[],"model":null,"thinking":null,"temperature":null,"max_tokens":null,"top_p":null}"#;
+        let c: Control = serde_json::from_slice(old_req).unwrap();
+        match c {
+            Control::AiProxyRequest {
+                tools, tool_choice, ..
+            } => {
+                assert_eq!(tools, None);
+                assert_eq!(tool_choice, None);
+            }
+            _ => panic!("应解析为 AiProxyRequest"),
+        }
+        let old_done =
+            br#"{"t":"ai_proxy_done","request_id":"r1","error":null,"thinking_applied":true}"#;
+        let c: Control = serde_json::from_slice(old_done).unwrap();
+        match c {
+            Control::AiProxyDone {
+                tool_calls,
+                finish_reason,
+                ..
+            } => {
+                assert_eq!(tool_calls, None);
+                assert_eq!(finish_reason, None);
+            }
+            _ => panic!("应解析为 AiProxyDone"),
+        }
+
+        // ② 新格式帧 → 旧版解析（影子枚举，无新字段）：未知字段被忽略
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        enum OldControl {
+            AiProxyRequest {
+                request_id: String,
+                messages: Vec<serde_json::Value>,
+                model: Option<String>,
+                thinking: Option<bool>,
+                temperature: Option<f32>,
+                max_tokens: Option<u32>,
+                top_p: Option<f32>,
+            },
+            AiProxyDone {
+                request_id: String,
+                error: Option<String>,
+                thinking_applied: Option<bool>,
+            },
+        }
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "echo"}}]);
+        let new_req = Control::AiProxyRequest {
+            request_id: "r2".into(),
+            messages: vec![],
+            model: None,
+            thinking: None,
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+            tools: Some(tools.clone()),
+            tool_choice: Some(serde_json::json!("auto")),
+        };
+        let json = serde_json::to_vec(&new_req).unwrap();
+        let old: OldControl = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            old,
+            OldControl::AiProxyRequest {
+                request_id: "r2".into(),
+                messages: vec![],
+                model: None,
+                thinking: None,
+                temperature: None,
+                max_tokens: None,
+                top_p: None,
+            }
+        );
+        // 新→新往返：新字段原样保留
+        let back: Control = serde_json::from_slice(&json).unwrap();
+        match back {
+            Control::AiProxyRequest {
+                tools: t,
+                tool_choice: tc,
+                ..
+            } => {
+                assert_eq!(t, Some(tools));
+                assert_eq!(tc, Some(serde_json::json!("auto")));
+            }
+            _ => panic!("应解析为 AiProxyRequest"),
+        }
+        let calls = serde_json::json!([{"id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}]);
+        let new_done = Control::AiProxyDone {
+            request_id: "r2".into(),
+            error: None,
+            thinking_applied: None,
+            tool_calls: Some(calls.clone()),
+            finish_reason: Some("tool_calls".into()),
+        };
+        let json = serde_json::to_vec(&new_done).unwrap();
+        let old: OldControl = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            old,
+            OldControl::AiProxyDone {
+                request_id: "r2".into(),
+                error: None,
+                thinking_applied: None,
+            }
+        );
+        let back: Control = serde_json::from_slice(&json).unwrap();
+        match back {
+            Control::AiProxyDone {
+                tool_calls: tc,
+                finish_reason: fr,
+                ..
+            } => {
+                assert_eq!(tc, Some(calls));
+                assert_eq!(fr, Some("tool_calls".to_string()));
+            }
+            _ => panic!("应解析为 AiProxyDone"),
+        }
+        // 不带新字段时序列化里不出现它们（旧对端收到的帧与旧版一致）
+        let plain = Control::AiProxyRequest {
+            request_id: "r3".into(),
+            messages: vec![],
+            model: None,
+            thinking: None,
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+            tools: None,
+            tool_choice: None,
+        };
+        let bytes = serde_json::to_vec(&plain).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"\"tools\""));
+        assert!(!bytes.windows(13).any(|w| w == b"\"tool_choice\""));
     }
 }

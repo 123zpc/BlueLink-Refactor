@@ -216,7 +216,22 @@ fn message_content_text(content: Option<&serde_json::Value>) -> String {
 /// 从请求体提取可透传的生成参数（temperature / max_tokens / top_p）：
 /// 只收数值合法的，其余忽略——调用方软件给什么尽量带给上游（经对端
 /// 转发时随 AiProxy 请求一起带过去），不给就按执行侧配置走。
+/// QA 276 起一并透传工具声明：tools 只收非空数组、tool_choice 收任意
+/// 非 null 值，均原样下传（本机直连时进上游请求体）；不给则为 None，
+/// 纯聊天请求与旧版完全一致。
 fn gateway_options(v: &serde_json::Value) -> bluelink_services::AiCallOptions {
+    let tools = v
+        .get("tools")
+        .cloned()
+        .filter(|t| t.as_array().map(|a| !a.is_empty()).unwrap_or(false));
+    // tool_choice 与 tools 绑定（评审 QA 276 二轮 #1）：没有工具声明时
+    // 单独的 tool_choice 会让上游收到「无 tools 却有 tool_choice」的
+    // 畸形请求体，必须一并丢弃
+    let tool_choice = if tools.is_some() {
+        v.get("tool_choice").cloned().filter(|t| !t.is_null())
+    } else {
+        None
+    };
     bluelink_services::AiCallOptions {
         thinking: None,
         temperature: v
@@ -234,7 +249,86 @@ fn gateway_options(v: &serde_json::Value) -> bluelink_services::AiCallOptions {
             .and_then(|t| t.as_f64())
             .map(|t| t as f32)
             .filter(|t| (0.0..=1.0).contains(t)),
+        tools,
+        tool_choice,
     }
+}
+
+/// 出口的结束原因（QA 276）：优先用上游原值；上游没给时按有无工具
+/// 调用兜底——有调用为 "tool_calls"，纯聊天为 "stop"（旧版写死口径）。
+fn final_finish_reason(upstream: Option<&str>, tool_calls: Option<&serde_json::Value>) -> String {
+    if let Some(f) = upstream {
+        return f.to_string();
+    }
+    if tool_calls.is_some() {
+        "tool_calls".to_string()
+    } else {
+        "stop".to_string()
+    }
+}
+
+/// 组装非流式响应体（纯函数，供单测断言）：有工具调用时按 OpenAI 规范
+/// 在 message 里回写结构化 tool_calls；纯聊天时输出与旧版逐字段一致。
+fn completion_body(
+    model: &str,
+    created: u64,
+    outcome: &bluelink_services::AiOutcome,
+    prompt_chars: usize,
+) -> serde_json::Value {
+    let completion_chars = outcome.text.chars().count();
+    let mut message = serde_json::json!({"role": "assistant", "content": outcome.text});
+    if let Some(tc) = &outcome.tool_calls {
+        message["tool_calls"] = tc.clone();
+    }
+    serde_json::json!({
+        "id": "chatcmpl-bluelink",
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": message,
+            "finish_reason": final_finish_reason(outcome.finish_reason.as_deref(), outcome.tool_calls.as_ref())
+        }],
+        "usage": {
+            "prompt_tokens": prompt_chars,
+            "completion_tokens": completion_chars,
+            "total_tokens": prompt_chars + completion_chars
+        }
+    })
+}
+
+/// 把拼好的 tool_calls 数组转成流式 delta 形态（纯函数）：OpenAI 流式
+/// 规范要求每个分片带 index——整段带回的数组逐条补上序号即可，
+/// arguments 已是完整字符串，调用方按一片收齐处理。
+fn tool_calls_stream_delta(calls: &serde_json::Value) -> serde_json::Value {
+    let Some(arr) = calls.as_array() else {
+        return calls.clone();
+    };
+    let out: Vec<serde_json::Value> = arr
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut c = c.clone();
+            if let Some(obj) = c.as_object_mut() {
+                obj.insert("index".to_string(), serde_json::json!(i));
+            }
+            c
+        })
+        .collect();
+    serde_json::Value::Array(out)
+}
+
+/// 流式通道消息（QA 276）：正文增量之外，完成时把结构化工具调用与
+/// 真实结束原因整段带回（出口再按流式规范发出）；失败单独一类，
+/// 以便响应头未发时还能改回 502 错误体。
+enum StreamItem {
+    Delta(String),
+    Done {
+        tool_calls: Option<serde_json::Value>,
+        finish_reason: Option<String>,
+    },
+    Failed(String),
 }
 
 async fn chat_completions(
@@ -294,27 +388,11 @@ async fn chat_completions(
             .sum();
         let mut sink = |_: &str| {};
         return match node.gateway_chat(&msgs, &opts, &mut sink).await {
-            Ok(full) => {
-                let completion_chars = full.chars().count();
+            Ok(outcome) => {
                 respond_json(
                     sock,
                     200,
-                    &serde_json::json!({
-                        "id": "chatcmpl-bluelink",
-                        "object": "chat.completion",
-                        "created": created,
-                        "model": model,
-                        "choices": [{
-                            "index": 0,
-                            "message": {"role": "assistant", "content": full},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {
-                            "prompt_tokens": prompt_chars,
-                            "completion_tokens": completion_chars,
-                            "total_tokens": prompt_chars + completion_chars
-                        }
-                    }),
+                    &completion_body(&model, created, &outcome, prompt_chars),
                 )
                 .await
             }
@@ -322,22 +400,31 @@ async fn chat_completions(
         };
     }
 
-    // 流式：网关增量经无界通道转出（try_send 不丢片），逐条写成 SSE 分块
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
+    // 流式：网关增量经无界通道转出（try_send 不丢片），逐条写成 SSE 分块；
+    // 完成时工具调用与真实结束原因经 Done 一并带回（QA 276）。
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
     let n2 = node.clone();
     let msgs2 = msgs.clone();
     tokio::spawn(async move {
         let tx2 = tx.clone();
         let mut cb = move |d: &str| {
-            let _ = tx2.send(Ok(d.to_string()));
+            let _ = tx2.send(StreamItem::Delta(d.to_string()));
         };
-        if let Err(e) = n2.gateway_chat(&msgs2, &opts, &mut cb).await {
-            let _ = tx.send(Err(e.to_string()));
+        match n2.gateway_chat(&msgs2, &opts, &mut cb).await {
+            Ok(outcome) => {
+                let _ = tx.send(StreamItem::Done {
+                    tool_calls: outcome.tool_calls,
+                    finish_reason: outcome.finish_reason,
+                });
+            }
+            Err(e) => {
+                let _ = tx.send(StreamItem::Failed(e.to_string()));
+            }
         }
     });
     // 先探第一条：若立刻失败且还没发响应头，改回明确的 502 错误 JSON
     let mut item = rx.recv().await;
-    if let Some(Err(e)) = &item {
+    if let Some(StreamItem::Failed(e)) = &item {
         let msg = e.clone();
         return respond_error(sock, 502, &msg).await;
     }
@@ -345,9 +432,10 @@ async fn chat_completions(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
     )
     .await?;
+    let mut done: Option<(Option<serde_json::Value>, Option<String>)> = None;
     loop {
         match item {
-            Some(Ok(delta)) => {
+            Some(StreamItem::Delta(delta)) => {
                 let chunk = serde_json::json!({
                     "id": "chatcmpl-bluelink",
                     "object": "chat.completion.chunk",
@@ -357,18 +445,37 @@ async fn chat_completions(
                 });
                 write_sse(sock, &chunk.to_string()).await?;
             }
+            Some(StreamItem::Done {
+                tool_calls,
+                finish_reason,
+            }) => {
+                done = Some((tool_calls, finish_reason));
+                break;
+            }
             // 中途失败：直接收尾断开，好过让客户端假死等超时
-            Some(Err(_)) => break,
+            Some(StreamItem::Failed(_)) => break,
             None => break,
         }
         item = rx.recv().await;
+    }
+    // 工具调用整段随收尾发出（带 index 的 delta 分片），再发真实结束原因
+    let (tool_calls, upstream_finish) = done.unwrap_or((None, None));
+    if let Some(tc) = &tool_calls {
+        let chunk = serde_json::json!({
+            "id": "chatcmpl-bluelink",
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"tool_calls": tool_calls_stream_delta(tc)}, "finish_reason": null}]
+        });
+        write_sse(sock, &chunk.to_string()).await?;
     }
     let fin = serde_json::json!({
         "id": "chatcmpl-bluelink",
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish_reason(upstream_finish.as_deref(), tool_calls.as_ref())}]
     });
     write_sse(sock, &fin.to_string()).await?;
     write_sse(sock, "[DONE]").await?;
@@ -410,5 +517,89 @@ mod tests {
         assert_eq!(o.temperature, None);
         assert_eq!(o.max_tokens, None);
         assert_eq!(o.top_p, None);
+    }
+
+    #[test]
+    fn 工具声明透传与过滤() {
+        // 非空 tools 数组 + tool_choice 原样透传（QA 276）
+        let tools = serde_json::json!([{"type": "function", "function": {"name": "echo"}}]);
+        let v = serde_json::json!({"tools": tools, "tool_choice": "auto"});
+        let o = gateway_options(&v);
+        assert_eq!(o.tools, Some(tools));
+        assert_eq!(o.tool_choice, Some(serde_json::json!("auto")));
+        // 空数组 / null / 缺失一律不带（纯聊天请求与旧版一致）
+        let v = serde_json::json!({"tools": [], "tool_choice": null});
+        let o = gateway_options(&v);
+        assert_eq!(o.tools, None);
+        assert_eq!(o.tool_choice, None);
+        // 评审二轮 #1：tools 为空/缺失时 tool_choice 必须一并丢弃
+        let v = serde_json::json!({"tools": [], "tool_choice": "auto"});
+        let o = gateway_options(&v);
+        assert_eq!(o.tools, None);
+        assert_eq!(o.tool_choice, None);
+        let v = serde_json::json!({"tool_choice": "auto"});
+        let o = gateway_options(&v);
+        assert_eq!(o.tool_choice, None);
+        let o = gateway_options(&serde_json::json!({}));
+        assert_eq!(o.tools, None);
+        assert_eq!(o.tool_choice, None);
+    }
+
+    fn 样本结果(
+        text: &str,
+        tool_calls: Option<serde_json::Value>,
+        finish_reason: Option<&str>,
+    ) -> bluelink_services::AiOutcome {
+        bluelink_services::AiOutcome {
+            text: text.to_string(),
+            thinking_applied: None,
+            tool_calls,
+            finish_reason: finish_reason.map(|s| s.to_string()),
+        }
+    }
+
+    #[test]
+    fn 非流式出口回写结构化工具调用() {
+        let calls = serde_json::json!([{
+            "id": "call_1", "type": "function",
+            "function": {"name": "echo", "arguments": "{\"text\":\"hi\"}"}
+        }]);
+        let out = 样本结果("", Some(calls.clone()), Some("tool_calls"));
+        let body = completion_body("m", 1, &out, 4);
+        let choice = &body["choices"][0];
+        assert_eq!(choice["message"]["tool_calls"], calls);
+        assert_eq!(choice["message"]["content"], "");
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        // 上游没给结束原因时，有工具调用也兜底为 tool_calls（不许写 stop）
+        let out = 样本结果("", Some(calls), None);
+        let body = completion_body("m", 1, &out, 4);
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn 非流式纯聊天出口与旧版一致() {
+        let out = 样本结果("你好", None, None);
+        let body = completion_body("m", 1, &out, 2);
+        let choice = &body["choices"][0];
+        assert_eq!(choice["message"]["content"], "你好");
+        assert!(choice["message"].get("tool_calls").is_none());
+        assert_eq!(choice["finish_reason"], "stop");
+        assert_eq!(body["usage"]["total_tokens"], 4);
+    }
+
+    #[test]
+    fn 流式工具调用delta补序号() {
+        let calls = serde_json::json!([
+            {"id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{}"}},
+            {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+        ]);
+        let delta = tool_calls_stream_delta(&calls);
+        assert_eq!(delta[0]["index"], 0);
+        assert_eq!(delta[1]["index"], 1);
+        assert_eq!(delta[0]["function"]["name"], "echo");
+        // 结束原因兜底口径与非流式一致
+        assert_eq!(final_finish_reason(None, Some(&calls)), "tool_calls");
+        assert_eq!(final_finish_reason(None, None), "stop");
+        assert_eq!(final_finish_reason(Some("length"), Some(&calls)), "length");
     }
 }
