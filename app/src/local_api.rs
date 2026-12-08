@@ -3,7 +3,7 @@
 //! 上游密钥只存在真正调用上游的一侧，永远不过蓝牙、也不经过本接口回传。
 //! 只绑回环地址、不对外监听；设置里可另加本机访问密钥（Authorization: Bearer <密钥>）。
 
-use bluelink_ai::RichMessage;
+use bluelink_ai::{CancelToken, RichMessage};
 use bluelink_services::Node;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -387,30 +387,51 @@ async fn chat_completions(
             .map(|m| message_content_text(m.content.as_ref()).chars().count())
             .sum();
         let mut sink = |_: &str| {};
-        return match node.gateway_chat(&msgs, &opts, &mut sink).await {
-            Ok(outcome) => {
-                respond_json(
-                    sock,
-                    200,
-                    &completion_body(&model, created, &outcome, prompt_chars),
-                )
-                .await
+        // 断开哨兵（QA 277）：等待上游期间与「客户端是否还在」赛跑。
+        // harness 点停止就是断开连接——没有哨兵时网关要等上游整段
+        // 生成完才发现人已走了，生成白烧。断开后先触发取消让上游/
+        // 宿主立刻停，再给在飞调用一个短窗口优雅收尾（转发路径靠
+        // 它发取消帧、摘等待者），超时则随 future 丢弃强行结束。
+        let cancel = CancelToken::new();
+        let call = node.gateway_chat(&msgs, &opts, &mut sink, Some(cancel.clone()));
+        tokio::pin!(call);
+        tokio::select! {
+            r = &mut call => {
+                return match r {
+                    Ok(outcome) => {
+                        respond_json(
+                            sock,
+                            200,
+                            &completion_body(&model, created, &outcome, prompt_chars),
+                        )
+                        .await
+                    }
+                    Err(e) => respond_error(sock, 502, &e.to_string()).await,
+                };
             }
-            Err(e) => respond_error(sock, 502, &e.to_string()).await,
-        };
+            _ = wait_disconnect(sock) => {
+                cancel.cancel();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), &mut call).await;
+                return Ok(());
+            }
+        }
     }
 
     // 流式：网关增量经无界通道转出（try_send 不丢片），逐条写成 SSE 分块；
     // 完成时工具调用与真实结束原因经 Done 一并带回（QA 276）。
+    // 生产任务句柄必须保留（QA 277）：写循环因断连退出后要能立刻
+    // 中止它——旧版 spawn 完就撒手，客户端走了它还把上游读完。
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
     let n2 = node.clone();
     let msgs2 = msgs.clone();
-    tokio::spawn(async move {
+    let cancel = CancelToken::new();
+    let cancel2 = cancel.clone();
+    let mut producer = tokio::spawn(async move {
         let tx2 = tx.clone();
         let mut cb = move |d: &str| {
             let _ = tx2.send(StreamItem::Delta(d.to_string()));
         };
-        match n2.gateway_chat(&msgs2, &opts, &mut cb).await {
+        match n2.gateway_chat(&msgs2, &opts, &mut cb, Some(cancel2)).await {
             Ok(outcome) => {
                 let _ = tx.send(StreamItem::Done {
                     tool_calls: outcome.tool_calls,
@@ -422,8 +443,167 @@ async fn chat_completions(
             }
         }
     });
+    let result = write_stream_response(sock, &mut rx, &model, created).await;
+    // 无论正常收尾还是写失败：协作取消 + 优雅期收尾（见
+    // 收尾生产任务）——绝不许它在客户端离开后把上游生成读完。
+    收尾生产任务(&mut producer, &mut rx, &cancel).await;
+    result
+}
+
+/// 流式生产任务收尾（QA 277 + P01-4）：先协作取消（直连关上游
+/// 连接、转发发取消帧），再在 2 秒优雅期内边等边排空通道——
+/// 生产任务在令牌生效前还会惯性产出，无界通道没人收就会把这
+/// 段增量全堆在内存里；生产任务结束后把通道残余一并排空，
+/// 优雅期内仍不退则 abort 兜底。
+async fn 收尾生产任务(
+    producer: &mut tokio::task::JoinHandle<()>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+    cancel: &CancelToken,
+) {
+    cancel.cancel();
+    let 收尾 = async {
+        loop {
+            tokio::select! {
+                _ = &mut *producer => break,
+                item = rx.recv() => {
+                    if item.is_none() {
+                        // 发送端全关 = 生产任务已产完，直接等它结束
+                        let _ = (&mut *producer).await;
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(2), 收尾)
+        .await
+        .is_err()
+    {
+        producer.abort();
+    }
+    // 发送端随生产任务结束全部关闭，try_recv 排到空为止、
+    // 不会再有新数据。
+    while rx.try_recv().is_ok() {}
+}
+
+/// 断开哨兵：盯着客户端套接字，对端关闭（读到 EOF）或出错即
+/// 返回。用真读不用 peek（FF01-2）：peek 不消费数据，接收缓冲
+/// 里只要躺着未读字节就永远挡住其后的 EOF——对端在请求后多发
+/// 过任何字节再正常关闭，peek 哨兵会盯着那几个字节永久失明。
+/// 请求体在此之前已读完、响应是 connection: close，后续字节
+/// 无主，读掉排空无害；排空后 EOF 自然可见。
+/// 已知口径（P01-3/FF01-3，留档）：对端半关闭（SHUT_WR、还留
+/// 着读）同样呈现为 EOF、会被判为断开——读侧无法区分半关闭与
+/// 全关闭，而全关闭正是哨兵必须抓的情形（上游静默期没有写、
+/// 写失败兜底也无从触发），主流 HTTP 客户端亦不在请求后半
+/// 关闭，维持 EOF 即断开的判定。
+async fn wait_disconnect(sock: &TcpStream) {
+    let mut buf = [0u8; 8192];
+    loop {
+        // 等可读（对端发数据或关闭都会醒来），再 try_read 排空
+        if sock.readable().await.is_err() {
+            return;
+        }
+        match sock.try_read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => {
+                // 每轮排空后必须让步（P01-1）：对端持续灌数据时
+                // readable/try_read 永远即时就绪，不让步的话本
+                // future 在单次 poll 里无限自转，饿死同一 select
+                // 里的网关调用——生成停不下来、取消也轮不到。
+                tokio::task::yield_now().await;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// 同步探测单次排空上限（P01-1）：这是同步函数、无从让步，
+/// 对端持续灌数据时无界排空会直接占死调用线程。超过上限即
+/// 返回「未确认断开」——灌数据的对端本身还活着，未确认是
+/// 诚实口径；残余字节留待下一轮探测继续排（断开后的 FIN
+/// 终会被排到），真断开另有写失败兜底。
+const 探测排空上限: usize = 64 * 1024;
+
+/// 非阻塞探一次客户端是否已断开（FF01-2）：真读排空已到字节——
+/// 读到 EOF 或出错即断开；排空后暂无数据（WouldBlock）说明对端
+/// 还在。同样不用 peek（不消费、未读字节会永久挡住 EOF）。
+/// 半关闭（SHUT_WR）的口径同 wait_disconnect 的留档说明。
+fn 客户端已断开(sock: &TcpStream) -> bool {
+    let mut buf = [0u8; 8192];
+    let mut drained = 0usize;
+    loop {
+        match sock.try_read(&mut buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                drained += n;
+                if drained >= 探测排空上限 {
+                    return false;
+                }
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
+/// 收一条流式消息的结果：Item 是通道原样结果（None = 生产任务
+/// 已结束、通道关闭）；Disconnected 是客户端已经断开。
+enum RecvOutcome {
+    Item(Option<StreamItem>),
+    Disconnected,
+}
+
+/// 断开探测的节律（QA 277 + P01-2）。
+const 探测间隔: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// 带断开盯哨地收一条（QA 277）：按节律探客户端是否还在（真读
+/// 排空探 EOF/出错，见 客户端已断开）。只靠写失败发现断开会
+/// 迟到——上游推理期可以长时间没有正文增量，写循环干等期间
+/// 客户端走了也无从察觉，harness 点的停止就传不到生产任务
+/// 手里。探测必须按时间节律穿插（P01-2）：只在 recv 超时分支
+/// 里探的话，上游高频吐增量时 recv 每次即时返回、探测永远轮
+/// 不到，断开只剩写失败兜底（滞后一到两次写）。上次探测时刻
+/// 由调用方持有、跨多次收消息共享。
+async fn recv_or_disconnect(
+    sock: &TcpStream,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+    上次探测: &mut std::time::Instant,
+) -> RecvOutcome {
+    loop {
+        if 上次探测.elapsed() >= 探测间隔 {
+            *上次探测 = std::time::Instant::now();
+            if 客户端已断开(sock) {
+                return RecvOutcome::Disconnected;
+            }
+        }
+        // 等到下一个探测时点为止：增量先到就先返回，时点先到
+        // 就回环探测——两条路都不会漏掉节律。
+        let 等待 = 探测间隔.saturating_sub(上次探测.elapsed());
+        if let Ok(item) = tokio::time::timeout(等待, rx.recv()).await {
+            return RecvOutcome::Item(item);
+        }
+    }
+}
+
+/// 流式响应写出（从 chat_completions 拆出，QA 277）：探第一条 →
+/// 发响应头 → 逐条写 SSE → 收尾发出工具调用分片与真实结束原因。
+/// 任一写失败或客户端断开即返回，调用方据此中止生产任务。
+async fn write_stream_response(
+    sock: &mut TcpStream,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
+    model: &str,
+    created: u64,
+) -> std::io::Result<()> {
     // 先探第一条：若立刻失败且还没发响应头，改回明确的 502 错误 JSON
-    let mut item = rx.recv().await;
+    let mut 上次探测 = std::time::Instant::now();
+    let mut item = match recv_or_disconnect(sock, rx, &mut 上次探测).await {
+        RecvOutcome::Item(i) => i,
+        RecvOutcome::Disconnected => return Ok(()),
+    };
     if let Some(StreamItem::Failed(e)) = &item {
         let msg = e.clone();
         return respond_error(sock, 502, &msg).await;
@@ -456,7 +636,12 @@ async fn chat_completions(
             Some(StreamItem::Failed(_)) => break,
             None => break,
         }
-        item = rx.recv().await;
+        item = match recv_or_disconnect(sock, rx, &mut 上次探测).await {
+            RecvOutcome::Item(i) => i,
+            // 客户端已断开：不必再写收尾分块（写了也是失败），
+            // 直接返回，调用方随即取消并中止生产任务
+            RecvOutcome::Disconnected => return Ok(()),
+        };
     }
     // 工具调用整段随收尾发出（带 index 的 delta 分片），再发真实结束原因
     let (tool_calls, upstream_finish) = done.unwrap_or((None, None));
@@ -601,5 +786,429 @@ mod tests {
         assert_eq!(final_finish_reason(None, Some(&calls)), "tool_calls");
         assert_eq!(final_finish_reason(None, None), "stop");
         assert_eq!(final_finish_reason(Some("length"), Some(&calls)), "length");
+    }
+
+    // ---- QA 277：本地 API 客户端断开必须真中止上游生成 ----
+
+    #[derive(Default)]
+    struct 慢桩状态 {
+        首片已发: bool,
+        客户端已断开: bool,
+    }
+
+    /// 慢桩上游：回第一片 SSE 后停住，等客户端（AiClient）关闭连接。
+    fn 慢桩上游() -> (String, std::sync::Arc<std::sync::Mutex<慢桩状态>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(慢桩状态::default()));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let chunk1 =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"第一\"},\"finish_reason\":null}]}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                chunk1.len() + 4096
+            );
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if sock.write_all(chunk1.as_bytes()).is_err() {
+                return;
+            }
+            let _ = sock.flush();
+            st.lock().unwrap().首片已发 = true;
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut byte = [0u8; 1];
+            // 只认真 EOF（P02-3）：读超时等错误不是断开证据，
+            // unwrap_or(0) 会把错误也当成 0 字节误置位。
+            if matches!(sock.read(&mut byte), Ok(0)) {
+                st.lock().unwrap().客户端已断开 = true;
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), state)
+    }
+
+    /// 延迟桩状态：网关把上游连接关掉（取消并丢弃 AiClient
+    /// future）时，桩在等响应期间读到 EOF 即置位（FF02-1：非流式
+    /// 断开测试也要有与流式同等的「上游真被关闭」证据）。
+    #[derive(Default)]
+    struct 延迟桩状态 {
+        客户端已断开: bool,
+    }
+
+    /// 延迟桩：收下请求后迟迟不回（非流式哨兵测试用）。先以
+    /// 10 秒读超时等上游连接关闭——等到 EOF 就记一笔收尾；没
+    /// 等到才睡满 30 秒回正常 JSON，保持原延迟语义。
+    fn 延迟桩上游() -> (String, Arc<std::sync::Mutex<延迟桩状态>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(std::sync::Mutex::new(延迟桩状态::default()));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            // 先把请求读全（P02-1）：只读一次时 TCP 分段的残留
+            // 字节会留在缓冲里，后面的 1 字节 EOF 探测会读到残
+            // 留、误判未断开而白睡满 20 秒，测试假失败。
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut byte = [0u8; 1];
+            if matches!(sock.read(&mut byte), Ok(0)) {
+                st.lock().unwrap().客户端已断开 = true;
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(20));
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"迟到"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        (format!("http://127.0.0.1:{port}"), state)
+    }
+
+    async fn 桩节点(地址: String, 流式: bool, 区分: &str) -> Arc<Node> {
+        let base =
+            std::env::temp_dir().join(format!("bl-qa277-api-{}-{}", 区分, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        node.set_ai_config(Some(bluelink_ai::AiConfig {
+            base_url: 地址,
+            api_key: "k".into(),
+            model: "m".into(),
+            stream: 流式,
+            ..Default::default()
+        }))
+        .await;
+        node
+    }
+
+    async fn 套接字对() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (client, server)
+    }
+
+    /// 流式：客户端收到第一块后断开——处理必须迅速收尾，且桩上游
+    /// 观察到 AiClient 连接被关闭（生成真被中止，不再白烧）。
+    /// 旧版此处生产任务与断开脱钩，要等桩 10 秒超时才散场。
+    #[tokio::test]
+    async fn 流式断开后中止上游生成() {
+        let (addr, stub) = 慢桩上游();
+        let node = 桩节点(addr, true, "流式断开").await;
+        let (mut client, mut server) = 套接字对().await;
+        let body: Vec<u8> =
+            r#"{"stream":true,"messages":[{"role":"user","content":"讲个长故事"}]}"#
+                .as_bytes()
+                .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        // 读到第一条 SSE 数据为止
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !got.windows(5).any(|w| w == b"data:") {
+            assert!(std::time::Instant::now() < deadline, "5 秒内应收到首块 SSE");
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+                .expect("读应及时")
+                .expect("读不应失败");
+            assert!(n > 0, "连接不应提前关闭");
+            got.extend_from_slice(&buf[..n]);
+        }
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("断开后 5 秒内处理必须收尾")
+            .expect("任务不应 panic");
+        // 上游连接必须被真关闭：桩在 5 秒内读到 EOF
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stub.lock().unwrap().客户端已断开 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "断开后上游连接应被关闭（桩未读到 EOF）"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// 非流式：上游 30 秒才回，客户端 300ms 后断开——哨兵必须让
+    /// 处理在数秒内收尾，不许等上游整段生成完；且上游连接必须
+    /// 被真关闭（FF02-1：与流式测试同等证据力，不只看本地快返）。
+    #[tokio::test]
+    async fn 非流式断开后立即收尾() {
+        let (addr, stub) = 延迟桩上游();
+        let node = 桩节点(addr, false, "非流式断开").await;
+        let (client, mut server) = 套接字对().await;
+        let body: Vec<u8> = r#"{"messages":[{"role":"user","content":"在吗"}]}"#
+            .as_bytes()
+            .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(client);
+        let started = std::time::Instant::now();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), task)
+            .await
+            .expect("哨兵应在 6 秒内收尾（不许等上游 30 秒）")
+            .expect("任务不应 panic");
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        // 上游连接必须被真关闭：桩在 5 秒内读到 EOF
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stub.lock().unwrap().客户端已断开 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "断开后上游连接应被关闭（桩未读到 EOF）"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// FF01-2 回归：客户端在请求之后又多发了字节（落在服务端
+    /// 接收缓冲、无人消费）再关闭连接——FIN 跟在这几个字节后面。
+    /// 旧 peek 哨兵不消费数据、会被这几个字节永久挡住 EOF；真读
+    /// 排空的哨兵必须照常收尾，上游连接同样被关闭。
+    #[tokio::test]
+    async fn 非流式带未读字节断开也能收尾() {
+        let (addr, stub) = 延迟桩上游();
+        let node = 桩节点(addr, false, "非流式未读字节").await;
+        let (mut client, mut server) = 套接字对().await;
+        let body: Vec<u8> = r#"{"messages":[{"role":"user","content":"在吗"}]}"#
+            .as_bytes()
+            .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        client.write_all(b"junk").await.expect("塞字节应成功");
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), task)
+            .await
+            .expect("带未读字节断开也应在 6 秒内收尾")
+            .expect("任务不应 panic");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stub.lock().unwrap().客户端已断开 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "断开后上游连接应被关闭（桩未读到 EOF）"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// P01-1 回归：客户端在请求后持续灌数据（协议外行为，如失控
+    /// 的 harness）。旧哨兵的排空循环在单次 poll 内无界自旋，
+    /// 饿死同一 select 里的网关调用——处理永不收尾、上游永不
+    /// 中止（本测试在旧版上会超时失败而非挂死：多线程运行时
+    /// 保证测试本体还能跑到断言）。修复后哨兵每轮排空都让步，
+    /// 客户端真关闭后照常收尾、上游连接被真关闭。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 非流式灌数据不饿死网关调用() {
+        let (addr, stub) = 延迟桩上游();
+        let node = 桩节点(addr, false, "灌数据").await;
+        // 套接字对用 std 搭：客户端要留在测试手里持续灌数据
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let 本地 = listener.local_addr().unwrap();
+        let client_std = std::net::TcpStream::connect(本地).unwrap();
+        let (server_std, _) = listener.accept().unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        let mut server = TcpStream::from_std(server_std).unwrap();
+        let body: Vec<u8> = r#"{"messages":[{"role":"user","content":"在吗"}]}"#
+            .as_bytes()
+            .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        // 灌数据线程：以最快速度往服务端接收缓冲里塞字节
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let mut flood_sock = client_std.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            use std::io::Write;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                if flood_sock.write_all(b"junk").is_err() {
+                    break;
+                }
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = flood.join();
+        drop(client_std);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(6), task)
+            .await
+            .expect("灌数据停止并断开后 6 秒内必须收尾（旧版自旋饿死、永不收尾）")
+            .expect("任务不应 panic");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !stub.lock().unwrap().客户端已断开 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "断开后上游连接应被关闭（桩未读到 EOF）"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// P01-1 回归（同步版）：客户端已断开是同步函数，旧版在对端
+    /// 持续灌数据时无界自转、直接占死调用线程。修复后单次排空
+    /// 有上限：灌再多也只排一段就返回「未确认断开」。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn 同步探测灌数据有界() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let 本地 = listener.local_addr().unwrap();
+        let client_std = std::net::TcpStream::connect(本地).unwrap();
+        let (server_std, _) = listener.accept().unwrap();
+        server_std.set_nonblocking(true).unwrap();
+        let server = TcpStream::from_std(server_std).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let mut flood_sock = client_std.try_clone().unwrap();
+        let flood = std::thread::spawn(move || {
+            use std::io::Write;
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                if flood_sock.write_all(b"junk").is_err() {
+                    break;
+                }
+            }
+        });
+        let probe = tokio::spawn(async move { 客户端已断开(&server) });
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3), probe).await;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = flood.join();
+        drop(client_std);
+        let probed = r
+            .expect("灌数据时同步探测必须在 3 秒内返回（旧版无界自旋）")
+            .expect("探测任务不应 panic");
+        assert!(!probed, "灌数据中（对端还活着）不应误判断开");
+    }
+
+    /// P01-2 回归：上游高频吐增量时 recv 每次即时返回，旧版只在
+    /// 200ms 超时分支做的断开探测永远轮不到——客户端已断开也
+    /// 只能等写失败才发现。修复后探测按节律穿插：增量再密，
+    /// 断开也应在一个节律量级内被判出（本测试不写套接字，
+    /// 写失败兜底无从触发，判出只能来自探测本身）。
+    #[tokio::test]
+    async fn 高频增量下断开探测照常触发() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let (client, server) = 套接字对().await;
+        let producer = tokio::spawn(async move {
+            loop {
+                if tx.send(StreamItem::Delta("片".into())).is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        drop(client);
+        let mut 上次探测 = std::time::Instant::now();
+        let started = std::time::Instant::now();
+        loop {
+            match recv_or_disconnect(&server, &mut rx, &mut 上次探测).await {
+                RecvOutcome::Disconnected => break,
+                RecvOutcome::Item(_) => {
+                    assert!(
+                        started.elapsed() < std::time::Duration::from_secs(2),
+                        "高频增量下断开应在 2 秒内被探测到，而不是只等写失败"
+                    );
+                }
+            }
+        }
+        producer.abort();
+    }
+
+    /// P01-4 回归：收尾优雅期内生产任务惯性产出的增量必须被
+    /// 边等边排空，收尾结束时通道里不许留积压。
+    #[tokio::test]
+    async fn 流式收尾排空通道() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let cancel = CancelToken::new();
+        let 令牌 = cancel.clone();
+        let mut producer = tokio::spawn(async move {
+            // 取消后仍惯性产出一批才停（模拟令牌生效延迟）
+            let mut sent = 0usize;
+            loop {
+                if tx.send(StreamItem::Delta("x".into())).is_err() {
+                    break;
+                }
+                sent += 1;
+                if 令牌.is_cancelled() && sent > 200 {
+                    break;
+                }
+                if sent > 1_000_000 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        });
+        // 先收一条，模拟写循环已经开工
+        assert!(rx.recv().await.is_some());
+        let started = std::time::Instant::now();
+        收尾生产任务(&mut producer, &mut rx, &cancel).await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(3),
+            "收尾应在优雅期内完成"
+        );
+        assert!(rx.try_recv().is_err(), "收尾后通道必须排空，不留积压");
     }
 }

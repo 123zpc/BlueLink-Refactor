@@ -257,6 +257,14 @@ pub enum Control {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,
     },
+    /// 转发取消（QA 277）：请求方停止等待时发给宿主，请它中止这次
+    /// 生成（不再白烧宿主的上游额度）。旧版宿主不认识此变体：serde
+    /// 解码失败 → 帧层按坏帧丢弃并重对齐，生成照常跑完、无害（与
+    /// Goodbye 同一混版口径）；旧版请求方永不发此帧，新版宿主在
+    /// 没收到取消时行为与现版完全一致。
+    AiProxyCancel {
+        request_id: String,
+    },
     /// 中继更新·查版本请求（内网机→外网机）：请对端代取更新信息
     /// （latest.json），platform 是请求方需要的安装包平台键
     /// （如 windows-x86_64-nsis），对端按此键取对应的下载地址与签名。
@@ -334,6 +342,7 @@ impl Control {
             Control::AiProxyRequest { .. } => 0x20,
             Control::AiProxyChunk { .. } => 0x21,
             Control::AiProxyDone { .. } => 0x22,
+            Control::AiProxyCancel { .. } => 0x27,
             Control::UpdateCheckRequest { .. } => 0x23,
             Control::UpdateCheckResult { .. } => 0x24,
             Control::UpdateFetchRequest { .. } => 0x25,
@@ -889,6 +898,72 @@ mod tests {
         wire.extend_from_slice(&FRAME_MAGIC);
         wire.extend_from_slice(&((payload.len() as u32 + 5).to_le_bytes()));
         wire.push(Control::Goodbye.type_code());
+        wire.extend_from_slice(&payload);
+        let crc = crc32(&wire[6..]);
+        wire.extend_from_slice(&crc.to_le_bytes());
+        wire.extend_from_slice(&encode(&ping()).unwrap());
+        let mut dec2 = FrameDecoder::new();
+        dec2.push(&wire);
+        assert_eq!(
+            dec2.next_frame(),
+            Some(ping()),
+            "未知帧丢弃后后续帧必须完好"
+        );
+        assert_eq!(dec2.frames_dropped, 1, "未知帧应计一次丢弃");
+    }
+
+    /// QA 277：AiProxyCancel 帧可编解码往返；旧版枚举（没有此变体）
+    /// 解不出它的 JSON——旧版宿主收到后按坏帧丢弃、连接不受影响，
+    /// 生成照常跑完（无害退化，与 Goodbye 同口径）。
+    #[test]
+    fn ai代理取消帧往返与混版丢弃() {
+        let frame = Frame::Control(Control::AiProxyCancel {
+            request_id: "req-1".into(),
+        });
+        assert_eq!(
+            Control::AiProxyCancel {
+                request_id: "req-1".into()
+            }
+            .type_code(),
+            0x27
+        );
+        let bytes = encode(&frame).unwrap();
+        let mut dec = FrameDecoder::new();
+        dec.push(&bytes);
+        assert_eq!(dec.next_frame(), Some(frame));
+        // 旧版枚举解不出新变体的 JSON（serde 失败 → 帧层丢弃路径）
+        #[derive(serde::Deserialize, Debug)]
+        #[serde(tag = "t", rename_all = "snake_case")]
+        #[allow(dead_code, clippy::enum_variant_names)]
+        enum LegacyControl {
+            AiProxyRequest {
+                request_id: String,
+                messages: Vec<serde_json::Value>,
+                model: Option<String>,
+            },
+            AiProxyChunk {
+                request_id: String,
+                delta: String,
+            },
+            AiProxyDone {
+                request_id: String,
+                error: Option<String>,
+            },
+        }
+        let cancel_json = serde_json::to_vec(&Control::AiProxyCancel {
+            request_id: "req-1".into(),
+        })
+        .unwrap();
+        assert!(
+            serde_json::from_slice::<LegacyControl>(&cancel_json).is_err(),
+            "旧版枚举必须解不出 AiProxyCancel"
+        );
+        // 线缆级：未知变体帧（正确 CRC）喂解码器，整帧丢弃、后续帧完好
+        let payload = serde_json::to_vec(&serde_json::json!({ "NoSuchVariant": {} })).unwrap();
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&FRAME_MAGIC);
+        wire.extend_from_slice(&((payload.len() as u32 + 5).to_le_bytes()));
+        wire.push(0x27);
         wire.extend_from_slice(&payload);
         let crc = crc32(&wire[6..]);
         wire.extend_from_slice(&crc.to_le_bytes());

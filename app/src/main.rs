@@ -16,14 +16,14 @@ use bluelink_services::{Event, Node};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::Mutex;
 
 /// 应用状态：持有节点、AI 任务取消通道与蓝牙运行时（中心端 + 服务端）。
 /// 蓝牙不可用（无适配器/未开启）时对应字段为 None，界面据 bt_state 如实展示。
 struct AppState {
     node: Arc<Node>,
     data_dir: std::path::PathBuf,
-    ai_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    ai_cancel: Mutex<Option<bluelink_ai::CancelToken>>,
     central: Option<Arc<bluelink_transport::ble::BleCentral>>,
     server: Option<Arc<bluelink_transport::ble::BleServer>>,
     /// 蓝牙广播（服务端）启动失败时的原始错误，界面据此如实提示原因。
@@ -1262,12 +1262,60 @@ async fn ai_send(
             content: a.content,
         })
         .collect();
-    let (tx, rx) = oneshot::channel::<()>();
-    *state.ai_cancel.lock().await = Some(tx);
-    let node = state.node.clone();
-    tokio::select! {
-        r = node.ai_send(&text, thinking, conversation_id, atts) => r.map_err(|e| e.to_string()),
-        _ = rx => Err("已停止生成".to_string()),
+    let token = arm_ai_cancel(&state).await;
+    let result = state
+        .node
+        .ai_send(&text, thinking, conversation_id, atts, Some(token.clone()))
+        .await;
+    disarm_cancel_slot(&state.ai_cancel, &token).await;
+    result.map_err(ai_err_text)
+}
+
+/// AI 调用错误转前端文案：被用户停止时沿用既有口径「已停止生成」
+/// （QA 277 前停止靠命令层 select 丢弃 future 实现、文案即此句；
+/// 现改走协作式取消令牌，错误从服务层以 Cancelled 回来，文案对齐）。
+fn ai_err_text(e: bluelink_services::ServiceError) -> String {
+    match e {
+        bluelink_services::ServiceError::Ai(bluelink_ai::AiError::Cancelled) => {
+            "已停止生成".to_string()
+        }
+        e => e.to_string(),
+    }
+}
+
+/// 给一条 AI 命令装上与停止按钮共用的取消令牌（QA 277）：登记到
+/// 全局槽，ai_stop 触发后令牌沿服务层透传——直连关上游连接、经
+/// 对端转发时真发取消帧请宿主停生成，不再只是本机不再等。
+async fn arm_ai_cancel(state: &AppState) -> bluelink_ai::CancelToken {
+    arm_cancel_slot(&state.ai_cancel).await
+}
+
+/// 令牌槽装填（FF03-1）：新命令接管停止按钮时先作废旧令牌——
+/// 恢复 QA 277 前 oneshot 槽的语义（覆盖即 drop 旧 tx、先行命令
+/// 随即中止）。AI 页与聊天页 @AI 是两个独立入口、可先后各起
+/// 一条，若不作废，先行那条的令牌只剩任务自持、停止按钮够不
+/// 着，生成会跑完为止。
+async fn arm_cancel_slot(
+    slot: &Mutex<Option<bluelink_ai::CancelToken>>,
+) -> bluelink_ai::CancelToken {
+    let token = bluelink_ai::CancelToken::new();
+    let mut guard = slot.lock().await;
+    if let Some(old) = guard.replace(token.clone()) {
+        old.cancel();
+    }
+    token
+}
+
+/// 命令收尾清槽（FF03-2）：只清仍属本命令的令牌。清早了（无条
+/// 件清）会误伤已接管的新命令；不清则槽里长期躺着已完成令牌，
+/// ai_stop 会对着它空转返回 Ok、前端状态与实际不符。
+async fn disarm_cancel_slot(
+    slot: &Mutex<Option<bluelink_ai::CancelToken>>,
+    token: &bluelink_ai::CancelToken,
+) {
+    let mut guard = slot.lock().await;
+    if guard.as_ref().is_some_and(|t| t.is_same(token)) {
+        *guard = None;
     }
 }
 
@@ -1365,13 +1413,19 @@ async fn ai_ask_message(
     thinking: Option<bool>,
     extra: Option<String>,
 ) -> Result<Message, String> {
-    let (tx, rx) = oneshot::channel::<()>();
-    *state.ai_cancel.lock().await = Some(tx);
-    let node = state.node.clone();
-    tokio::select! {
-        r = node.ai_ask_message(&conversation_id, &message_id, thinking, extra) => r.map_err(|e| e.to_string()),
-        _ = rx => Err("已停止生成".to_string()),
-    }
+    let token = arm_ai_cancel(&state).await;
+    let result = state
+        .node
+        .ai_ask_message(
+            &conversation_id,
+            &message_id,
+            thinking,
+            extra,
+            Some(token.clone()),
+        )
+        .await;
+    disarm_cancel_slot(&state.ai_cancel, &token).await;
+    result.map_err(ai_err_text)
 }
 
 /// 聊天框 @AI 提问：source = local / peer / default，问答落在当前聊天会话（仅本机保存）。
@@ -1383,16 +1437,19 @@ async fn chat_ask_ai(
     text: String,
     thinking: Option<bool>,
 ) -> Result<Message, String> {
-    state
+    let token = arm_ai_cancel(&state).await;
+    let result = state
         .node
         .chat_ask_ai(
             &conversation_id,
             bluelink_services::AiSource::parse(&source),
             &text,
             thinking,
+            Some(token.clone()),
         )
-        .await
-        .map_err(|e| e.to_string())
+        .await;
+    disarm_cancel_slot(&state.ai_cancel, &token).await;
+    result.map_err(ai_err_text)
 }
 
 /// 聊天里 @AI 回答的重新生成（v2.6.1）：按回答消息 ID 定位原问题重答。
@@ -1402,11 +1459,13 @@ async fn chat_regenerate_ai(
     message_id: String,
     thinking: Option<bool>,
 ) -> Result<Message, String> {
-    state
+    let token = arm_ai_cancel(&state).await;
+    let result = state
         .node
-        .chat_regenerate_ai(&message_id, thinking)
-        .await
-        .map_err(|e| e.to_string())
+        .chat_regenerate_ai(&message_id, thinking, Some(token.clone()))
+        .await;
+    disarm_cancel_slot(&state.ai_cancel, &token).await;
+    result.map_err(ai_err_text)
 }
 
 /// 读取默认 AI 来源（auto / local / peer）。
@@ -1441,19 +1500,19 @@ async fn ai_regenerate(
     thinking: Option<bool>,
     conversation_id: Option<String>,
 ) -> Result<Message, String> {
-    let (tx, rx) = oneshot::channel::<()>();
-    *state.ai_cancel.lock().await = Some(tx);
-    let node = state.node.clone();
-    tokio::select! {
-        r = node.ai_regenerate(thinking, conversation_id) => r.map_err(|e| e.to_string()),
-        _ = rx => Err("已停止生成".to_string()),
-    }
+    let token = arm_ai_cancel(&state).await;
+    let result = state
+        .node
+        .ai_regenerate(thinking, conversation_id, Some(token.clone()))
+        .await;
+    disarm_cancel_slot(&state.ai_cancel, &token).await;
+    result.map_err(ai_err_text)
 }
 
 #[tauri::command]
 async fn ai_stop(state: State<'_, AppState>) -> Result<(), String> {
-    if let Some(tx) = state.ai_cancel.lock().await.take() {
-        let _ = tx.send(());
+    if let Some(token) = state.ai_cancel.lock().await.take() {
+        token.cancel();
     }
     Ok(())
 }
@@ -3886,5 +3945,28 @@ mod tests {
         assert!(ble_family_enabled(true, false));
         assert!(!ble_family_enabled(false, true));
         assert!(ble_family_enabled(false, false));
+    }
+
+    /// FF03-1/FF03-2 令牌槽语义：重叠装填作废旧令牌（先行生成
+    /// 重新归停止按钮管辖）；迟到的收尾清槽不许误伤已接管的新
+    /// 令牌；本命令收尾清掉自己的令牌，槽不留陈旧值。
+    #[test]
+    fn ai_cancel_slot_overlap_and_disarm() {
+        use super::{arm_cancel_slot, disarm_cancel_slot};
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let slot: tokio::sync::Mutex<Option<bluelink_ai::CancelToken>> =
+                tokio::sync::Mutex::new(None);
+            let a = arm_cancel_slot(&slot).await;
+            let b = arm_cancel_slot(&slot).await;
+            assert!(a.is_cancelled(), "新命令接管时旧令牌应被作废");
+            assert!(!b.is_cancelled(), "新令牌不应被误伤");
+            // 先行命令此刻才收尾：清的是旧令牌，不许动槽里的新令牌
+            disarm_cancel_slot(&slot, &a).await;
+            assert!(slot.lock().await.is_some(), "迟到的清槽不应清掉新令牌");
+            // 当前命令收尾：清掉自己，槽回空
+            disarm_cancel_slot(&slot, &b).await;
+            assert!(slot.lock().await.is_none(), "本命令收尾应清掉自己的令牌");
+        });
     }
 }

@@ -175,6 +175,10 @@ pub enum AiError {
     Upstream(u16, String),
     #[error("接口返回内容无法解析")]
     BadResponse,
+    /// 被调用方取消（QA 277）：协作式取消令牌触发后流式读循环与
+    /// 在飞请求立即以此收尾，上游连接随之关闭、生成中止。
+    #[error("已取消")]
+    Cancelled,
 }
 
 /// AI 配置（v2.2 起补全字段：流式开关、温度、最大回复长度、系统提示词）。
@@ -946,6 +950,64 @@ impl DsmlStreamFilter {
     }
 }
 
+/// 协作式取消令牌（QA 277）：克隆共享同一状态，任一克隆 cancel()
+/// 后全部观察者立即醒来。基于 watch 通道（电平触发、不丢唤醒）：
+/// 取消发生在等待开始之前，cancelled() 也会立即返回。三条路径
+/// （本地 API / 问 AI / 蓝牙转发）统一用它传递「停止生成」。
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        let (tx, _) = tokio::sync::watch::channel(false);
+        Self {
+            tx: std::sync::Arc::new(tx),
+        }
+    }
+
+    /// 触发取消（幂等，重复调用无副作用）。
+    pub fn cancel(&self) {
+        // 必须用 send_replace（FF04-1）：watch::send 在无订阅者时
+        // 直接返回 Err、值根本不写入——取消若发生在任何一次
+        // cancelled() 订阅建立之前（或两次等待之间的间隙），用
+        // send 会被静默丢弃、生成永不停。send_replace 无条件写
+        // 值，先到的取消由后续订阅的 borrow 立即可见，头注释
+        // 承诺的电平触发/不丢唤醒才真正成立。
+        self.tx.send_replace(true);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// 是否与另一令牌共享同一状态（克隆关系）：命令层清槽时
+    /// 据此确认槽里躺的还是不是本命令的令牌（FF03-2）。
+    pub fn is_same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.tx, &other.tx)
+    }
+
+    /// 等到取消触发；已经触发时立即返回。
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        loop {
+            if *rx.borrow() {
+                return;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// AI 客户端。
 pub struct AiClient {
     cfg: AiConfig,
@@ -956,7 +1018,26 @@ impl AiClient {
     pub fn new(cfg: AiConfig) -> Self {
         Self {
             cfg,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                // 超时兜底（QA 277）：连接 15 秒、单次读静默 300 秒。
+                // read_timeout 是「两次读之间」的上限、不是总时长——
+                // 长生成只要持续吐字就不会触发，只兜上游彻底挂死
+                // （旧版无任何超时，挂死即永等，只能靠外部丢 future）。
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .read_timeout(std::time::Duration::from_secs(300))
+                .build()
+                .unwrap_or_else(|_| {
+                    // 构建失败回退也不能静默丢掉超时（P04-1）：只设
+                    // 超时的 builder 失败近乎不可能，真失败多半是
+                    // TLS 栈初始化问题——原样重建一次，超时仍在；
+                    // 再失败才退默认客户端（此时 TLS 已坏、带不带
+                    // 超时都连不上，不构成额外风险）。
+                    reqwest::Client::builder()
+                        .connect_timeout(std::time::Duration::from_secs(15))
+                        .read_timeout(std::time::Duration::from_secs(300))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new())
+                }),
         }
     }
 
@@ -978,13 +1059,22 @@ impl AiClient {
     /// 非成功状态 → 错误：401/403 归鉴权、429 归限流，其余读上游错误
     /// 正文（截断 400 字、折叠空白）包进 Upstream——原文只进错误与
     /// 日志，绝不回显密钥（请求头不在正文里，天然不含）。
-    async fn status_error(resp: reqwest::Response) -> AiError {
+    /// 读错误体同样与取消赛跑（P04-2）：上游回了错误状态又挂住
+    /// 正文时，点停止不能陪它等到 read_timeout 兜底才收尾。
+    async fn status_error(resp: reqwest::Response, cancel: Option<&CancelToken>) -> AiError {
         let code = resp.status().as_u16();
         match code {
             401 | 403 => AiError::Auth,
             429 => AiError::RateLimited,
             _ => {
-                let body = resp.text().await.unwrap_or_default();
+                let body = match cancel {
+                    Some(tok) => tokio::select! {
+                        biased;
+                        _ = tok.cancelled() => return AiError::Cancelled,
+                        t = resp.text() => t.unwrap_or_default(),
+                    },
+                    None => resp.text().await.unwrap_or_default(),
+                };
                 let brief: String = body
                     .split_whitespace()
                     .collect::<Vec<_>>()
@@ -1001,6 +1091,45 @@ impl AiClient {
         }
     }
 
+    /// 发出请求并等响应头：带取消令牌时与取消赛跑——非流式调用的
+    /// 生成全程都压在这一 await 上（上游生成完才回响应头），不赛跑
+    /// 的话点停止要等整段生成结束（QA 277）。
+    async fn send_cancellable(
+        &self,
+        body: &serde_json::Value,
+        cancel: Option<&CancelToken>,
+    ) -> Result<reqwest::Response, AiError> {
+        let req = self
+            .http
+            .post(self.endpoint())
+            .bearer_auth(&self.cfg.api_key)
+            .json(body);
+        match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                _ = tok.cancelled() => Err(AiError::Cancelled),
+                r = req.send() => r.map_err(|_| AiError::Network),
+            },
+            None => req.send().await.map_err(|_| AiError::Network),
+        }
+    }
+
+    /// 读完整响应体解析 JSON：同样与取消赛跑（响应头已到、体还没
+    /// 读完时取消也要能立刻收尾）。
+    async fn json_cancellable(
+        resp: reqwest::Response,
+        cancel: Option<&CancelToken>,
+    ) -> Result<serde_json::Value, AiError> {
+        match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                _ = tok.cancelled() => Err(AiError::Cancelled),
+                r = resp.json() => r.map_err(|_| AiError::BadResponse),
+            },
+            None => resp.json().await.map_err(|_| AiError::BadResponse),
+        }
+    }
+
     /// 流式对话：每收到一段增量就回调 on_delta，结束返回完整文本。
     pub async fn chat_stream<F: FnMut(&str)>(
         &self,
@@ -1008,36 +1137,41 @@ impl AiClient {
         on_delta: F,
     ) -> Result<String, AiError> {
         Ok(self
-            .chat_stream_opts(messages, &AiRequestOptions::default(), on_delta)
+            .chat_stream_opts(messages, &AiRequestOptions::default(), None, on_delta)
             .await?
             .0)
     }
 
     /// 带请求级选项的流式对话：返回（完整文本，思考开关是否真被上游接受）。
+    /// cancel 为 Some 时流式读循环逐片与取消赛跑：令牌触发立即以
+    /// AiError::Cancelled 收尾（响应流随之丢弃、上游连接关闭）。
     pub async fn chat_stream_opts<F: FnMut(&str)>(
         &self,
         messages: &[ChatMessage],
         opts: &AiRequestOptions,
+        cancel: Option<&CancelToken>,
         mut on_delta: F,
     ) -> Result<(String, bool), AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_opts(messages, true, opts);
-        let resp = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.cfg.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| AiError::Network)?;
+        let resp = self.send_cancellable(&body, cancel).await?;
         if !resp.status().is_success() {
-            return Err(Self::status_error(resp).await);
+            return Err(Self::status_error(resp, cancel).await);
         }
         let mut full = String::new();
         let mut buffer = String::new();
         let mut decoder = Utf8StreamDecoder::new();
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        loop {
+            let next = match cancel {
+                Some(tok) => tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Err(AiError::Cancelled),
+                    n = stream.next() => n,
+                },
+                None => stream.next().await,
+            };
+            let Some(chunk) = next else { break };
             let bytes = chunk.map_err(|_| AiError::Network)?;
             buffer.push_str(&decoder.push(&bytes));
             while let Some(pos) = buffer.find('\n') {
@@ -1062,31 +1196,26 @@ impl AiClient {
     /// 非流式对话（代理模式与连通性测试用）。
     pub async fn chat_once(&self, messages: &[ChatMessage]) -> Result<String, AiError> {
         Ok(self
-            .chat_once_opts(messages, &AiRequestOptions::default())
+            .chat_once_opts(messages, &AiRequestOptions::default(), None)
             .await?
             .0)
     }
 
     /// 带请求级选项的非流式对话：返回（完整文本，思考开关是否真被上游接受）。
+    /// cancel 语义同流式版（QA 277）。
     pub async fn chat_once_opts(
         &self,
         messages: &[ChatMessage],
         opts: &AiRequestOptions,
+        cancel: Option<&CancelToken>,
     ) -> Result<(String, bool), AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_opts(messages, false, opts);
-        let resp = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.cfg.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| AiError::Network)?;
+        let resp = self.send_cancellable(&body, cancel).await?;
         if !resp.status().is_success() {
-            return Err(Self::status_error(resp).await);
+            return Err(Self::status_error(resp, cancel).await);
         }
-        let v: serde_json::Value = resp.json().await.map_err(|_| AiError::BadResponse)?;
+        let v: serde_json::Value = Self::json_cancellable(resp, cancel).await?;
         let text = v
             .pointer("/choices/0/message/content")
             .and_then(|c| c.as_str())
@@ -1102,20 +1231,14 @@ impl AiClient {
         &self,
         messages: &[RichMessage],
         opts: &AiRequestOptions,
+        cancel: Option<&CancelToken>,
         mut on_delta: F,
     ) -> Result<RichChatOutcome, AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_rich(messages, true, opts);
-        let resp = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.cfg.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| AiError::Network)?;
+        let resp = self.send_cancellable(&body, cancel).await?;
         if !resp.status().is_success() {
-            return Err(Self::status_error(resp).await);
+            return Err(Self::status_error(resp, cancel).await);
         }
         let mut full = String::new();
         let mut assembler = ToolCallAssembler::new();
@@ -1130,7 +1253,18 @@ impl AiClient {
         let mut buffer = String::new();
         let mut decoder = Utf8StreamDecoder::new();
         let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
+        loop {
+            // 逐片与取消赛跑（QA 277）：令牌触发立即收尾，响应流
+            // 随之丢弃、上游连接关闭——不等下一片到达才察觉。
+            let next = match cancel {
+                Some(tok) => tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Err(AiError::Cancelled),
+                    n = stream.next() => n,
+                },
+                None => stream.next().await,
+            };
+            let Some(chunk) = next else { break };
             let bytes = chunk.map_err(|_| AiError::Network)?;
             buffer.push_str(&decoder.push(&bytes));
             while let Some(pos) = buffer.find('\n') {
@@ -1240,21 +1374,15 @@ impl AiClient {
         &self,
         messages: &[RichMessage],
         opts: &AiRequestOptions,
+        cancel: Option<&CancelToken>,
     ) -> Result<RichChatOutcome, AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_rich(messages, false, opts);
-        let resp = self
-            .http
-            .post(self.endpoint())
-            .bearer_auth(&self.cfg.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|_| AiError::Network)?;
+        let resp = self.send_cancellable(&body, cancel).await?;
         if !resp.status().is_success() {
-            return Err(Self::status_error(resp).await);
+            return Err(Self::status_error(resp, cancel).await);
         }
-        let v: serde_json::Value = resp.json().await.map_err(|_| AiError::BadResponse)?;
+        let v: serde_json::Value = Self::json_cancellable(resp, cancel).await?;
         let tool_calls = v
             .pointer("/choices/0/message/tool_calls")
             .and_then(|t| t.as_array())
@@ -1470,7 +1598,7 @@ mod tests {
         let msgs = vec![RichMessage::text("user", "回声 hi")];
         let rt = tokio::runtime::Runtime::new().unwrap();
         let out = rt
-            .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明()))
+            .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明(), None))
             .expect("调用应成功");
         assert_eq!(out.text, "");
         assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
@@ -1501,7 +1629,7 @@ mod tests {
         let mut deltas: Vec<String> = Vec::new();
         let out = rt
             .block_on(
-                client.chat_rich_stream_opts(&msgs, &echo工具声明(), |d| {
+                client.chat_rich_stream_opts(&msgs, &echo工具声明(), None, |d| {
                     deltas.push(d.to_string())
                 }),
             )
@@ -1530,7 +1658,7 @@ mod tests {
         let msgs = vec![RichMessage::text("user", "在吗")];
         let rt = tokio::runtime::Runtime::new().unwrap();
         let out = rt
-            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default()))
+            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default(), None))
             .expect("调用应成功");
         assert_eq!(out.text, "你好");
         assert_eq!(out.tool_calls, None);
@@ -1550,11 +1678,12 @@ mod tests {
         let client = 桩客户端(addr);
         let mut deltas: Vec<String> = Vec::new();
         let out = rt
-            .block_on(
-                client.chat_rich_stream_opts(&msgs, &AiRequestOptions::default(), |d| {
-                    deltas.push(d.to_string())
-                }),
-            )
+            .block_on(client.chat_rich_stream_opts(
+                &msgs,
+                &AiRequestOptions::default(),
+                None,
+                |d| deltas.push(d.to_string()),
+            ))
             .expect("调用应成功");
         assert_eq!(out.text, "你好");
         assert_eq!(deltas, vec!["你".to_string(), "好".to_string()]);
@@ -1591,7 +1720,7 @@ mod tests {
         ];
         let rt = tokio::runtime::Runtime::new().unwrap();
         let out = rt
-            .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明()))
+            .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明(), None))
             .expect("调用应成功");
         assert_eq!(out.text, "结果已收到");
         let sent: serde_json::Value =
@@ -1790,7 +1919,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         // 非流式
         let out = rt
-            .block_on(client.chat_rich_once_opts(&msgs, &opts))
+            .block_on(client.chat_rich_once_opts(&msgs, &opts, None))
             .expect("真 API 非流式调用应成功");
         let calls = out.tool_calls.expect("真 API 应返回结构化 tool_calls");
         assert_eq!(calls[0]["function"]["name"], "echo");
@@ -1805,7 +1934,7 @@ mod tests {
         );
         // 流式
         let out = rt
-            .block_on(client.chat_rich_stream_opts(&msgs, &opts, |_| {}))
+            .block_on(client.chat_rich_stream_opts(&msgs, &opts, None, |_| {}))
             .expect("真 API 流式调用应成功");
         let scalls = out.tool_calls.expect("真 API 流式应返回结构化 tool_calls");
         assert_eq!(scalls[0]["function"]["name"], "echo");
@@ -1827,7 +1956,7 @@ mod tests {
             reasoning_content: None,
         });
         let out = rt
-            .block_on(client.chat_rich_once_opts(&history, &opts))
+            .block_on(client.chat_rich_once_opts(&history, &opts, None))
             .expect("回喂续答应成功");
         assert!(!out.text.is_empty(), "续答正文不应为空");
     }
@@ -1847,7 +1976,7 @@ mod tests {
         let msgs = vec![RichMessage::text("user", "回声 hi")];
         let rt = tokio::runtime::Runtime::new().unwrap();
         let out = rt
-            .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明()))
+            .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明(), None))
             .expect("调用应成功");
         assert_eq!(out.text.trim(), "");
         assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
@@ -1857,7 +1986,7 @@ mod tests {
         let (addr, _) = 桩上游(resp_body.to_string(), "application/json");
         let client = 桩客户端(addr);
         let out = rt
-            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default()))
+            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default(), None))
             .expect("调用应成功");
         assert_eq!(out.text, DSML块);
         assert_eq!(out.tool_calls, None);
@@ -1888,7 +2017,7 @@ mod tests {
         let mut deltas: Vec<String> = Vec::new();
         let out = rt
             .block_on(
-                client.chat_rich_stream_opts(&msgs, &echo工具声明(), |d| {
+                client.chat_rich_stream_opts(&msgs, &echo工具声明(), None, |d| {
                     deltas.push(d.to_string())
                 }),
             )
@@ -2120,5 +2249,407 @@ mod tests {
         let mut out = dec.push(&[0xE4, 0xB8, 0x80, 0xFF, 0x61]);
         out.push_str(&dec.finish());
         assert_eq!(out, "一\u{FFFD}a");
+    }
+
+    /// QA 277 慢桩状态：首片是否已发出、客户端连接是否已被其关闭。
+    #[derive(Default)]
+    struct 慢桩状态 {
+        首片已发: bool,
+        客户端已断开: bool,
+    }
+
+    /// QA 277 慢桩上游：收下请求后只回第一片 SSE 就停住，之后盯着
+    /// 套接字等客户端关闭（读到 EOF）——用来证明取消真把上游连接
+    /// 掐断了，而不是客户端自己不再读。
+    fn 慢桩上游() -> (String, std::sync::Arc<std::sync::Mutex<慢桩状态>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(慢桩状态::default()));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            // 读完请求（头 + 按 content-length 的体）
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let chunk1 = "data: {\"choices\":[{\"delta\":{\"content\":\"第一\"},\"finish_reason\":null}]}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                chunk1.len() + 4096
+            );
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if sock.write_all(chunk1.as_bytes()).is_err() {
+                return;
+            }
+            let _ = sock.flush();
+            st.lock().unwrap().首片已发 = true;
+            // 停住不发后续：等客户端关闭连接（EOF）或 10 秒兜底退出
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut byte = [0u8; 1];
+            match sock.read(&mut byte) {
+                Ok(0) => {
+                    st.lock().unwrap().客户端已断开 = true;
+                }
+                Ok(_) => {
+                    // 客户端又发了字节（不该发生）：继续等一次 EOF
+                    if sock.read(&mut byte).unwrap_or(0) == 0 {
+                        st.lock().unwrap().客户端已断开 = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), state)
+    }
+
+    /// QA 277：流式读到一半触发取消令牌——调用必须立即以 Cancelled
+    /// 收尾（不等上游后续），且上游侧的连接被真关闭（桩读到 EOF）。
+    #[test]
+    fn 流式取消中途生效() {
+        let (addr, state) = 慢桩上游();
+        let client = 桩客户端(addr);
+        let token = CancelToken::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (first_delta_tx, first_delta_rx) = std::sync::mpsc::channel::<()>();
+        let token2 = token.clone();
+        let handle = rt.spawn(async move {
+            let mut signalled = false;
+            client
+                .chat_rich_stream_opts(
+                    &[RichMessage::text("user", "讲个长故事")],
+                    &AiRequestOptions::default(),
+                    Some(&token2),
+                    |_| {
+                        if !signalled {
+                            signalled = true;
+                            let _ = first_delta_tx.send(());
+                        }
+                    },
+                )
+                .await
+        });
+        // 等首片到达后才取消（模拟用户看着输出点停止）
+        first_delta_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("5 秒内应收到第一片增量");
+        token.cancel();
+        let out = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle).await
+            })
+            .expect("取消后 5 秒内调用必须收尾")
+            .expect("任务不应 panic");
+        assert!(
+            matches!(out, Err(AiError::Cancelled)),
+            "应以 Cancelled 收尾，实际：{out:?}"
+        );
+        // 上游连接必须被真关闭：桩在 5 秒内读到 EOF
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if state.lock().unwrap().客户端已断开 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "取消后上游连接应被关闭（桩未读到 EOF）"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// QA 277 延迟桩：收下请求后先睡 30 秒再回正常 JSON——非流式
+    /// 调用的生成全程压在等响应头上，取消必须能把这个等待打断。
+    /// 返回值带一条到达回执通道（FF05-1）：桩读到请求即发回执，
+    /// 测试等回执到手再 cancel，不靠固定 sleep 猜请求已发出。
+    fn 延迟桩上游() -> (String, std::sync::mpsc::Receiver<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut tmp = [0u8; 4096];
+            let _ = sock.read(&mut tmp);
+            let _ = arrived_tx.send(());
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let body = r#"{"choices":[{"message":{"role":"assistant","content":"迟到"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        (format!("http://127.0.0.1:{port}"), arrived_rx)
+    }
+
+    /// QA 277：非流式调用在等响应头期间取消——立即以 Cancelled
+    /// 收尾，不许等上游 30 秒后才返回。
+    #[test]
+    fn 非流式取消中途生效() {
+        let (addr, arrived_rx) = 延迟桩上游();
+        let client = 桩客户端(addr);
+        let token = CancelToken::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let token2 = token.clone();
+        let handle = rt.spawn(async move {
+            client
+                .chat_rich_once_opts(
+                    &[RichMessage::text("user", "在吗")],
+                    &AiRequestOptions::default(),
+                    Some(&token2),
+                )
+                .await
+        });
+        // 等桩侧回执确认请求已发出再 cancel（FF05-1）：旧版固定
+        // sleep 300ms 猜时序，慢机器上 cancel 可能抢在请求之前。
+        arrived_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("5 秒内桩应收到请求");
+        token.cancel();
+        let started = std::time::Instant::now();
+        let out = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle).await
+            })
+            .expect("取消后 5 秒内调用必须收尾")
+            .expect("任务不应 panic");
+        assert!(
+            matches!(out, Err(AiError::Cancelled)),
+            "应以 Cancelled 收尾，实际：{out:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "取消收尾不应等上游延迟"
+        );
+    }
+
+    /// P04-2 桩：回 500 状态、把错误体挂住——声明 100000 长度、
+    /// 只发一小截就停住，等客户端关连接。带到达回执（同 FF05-1
+    /// 口径）：测试等桩确认请求已到再 cancel，不靠猜时序。
+    fn 错误体挂住桩上游() -> (String, std::sync::mpsc::Receiver<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            // 读完请求（头 + 按 content-length 的体）
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let _ = arrived_tx.send(());
+            let head = "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: 100000\r\nconnection: close\r\n\r\n";
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if sock.write_all(b"{\"error\":\"half").is_err() {
+                return;
+            }
+            let _ = sock.flush();
+            // 挂住余下错误体：等客户端关连接或 10 秒兜底退出
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut byte = [0u8; 1];
+            let _ = sock.read(&mut byte);
+        });
+        (format!("http://127.0.0.1:{port}"), arrived_rx)
+    }
+
+    /// P04-2 回归：上游回错误状态后挂住错误体时，取消必须立刻以
+    /// Cancelled 收尾——旧版 status_error 读体不与取消赛跑，点
+    /// 停止要陪挂到 read_timeout（300 秒）兜底才结束。
+    #[test]
+    fn 错误体挂住时取消生效() {
+        let (addr, arrived_rx) = 错误体挂住桩上游();
+        let client = 桩客户端(addr);
+        let token = CancelToken::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let token2 = token.clone();
+        let handle = rt.spawn(async move {
+            client
+                .chat_rich_once_opts(
+                    &[RichMessage::text("user", "在吗")],
+                    &AiRequestOptions::default(),
+                    Some(&token2),
+                )
+                .await
+        });
+        arrived_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("5 秒内桩应收到请求");
+        // 留出响应头到达、进入读错误体阶段的时间再取消
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        token.cancel();
+        let out = rt
+            .block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), handle).await
+            })
+            .expect("取消后 5 秒内调用必须收尾（旧版要等 300 秒兜底）")
+            .expect("任务不应 panic");
+        assert!(
+            matches!(out, Err(AiError::Cancelled)),
+            "应以 Cancelled 收尾，实际：{out:?}"
+        );
+    }
+
+    /// FF04-1 回归：取消发生在任何一次等待开始之前也不能丢——
+    /// 旧实现 cancel() 用 watch::send，无订阅者时值不写入、这次
+    /// 取消彻底蒸发，cancelled() 之后订阅只会永久死等。
+    #[test]
+    fn 取消先于等待不丢失() {
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(token.is_cancelled(), "取消后 is_cancelled 应立即为 true");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled())
+                .await
+                .expect("先行取消后 cancelled() 必须立即返回");
+        });
+    }
+
+    /// FF04-1 回归：第一轮等待已收场（订阅随之撤销）后到达的
+    /// 取消，第二轮等待必须立刻可见——旧实现这个间隙窗口同样
+    /// 丢取消（命令刚装令牌、服务层首次轮询前的连点停止即此景）。
+    #[test]
+    fn 两次等待之间取消不丢失() {
+        let token = CancelToken::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 第一轮等待以短超时收场，订阅随 future 一起撤销
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_millis(50), token.cancelled()).await;
+            assert!(!token.is_cancelled(), "未取消时不应误报");
+            token.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(1), token.cancelled())
+                .await
+                .expect("等待间隙到达的取消不应丢失");
+            assert!(token.is_cancelled());
+        });
+    }
+
+    /// 令牌语义钉死（FF02-2）：克隆共享同一状态，任一克隆
+    /// cancel 后全部等待者都醒；重复 cancel 幂等无副作用。
+    #[test]
+    fn 取消令牌克隆共享与幂等() {
+        let token = CancelToken::new();
+        let t2 = token.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let w1 = token.cancelled();
+            let w2 = t2.cancelled();
+            t2.cancel();
+            token.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                w1.await;
+                w2.await;
+            })
+            .await
+            .expect("全部等待者应在取消后醒来");
+            assert!(token.is_cancelled() && t2.is_cancelled());
+            assert!(token.is_same(&t2), "克隆应共享同一状态");
+            assert!(!token.is_same(&CancelToken::new()), "独立令牌不应同体");
+        });
+    }
+
+    /// P05-1 补强：两个等待者都真正在 poll 中挂起订阅后，同一个
+    /// cancel 必须把两个都唤醒。旧「克隆共享」测试里的两个
+    /// future 在 cancel 前从未被 poll（Rust future 惰性），测的
+    /// 其实是先取消后轮询——并发 poll 中的多等待者这一格在此
+    /// 钉死：等待者各自 spawn 成任务、先挂起，确认未取消后再
+    /// cancel，两个唤醒信号都必须到。
+    #[test]
+    fn 取消令牌多等待者并发唤醒() {
+        let token = CancelToken::new();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (woke1_tx, woke1_rx) = tokio::sync::oneshot::channel::<()>();
+            let (woke2_tx, woke2_rx) = tokio::sync::oneshot::channel::<()>();
+            let t1 = token.clone();
+            let h1 = tokio::spawn(async move {
+                t1.cancelled().await;
+                let _ = woke1_tx.send(());
+            });
+            let t2 = token.clone();
+            let h2 = tokio::spawn(async move {
+                t2.cancelled().await;
+                let _ = woke2_tx.send(());
+            });
+            // 给两个等待者留出真正进入 poll 订阅的时间再取消
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            assert!(!token.is_cancelled(), "取消前不应误报");
+            token.cancel();
+            tokio::time::timeout(std::time::Duration::from_secs(1), woke1_rx)
+                .await
+                .expect("等待者一应在取消后 1 秒内被唤醒")
+                .expect("等待者一应发出唤醒信号");
+            tokio::time::timeout(std::time::Duration::from_secs(1), woke2_rx)
+                .await
+                .expect("等待者二应在取消后 1 秒内被唤醒")
+                .expect("等待者二应发出唤醒信号");
+            let _ = h1.await;
+            let _ = h2.await;
+        });
     }
 }

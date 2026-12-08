@@ -5,7 +5,7 @@ pub mod log;
 mod machine_id;
 pub use log::{log_line, log_verbose};
 
-use bluelink_ai::{AiClient, AiConfig, ChatMessage, RichMessage};
+use bluelink_ai::{AiClient, AiConfig, CancelToken, ChatMessage, RichMessage};
 use bluelink_domain::*;
 use bluelink_protocol::{
     ClipboardImage, Control, FileChunk, Frame, GroupRef, CHUNK_SIZE, COMP_NONE, COMP_ZLIB_LEGACY,
@@ -1656,6 +1656,73 @@ enum ProxyRecv {
     },
 }
 
+/// 转发等待总超时兜底（QA 277）：宿主中途消失又没触发断开结算的
+/// 极端情形下，请求侧也不许无限期挂死。取值宽松——正常生成的总
+/// 时长（含长推理）远到不了 10 分钟，只兜真挂死。
+const AI_PROXY_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// 转发取消帧的发送超时（FF08-2）：等回复收尾时尽力通知宿主停
+/// 生成，但写通道被大文件传输占满时裸 send 能无限阻塞——套上
+/// 超时，发不出去就放弃通知，绝不许把收尾陪等进去。
+const AI_PROXY_CANCEL_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 转发等待者的 RAII 清理（FF08-3）：wait_proxy_reply 的 future
+/// 被外部 abort/drop 时，函数尾部的摘除跑不到、条目会残留到断
+/// 开结算才清。守卫在 Drop 时先 try_lock 即时摘除；锁正被分发
+/// 侧占用时退到运行时里异步摘除（P07-4，与 HostCancelGuard
+/// 同一口径），不再直接放弃、把残留全推给断开结算。
+struct ProxyWaiterGuard {
+    waiters: Arc<Mutex<HashMap<String, tokio::sync::mpsc::Sender<ProxyRecv>>>>,
+    request_id: String,
+}
+
+impl Drop for ProxyWaiterGuard {
+    fn drop(&mut self) {
+        match self.waiters.try_lock() {
+            Ok(mut m) => {
+                m.remove(&self.request_id);
+            }
+            Err(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let waiters = self.waiters.clone();
+                    let rid = self.request_id.clone();
+                    handle.spawn(async move {
+                        waiters.lock().await.remove(&rid);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// 宿主取消注册表的 RAII 清理（FF07-3）：serve 任务原先靠 await
+/// 之后的普通语句摘条目，serve panic 展开时会越过它、条目泄漏
+/// 到断开结算才清。守卫 Drop 时先 try_lock，锁被占则退到运行时
+/// 里异步摘除（Drop 里不能 await）。
+struct HostCancelGuard {
+    node: Arc<Node>,
+    request_id: String,
+}
+
+impl Drop for HostCancelGuard {
+    fn drop(&mut self) {
+        match self.node.proxy_host_cancels.try_lock() {
+            Ok(mut m) => {
+                m.remove(&self.request_id);
+            }
+            Err(_) => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let node = self.node.clone();
+                    let rid = self.request_id.clone();
+                    handle.spawn(async move {
+                        node.proxy_host_cancels.lock().await.remove(&rid);
+                    });
+                }
+            }
+        }
+    }
+}
+
 /// 一次 AI 调用的结果：正文 + 思考开关的生效情况
 /// （None = 没带开关或无从得知，如对端是旧版本；Some(false) = 带了但没生效）。
 pub struct AiOutcome {
@@ -1775,7 +1842,14 @@ pub struct Node {
     /// 本机中继下载时的临时落点（传完即删，不留缓存——用户定案）。
     updates_dir: PathBuf,
     recv_files: Mutex<HashMap<String, RecvState>>,
-    proxy_waiters: Mutex<HashMap<String, tokio::sync::mpsc::Sender<ProxyRecv>>>,
+    /// 转发等待者表：包 Arc 是为了让 ProxyWaiterGuard 在 Drop 时
+    /// 能持有表句柄、try_lock 失败时退到异步摘除（P07-4）。
+    proxy_waiters: Arc<Mutex<HashMap<String, tokio::sync::mpsc::Sender<ProxyRecv>>>>,
+    /// 宿主侧在飞转发的取消注册表（QA 277）：request_id → 取消令牌。
+    /// serve 任务登记、结束摘除；收到 AiProxyCancel 帧或会话断开
+    /// 结算时按此表触发，上游生成立刻中止（旧版 serve 任务 detached
+    /// 无句柄、谁都停不下来）。
+    proxy_host_cancels: Mutex<HashMap<String, CancelToken>>,
     /// 双边同连仲裁（v2.6.1，见 begin_outbound_attempt）：出站尝试登记的
     /// （目标设备名， 代号）；握手期间同名设备入站时按设备 ID 字典序裁决。
     outbound_mark: Mutex<Option<(String, u64)>>,
@@ -1970,7 +2044,8 @@ impl Node {
             update_fetch_waiters: Mutex::new(HashMap::new()),
             updates_dir: data_dir.join("updates"),
             recv_files: Mutex::new(HashMap::new()),
-            proxy_waiters: Mutex::new(HashMap::new()),
+            proxy_waiters: Arc::new(Mutex::new(HashMap::new())),
+            proxy_host_cancels: Mutex::new(HashMap::new()),
             outbound_mark: Mutex::new(None),
             glare_yield_gen: Mutex::new(None),
             outbound_gen: std::sync::atomic::AtomicU64::new(0),
@@ -2655,6 +2730,19 @@ impl Node {
         for gid in group_ids {
             self.settle_group_failed(&gid);
         }
+        // AI 转发两本账（QA 277）：旧版结算完全不碰——请求侧等待者
+        // 的通道永不关闭、会无限期挂死；宿主侧在飞生成无人能停、
+        // 对端走了还把上游额度烧完。现口径：等待者整表摘除（发送
+        // 端随表丢弃、通道关闭，等待循环立即以「连接已断开」收
+        // 尾）；宿主侧逐个触发取消令牌，serve 立刻中止上游生成。
+        self.proxy_waiters.lock().await.clear();
+        let host_cancels: Vec<CancelToken> = {
+            let mut m = self.proxy_host_cancels.lock().await;
+            m.drain().map(|(_, t)| t).collect()
+        };
+        for t in &host_cancels {
+            t.cancel();
+        }
     }
 
     /// 组员是否已完整落盘：文件库记录的路径在盘上，或接收目录里
@@ -3217,11 +3305,33 @@ impl Node {
                     tools,
                     tool_choice,
                 };
+                // 取消注册表（QA 277）：serve 结束自动摘除；收到
+                // AiProxyCancel 或会话断开结算时按 request_id 触发。
+                let cancel = CancelToken::new();
+                self.proxy_host_cancels
+                    .lock()
+                    .await
+                    .insert(request_id.clone(), cancel.clone());
+                let rid_cleanup = request_id.clone();
                 tokio::spawn(async move {
+                    // RAII 清理（FF07-3）：serve 正常返回、出错
+                    // 还是 panic 展开，注册表条目都由守卫摘除。
+                    let _host_guard = HostCancelGuard {
+                        node: node.clone(),
+                        request_id: rid_cleanup,
+                    };
                     let _ = node
-                        .serve_ai_proxy(session2, request_id, messages, &opts)
+                        .serve_ai_proxy(session2, request_id, messages, &opts, cancel)
                         .await;
                 });
+            }
+            Frame::Control(Control::AiProxyCancel { request_id }) => {
+                // QA 277：对方停止等待——触发本机对应 serve 的取消
+                // 令牌，上游生成立刻中止；查无此请求（已结束/竞态）
+                // 时静默忽略。
+                if let Some(tok) = self.proxy_host_cancels.lock().await.get(&request_id) {
+                    tok.cancel();
+                }
             }
             Frame::Control(Control::AiProxyChunk { request_id, delta }) => {
                 self.handle_ai_proxy_frame(Control::AiProxyChunk { request_id, delta })
@@ -7503,9 +7613,10 @@ impl Node {
         thinking: Option<bool>,
         conversation_id: Option<String>,
         attachments: Vec<AiAttachmentIn>,
+        cancel: Option<CancelToken>,
     ) -> Result<Message, ServiceError> {
         let conv_id = self.resolve_ai_conversation(conversation_id)?;
-        self.ai_push_and_answer(&conv_id, text, thinking, &attachments)
+        self.ai_push_and_answer(&conv_id, text, thinking, &attachments, cancel)
             .await
     }
 
@@ -7517,6 +7628,7 @@ impl Node {
         msg_id: &str,
         thinking: Option<bool>,
         extra: Option<String>,
+        cancel: Option<CancelToken>,
     ) -> Result<Message, ServiceError> {
         let orig = self
             .storage
@@ -7550,7 +7662,7 @@ impl Node {
                 !extra.is_empty()
             ),
         );
-        self.ai_push_and_answer(&ai_conv, &body, thinking, &[])
+        self.ai_push_and_answer(&ai_conv, &body, thinking, &[], cancel)
             .await
     }
 
@@ -7562,6 +7674,7 @@ impl Node {
         source: AiSource,
         text: &str,
         thinking: Option<bool>,
+        cancel: Option<CancelToken>,
     ) -> Result<Message, ServiceError> {
         let mut q = Message {
             id: new_id(),
@@ -7592,7 +7705,9 @@ impl Node {
             thinking,
             ..Default::default()
         };
-        let outcome = self.chat_core_src(&msgs, None, source, &opts).await?;
+        let outcome = self
+            .chat_core_src(&msgs, None, source, &opts, cancel)
+            .await?;
         if outcome.thinking_applied == Some(false) {
             self.emit(Event::AiThinkingNote);
         }
@@ -7620,6 +7735,7 @@ impl Node {
         self: &Arc<Self>,
         answer_msg_id: &str,
         thinking: Option<bool>,
+        cancel: Option<CancelToken>,
     ) -> Result<Message, ServiceError> {
         let answer = self
             .storage
@@ -7653,7 +7769,9 @@ impl Node {
         };
         let source = self.default_ai_source();
         // 先生成、新答到手再删旧答：生成失败时原回答不丢
-        let outcome = self.chat_core_src(&msgs, None, source, &opts).await?;
+        let outcome = self
+            .chat_core_src(&msgs, None, source, &opts, cancel)
+            .await?;
         self.storage.delete_message(answer_msg_id)?;
         if outcome.thinking_applied == Some(false) {
             self.emit(Event::AiThinkingNote);
@@ -7807,8 +7925,9 @@ impl Node {
         }];
         let opts = AiCallOptions::default();
         let source = self.default_ai_source();
-        // on_delta=None：摘要调用不往界面推流式增量，安静地一次拿全
-        match self.chat_core_src(&msgs, None, source, &opts).await {
+        // on_delta=None：摘要调用不往界面推流式增量，安静地一次拿全；
+        // 内部调用不接用户取消（None），与旧行为一致
+        match self.chat_core_src(&msgs, None, source, &opts, None).await {
             Ok(outcome) => {
                 let mut text = outcome.text.trim().to_string();
                 if text.chars().count() > AI_SUMMARY_MAX_CHARS {
@@ -7853,6 +7972,7 @@ impl Node {
         text: &str,
         thinking: Option<bool>,
         attachments: &[AiAttachmentIn],
+        cancel: Option<CancelToken>,
     ) -> Result<Message, ServiceError> {
         // AI 文本附件第二道闸（v1.0.1）：前端已验，这里防绕过——
         // 单件/总量/件数任一超限整条拒绝，绝不静默截断。
@@ -7939,7 +8059,7 @@ impl Node {
             thinking,
             ..Default::default()
         };
-        let full = self.chat_anywhere(&conv_id, &msgs, &opts).await?;
+        let full = self.chat_anywhere(&conv_id, &msgs, &opts, cancel).await?;
 
         let mut ai_msg = Message {
             id: new_id(),
@@ -7968,6 +8088,7 @@ impl Node {
         self: &Arc<Self>,
         thinking: Option<bool>,
         conversation_id: Option<String>,
+        cancel: Option<CancelToken>,
     ) -> Result<Message, ServiceError> {
         log::log_line("ai", "重新生成（AI 页）：已发出新请求");
         // ㉕ 跟随 AI 页当前打开的会话重新生成，不传则落 ai-default
@@ -7987,7 +8108,7 @@ impl Node {
             thinking,
             ..Default::default()
         };
-        let full = self.chat_anywhere(&conv_id, &msgs, &opts).await?;
+        let full = self.chat_anywhere(&conv_id, &msgs, &opts, cancel).await?;
         let mut ai_msg = Message {
             id: new_id(),
             conversation_id: conv_id.clone(),
@@ -8037,6 +8158,7 @@ impl Node {
         on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
         source: AiSource,
         opts: &AiCallOptions,
+        cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
         let cfg = self.ai_cfg.lock().await.clone();
         if source != AiSource::Peer {
@@ -8054,14 +8176,19 @@ impl Node {
                 if cfg.stream {
                     let mut cb = on_delta;
                     let (full, applied) = client
-                        .chat_stream_opts(msgs, opts, |d| {
+                        .chat_stream_opts(msgs, opts, cancel.as_ref(), |d| {
                             if let Some(f) = cb.as_deref_mut() {
                                 f(d);
                             }
                         })
                         .await
                         .map_err(|e| {
-                            log::log_line("ai", &format!("AI 请求失败（本机接口）：{e}"));
+                            // 用户主动停止不记成失败（FF07-4）
+                            if matches!(e, bluelink_ai::AiError::Cancelled) {
+                                log::log_line("ai", "AI 请求已取消（本机接口）");
+                            } else {
+                                log::log_line("ai", &format!("AI 请求失败（本机接口）：{e}"));
+                            }
                             e
                         })?;
                     return Ok(AiOutcome {
@@ -8071,10 +8198,18 @@ impl Node {
                         finish_reason: None,
                     });
                 }
-                let (full, applied) = client.chat_once_opts(msgs, opts).await.map_err(|e| {
-                    log::log_line("ai", &format!("AI 请求失败（本机接口）：{e}"));
-                    e
-                })?;
+                let (full, applied) = client
+                    .chat_once_opts(msgs, opts, cancel.as_ref())
+                    .await
+                    .map_err(|e| {
+                        // 用户主动停止不记成失败（FF07-4）
+                        if matches!(e, bluelink_ai::AiError::Cancelled) {
+                            log::log_line("ai", "AI 请求已取消（本机接口）");
+                        } else {
+                            log::log_line("ai", &format!("AI 请求失败（本机接口）：{e}"));
+                        }
+                        e
+                    })?;
                 if let Some(f) = on_delta {
                     f(&full);
                 }
@@ -8095,10 +8230,18 @@ impl Node {
                     "ai",
                     &format!("AI 请求路由：经对方设备转发（{} 条消息）", msgs.len()),
                 );
-                return self.proxy_to_peer(msgs, on_delta, opts).await.map_err(|e| {
-                    log::log_line("ai", &format!("AI 请求失败（对端转发）：{e}"));
-                    e
-                });
+                return self
+                    .proxy_to_peer(msgs, on_delta, opts, cancel)
+                    .await
+                    .map_err(|e| {
+                        // 用户主动停止不记成失败（FF07-4）
+                        if matches!(e, ServiceError::Ai(bluelink_ai::AiError::Cancelled)) {
+                            log::log_line("ai", "AI 请求已取消（对端转发）");
+                        } else {
+                            log::log_line("ai", &format!("AI 请求失败（对端转发）：{e}"));
+                        }
+                        e
+                    });
             }
             if source == AiSource::Peer {
                 return Err(ServiceError::NotConnected);
@@ -8114,6 +8257,7 @@ impl Node {
         conv_id: &str,
         msgs: &[ChatMessage],
         opts: &AiCallOptions,
+        cancel: Option<CancelToken>,
     ) -> Result<String, ServiceError> {
         let node = self.clone();
         let cid = conv_id.to_string();
@@ -8126,7 +8270,7 @@ impl Node {
         // AI 页提问遵循「默认 AI」设置（本机 / 对方设备 / 自动）
         let source = self.default_ai_source();
         let outcome = self
-            .chat_core_src(msgs, Some(&mut cb), source, opts)
+            .chat_core_src(msgs, Some(&mut cb), source, opts, cancel)
             .await?;
         if outcome.thinking_applied == Some(false) {
             self.emit(Event::AiThinkingNote);
@@ -8143,12 +8287,21 @@ impl Node {
         msgs: &[RichMessage],
         opts: &AiCallOptions,
         on_delta: &mut (dyn FnMut(&str) + Send),
+        cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
         log::log_line("api", &format!("本地 API 网关请求：{} 条消息", msgs.len()));
-        let outcome = self.gateway_core(msgs, on_delta, opts).await.map_err(|e| {
-            log::log_line("api", &format!("本地 API 网关请求失败：{e}"));
-            e
-        })?;
+        let outcome = self
+            .gateway_core(msgs, on_delta, opts, cancel)
+            .await
+            .map_err(|e| {
+                // 用户主动停止不记成失败（FF07-4 同口径）
+                if matches!(e, ServiceError::Ai(bluelink_ai::AiError::Cancelled)) {
+                    log::log_line("api", "本地 API 网关请求已取消");
+                } else {
+                    log::log_line("api", &format!("本地 API 网关请求失败：{e}"));
+                }
+                e
+            })?;
         Ok(outcome)
     }
 
@@ -8162,6 +8315,7 @@ impl Node {
         msgs: &[RichMessage],
         on_delta: &mut (dyn FnMut(&str) + Send),
         opts: &AiCallOptions,
+        cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
         let cfg = self.ai_cfg.lock().await.clone();
         if let Some(cfg) = cfg.filter(|c| c.is_ready()) {
@@ -8177,10 +8331,15 @@ impl Node {
             let applied_of = |applied: bool| opts.thinking.map(|_| applied);
             if cfg.stream {
                 let out = client
-                    .chat_rich_stream_opts(msgs, opts, |d| on_delta(d))
+                    .chat_rich_stream_opts(msgs, opts, cancel.as_ref(), |d| on_delta(d))
                     .await
                     .map_err(|e| {
-                        log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
+                        // 用户主动停止不记成失败（FF07-4 同口径）
+                        if matches!(e, bluelink_ai::AiError::Cancelled) {
+                            log::log_line("ai", "AI 网关请求已取消（本机接口）");
+                        } else {
+                            log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
+                        }
                         e
                     })?;
                 return Ok(AiOutcome {
@@ -8190,10 +8349,18 @@ impl Node {
                     finish_reason: out.finish_reason,
                 });
             }
-            let out = client.chat_rich_once_opts(msgs, opts).await.map_err(|e| {
-                log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
-                e
-            })?;
+            let out = client
+                .chat_rich_once_opts(msgs, opts, cancel.as_ref())
+                .await
+                .map_err(|e| {
+                    // 用户主动停止不记成失败（FF07-4 同口径）
+                    if matches!(e, bluelink_ai::AiError::Cancelled) {
+                        log::log_line("ai", "AI 网关请求已取消（本机接口）");
+                    } else {
+                        log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
+                    }
+                    e
+                })?;
             on_delta(&out.text);
             return Ok(AiOutcome {
                 text: out.text,
@@ -8208,14 +8375,126 @@ impl Node {
                 &format!("AI 网关请求路由：经对方设备转发（{} 条消息）", msgs.len()),
             );
             return self
-                .proxy_to_peer_rich(msgs, Some(on_delta), opts)
+                .proxy_to_peer_rich(msgs, Some(on_delta), opts, cancel)
                 .await
                 .map_err(|e| {
-                    log::log_line("ai", &format!("AI 网关请求失败（对端转发）：{e}"));
+                    // 用户主动停止不记成失败（FF07-4 同口径）
+                    if matches!(e, ServiceError::Ai(bluelink_ai::AiError::Cancelled)) {
+                        log::log_line("ai", "AI 网关请求已取消（对端转发）");
+                    } else {
+                        log::log_line("ai", &format!("AI 网关请求失败（对端转发）：{e}"));
+                    }
                     e
                 });
         }
         Err(bluelink_ai::AiError::NotConfigured.into())
+    }
+
+    /// 转发等待循环（proxy_to_peer 与 proxy_to_peer_rich 共用，QA 277）：
+    /// 增量回调、Done 收尾之外有三条退出保险——调用方取消（摘等待者
+    /// 并发 AiProxyCancel 请宿主停生成）、总超时兜底（超时出口同样
+    /// 发取消帧，FF08-4）、通道被断开结算关闭（没等到 Done 就断开
+    /// = 明确报错，绝不把半截正文当成功，更不许无限期挂死）。任一
+    /// 出口都摘除等待者，本 future 被外部 abort/drop 时由 RAII
+    /// 守卫兜底摘除（FF08-3）。
+    /// 返回（正文，思考生效，工具调用，结束原因）。
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_proxy_reply(
+        &self,
+        session: &Arc<PeerSession>,
+        request_id: &str,
+        rx: &mut tokio::sync::mpsc::Receiver<ProxyRecv>,
+        mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
+        cancel: Option<CancelToken>,
+        wait_timeout: std::time::Duration,
+    ) -> Result<
+        (
+            String,
+            Option<bool>,
+            Option<serde_json::Value>,
+            Option<String>,
+        ),
+        ServiceError,
+    > {
+        let mut full = String::new();
+        let mut thinking_applied: Option<bool> = None;
+        let mut tool_calls: Option<serde_json::Value> = None;
+        let mut finish_reason: Option<String> = None;
+        let cancel_wait = async {
+            match &cancel {
+                Some(t) => t.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(cancel_wait);
+        let deadline = tokio::time::sleep(wait_timeout);
+        tokio::pin!(deadline);
+        // RAII 兜底（FF08-3）：本 future 被 abort/drop 时下方尾部
+        // 摘除跑不到，守卫负责摘等待者；正常路径仍走尾部摘除。
+        let _waiter_guard = ProxyWaiterGuard {
+            waiters: self.proxy_waiters.clone(),
+            request_id: request_id.to_string(),
+        };
+        // 取消与总超时两个出口都要通知宿主停生成（FF08-4）。
+        let mut notify_cancel = false;
+        let result: Result<(), ServiceError> = loop {
+            let item = tokio::select! {
+                biased;
+                _ = &mut cancel_wait => {
+                    notify_cancel = true;
+                    break Err(bluelink_ai::AiError::Cancelled.into());
+                }
+                item = rx.recv() => match item {
+                    Some(i) => i,
+                    None => break Err(ServiceError::Other(
+                        "连接已断开，AI 回复未完成".into(),
+                    )),
+                },
+                // deadline 放最后（FF08-5）：与 Done 同一轮询周期
+                // 就绪时，让已完整到达的回复胜出，不误报超时。
+                _ = &mut deadline => {
+                    notify_cancel = true;
+                    break Err(ServiceError::Other("等待对方 AI 回复超时".into()));
+                }
+            };
+            match item {
+                ProxyRecv::Delta(delta) => {
+                    if let Some(f) = on_delta.as_deref_mut() {
+                        f(&delta);
+                    }
+                    full.push_str(&delta);
+                }
+                ProxyRecv::Done {
+                    error,
+                    thinking_applied: applied,
+                    tool_calls: tc,
+                    finish_reason: fr,
+                } => {
+                    thinking_applied = applied;
+                    tool_calls = tc;
+                    finish_reason = fr;
+                    if let Some(e) = error {
+                        break Err(ServiceError::Other(e));
+                    }
+                    break Ok(());
+                }
+            }
+        };
+        self.proxy_waiters.lock().await.remove(request_id);
+        if notify_cancel {
+            // 尽力通知宿主停生成：旧版宿主不识此帧、按坏帧丢弃，
+            // 生成跑完但无害；新版宿主据此立刻中止上游（QA 277）。
+            // 发送套超时（FF08-2）：写通道被大传输占满时裸 send
+            // 能无限阻塞，发不出去就放弃通知，绝不陪等收尾。
+            let _ = tokio::time::timeout(
+                AI_PROXY_CANCEL_SEND_TIMEOUT,
+                session.conn.send(&Frame::Control(Control::AiProxyCancel {
+                    request_id: request_id.to_string(),
+                })),
+            )
+            .await;
+        }
+        result.map(|_| (full, thinking_applied, tool_calls, finish_reason))
     }
 
     /// 富消息版对端转发：消息经 serde 原样过线（字段一个不少），
@@ -8223,8 +8502,9 @@ impl Node {
     async fn proxy_to_peer_rich(
         &self,
         msgs: &[RichMessage],
-        mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
+        on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
         opts: &AiCallOptions,
+        cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
         let session = self.session().await?;
         let request_id = new_id();
@@ -8259,36 +8539,16 @@ impl Node {
             self.proxy_waiters.lock().await.remove(&request_id);
             return Err(e.into());
         }
-        let mut full = String::new();
-        let mut thinking_applied: Option<bool> = None;
-        let mut tool_calls: Option<serde_json::Value> = None;
-        let mut finish_reason: Option<String> = None;
-        while let Some(item) = rx.recv().await {
-            match item {
-                ProxyRecv::Delta(delta) => {
-                    if let Some(f) = on_delta.as_deref_mut() {
-                        f(&delta);
-                    }
-                    full.push_str(&delta);
-                }
-                ProxyRecv::Done {
-                    error,
-                    thinking_applied: applied,
-                    tool_calls: tc,
-                    finish_reason: fr,
-                } => {
-                    thinking_applied = applied;
-                    tool_calls = tc;
-                    finish_reason = fr;
-                    if let Some(e) = error {
-                        self.proxy_waiters.lock().await.remove(&request_id);
-                        return Err(ServiceError::Other(e));
-                    }
-                    break;
-                }
-            }
-        }
-        self.proxy_waiters.lock().await.remove(&request_id);
+        let (full, thinking_applied, tool_calls, finish_reason) = self
+            .wait_proxy_reply(
+                &session,
+                &request_id,
+                &mut rx,
+                on_delta,
+                cancel,
+                AI_PROXY_WAIT_TIMEOUT,
+            )
+            .await?;
         // 纯工具调用回复正文可为空：正文与工具调用都空才算对方没给出东西
         if full.is_empty() && tool_calls.is_none() {
             return Err(ServiceError::Other("对方未能提供 AI 代理".into()));
@@ -8316,8 +8576,9 @@ impl Node {
     async fn proxy_to_peer(
         &self,
         msgs: &[ChatMessage],
-        mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
+        on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
         opts: &AiCallOptions,
+        cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
         let session = self.session().await?;
         let request_id = new_id();
@@ -8351,31 +8612,16 @@ impl Node {
             self.proxy_waiters.lock().await.remove(&request_id);
             return Err(e.into());
         }
-        let mut full = String::new();
-        let mut thinking_applied: Option<bool> = None;
-        while let Some(item) = rx.recv().await {
-            match item {
-                ProxyRecv::Delta(delta) => {
-                    if let Some(f) = on_delta.as_deref_mut() {
-                        f(&delta);
-                    }
-                    full.push_str(&delta);
-                }
-                ProxyRecv::Done {
-                    error,
-                    thinking_applied: applied,
-                    ..
-                } => {
-                    thinking_applied = applied;
-                    if let Some(e) = error {
-                        self.proxy_waiters.lock().await.remove(&request_id);
-                        return Err(ServiceError::Other(e));
-                    }
-                    break;
-                }
-            }
-        }
-        self.proxy_waiters.lock().await.remove(&request_id);
+        let (full, thinking_applied, ..) = self
+            .wait_proxy_reply(
+                &session,
+                &request_id,
+                &mut rx,
+                on_delta,
+                cancel,
+                AI_PROXY_WAIT_TIMEOUT,
+            )
+            .await?;
         if full.is_empty() {
             return Err(ServiceError::Other("对方未能提供 AI 代理".into()));
         }
@@ -8459,6 +8705,7 @@ impl Node {
         request_id: String,
         messages: Vec<serde_json::Value>,
         opts: &AiCallOptions,
+        cancel: CancelToken,
     ) -> Result<(), ServiceError> {
         log::log_line(
             "ai",
@@ -8547,7 +8794,7 @@ impl Node {
             }
         });
         let result = client
-            .chat_rich_stream_opts(&msgs, opts, |delta| {
+            .chat_rich_stream_opts(&msgs, opts, Some(&cancel), |delta| {
                 let _ = tx.try_send(delta.to_string());
             })
             .await;
@@ -8572,6 +8819,13 @@ impl Node {
                     out.tool_calls.clone(),
                     out.finish_reason.clone(),
                 )
+            }
+            Err(bluelink_ai::AiError::Cancelled) => {
+                // 对方点了停止（AiProxyCancel 帧）或会话已断开：生成
+                // 已中止、不计统计；Done 照常回（对方多半已不再等，
+                // 帧层无等待者时自动丢弃，无害）。
+                log::log_line("ai", "AI 转发已取消：对方停止了本次生成");
+                (Some("对方已取消本次生成".into()), None, None, None)
             }
             Err(e) => {
                 // 上游错误原文截断后记日志（文案含状态码、不含密钥）
@@ -9999,7 +10253,7 @@ mod qa276_gateway_tests {
         let msgs = vec![RichMessage::text("user", "回声 hi")];
         let mut sink = |_: &str| {};
         let out = node
-            .gateway_chat(&msgs, &echo选项(), &mut sink)
+            .gateway_chat(&msgs, &echo选项(), &mut sink, None)
             .await
             .expect("网关调用应成功");
         assert_eq!(out.text, "");
@@ -10026,7 +10280,7 @@ mod qa276_gateway_tests {
         let mut deltas: Vec<String> = Vec::new();
         let out = {
             let mut cb = |d: &str| deltas.push(d.to_string());
-            node.gateway_chat(&msgs, &echo选项(), &mut cb)
+            node.gateway_chat(&msgs, &echo选项(), &mut cb, None)
                 .await
                 .expect("网关调用应成功")
         };
@@ -10046,7 +10300,7 @@ mod qa276_gateway_tests {
         let msgs = vec![RichMessage::text("user", "在吗")];
         let mut sink = |_: &str| {};
         let out = node
-            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink)
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
             .await
             .expect("网关调用应成功");
         assert_eq!(out.text, "你好");
@@ -10054,5 +10308,404 @@ mod qa276_gateway_tests {
         let sent: serde_json::Value =
             serde_json::from_str(&captured.lock().unwrap()).expect("请求体应为 JSON");
         assert!(sent.get("tools").is_none());
+    }
+}
+
+/// QA 277 转发取消全链：双节点环回接线（帧泵驱动 handle_frame），
+/// 慢桩上游验证「请求方取消 → 宿主真停上游生成」；断开结算与等待
+/// 超时各有专测；正常完成路径回归不变。
+#[cfg(test)]
+mod qa277_cancel_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[derive(Default)]
+    struct 慢桩状态 {
+        首片已发: bool,
+        客户端已断开: bool,
+    }
+
+    /// 慢桩上游：回第一片 SSE 后停住，等客户端关闭连接（EOF）。
+    fn 慢桩上游() -> (String, Arc<std::sync::Mutex<慢桩状态>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = Arc::new(std::sync::Mutex::new(慢桩状态::default()));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let chunk1 =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"第一\"},\"finish_reason\":null}]}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                chunk1.len() + 4096
+            );
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if sock.write_all(chunk1.as_bytes()).is_err() {
+                return;
+            }
+            let _ = sock.flush();
+            st.lock().unwrap().首片已发 = true;
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let mut byte = [0u8; 1];
+            // 只认 Ok(0) 为真 EOF（FF09-2）：读错误（超时/RST）
+            // 不许冒充断开置位，否则窗口调整后会误判。
+            match sock.read(&mut byte) {
+                Ok(0) => {
+                    st.lock().unwrap().客户端已断开 = true;
+                }
+                Ok(_) => {
+                    // 客户端又发了字节（不该发生）：继续等一次 EOF
+                    if matches!(sock.read(&mut byte), Ok(0)) {
+                        st.lock().unwrap().客户端已断开 = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), state)
+    }
+
+    /// 快桩上游：完整 SSE 一次回完（正常完成回归用）。
+    fn 快桩上游(正文: String) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut tmp = [0u8; 8192];
+            let _ = sock.read(&mut tmp);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{正文}",
+                正文.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// 测试临时目录守卫（FF09-1）：目录名嵌进程号，靠建前清理
+    /// 只能清同进程残留、跨运行（旧 pid）的目录永远无人清、越
+    /// 积越多。守卫 Drop 时删目录；调用方照旧以 _hb/_base 之名
+    /// 持有到测试结束即可。
+    struct 临时目录(PathBuf);
+
+    impl Drop for 临时目录 {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn 临时节点(区分: &str) -> (Arc<Node>, 临时目录) {
+        let base =
+            std::env::temp_dir().join(format!("bl-qa277-test-{}-{}", 区分, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        (node, 临时目录(base))
+    }
+
+    fn 测试会话(
+        conn: bluelink_transport::Conn,
+        peer_id: &str,
+        peer_name: &str,
+        conv: &str,
+    ) -> Arc<PeerSession> {
+        Arc::new(PeerSession {
+            conn: Arc::new(conn),
+            peer: Device {
+                device_id: peer_id.to_string(),
+                name: peer_name.to_string(),
+                code: "000000".to_string(),
+                last_seen: 0,
+            },
+            conversation_id: conv.to_string(),
+            last_inbound_ms: AtomicU64::new(0),
+            peer_goodbye: AtomicBool::new(false),
+            peer_app_version: String::new(),
+            peer_relay_update: false,
+            peer_relay_update_v2: false,
+        })
+    }
+
+    /// 帧泵句柄组（FF09-3）：泵持 Arc<Node>/Arc<PeerSession> 自
+    /// 循环，句柄丢了就只能等运行时销毁才散场。守卫 Drop 时
+    /// abort 两条泵，生命周期归测试自己管。
+    struct 泵组(Vec<tokio::task::JoinHandle<()>>);
+
+    impl Drop for 泵组 {
+        fn drop(&mut self) {
+            for h in &self.0 {
+                h.abort();
+            }
+        }
+    }
+
+    /// 接线资源守卫：泵组与两个节点的临时目录打包持有到测试
+    /// 结束。目录守卫绝不能在接线函数返回时就 Drop——节点还
+    /// 在用，数据目录被当场删掉会让落盘统计等读回为空。
+    struct 接线守卫 {
+        _泵组: 泵组,
+        _目录: Vec<临时目录>,
+    }
+
+    /// 帧泵：把本端 conn 收到的帧喂给本节点分发（代行 recv_loop 的活）。
+    fn 启动泵(node: Arc<Node>, session: Arc<PeerSession>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            while let Ok(f) = session.conn.recv().await {
+                let _ = node.handle_frame(&session, f).await;
+            }
+        })
+    }
+
+    /// 双节点接线：请求方（无本机 AI 配置）↔ 宿主（带桩上游 + 转发许可）。
+    async fn 接线双节点(
+        宿主上游: String,
+        区分: &str,
+    ) -> (
+        Arc<Node>,
+        Arc<Node>,
+        Arc<PeerSession>,
+        Arc<PeerSession>,
+        接线守卫,
+    ) {
+        let (host, host_dir) = 临时节点(&format!("{区分}-host"));
+        host.set_ai_config(Some(bluelink_ai::AiConfig {
+            base_url: 宿主上游,
+            api_key: "k".into(),
+            model: "m".into(),
+            stream: true,
+            ..Default::default()
+        }))
+        .await;
+        host.storage.set_setting("ai_proxy_allow", "1").unwrap();
+        let (req, req_dir) = 临时节点(&format!("{区分}-req"));
+        let (conn_r, conn_h) = bluelink_transport::loopback_pair();
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let session_h = 测试会话(conn_h, "req-dev", "请求机", "conv-h");
+        *req.peer.lock().await = Some(session_r.clone());
+        *host.peer.lock().await = Some(session_h.clone());
+        let 泵1 = 启动泵(req.clone(), session_r.clone());
+        let 泵2 = 启动泵(host.clone(), session_h.clone());
+        let 守卫 = 接线守卫 {
+            _泵组: 泵组(vec![泵1, 泵2]),
+            _目录: vec![host_dir, req_dir],
+        };
+        (req, host, session_r, session_h, 守卫)
+    }
+
+    async fn 等条件<F: Fn() -> bool>(f: F, 描述: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !f() {
+            assert!(std::time::Instant::now() < deadline, "5 秒内未等到：{描述}");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// 核心链：请求方收到首片后触发取消——网关调用以 Cancelled 立即
+    /// 收尾、宿主侧上游连接被真关闭（桩读到 EOF）、两本注册表清干净。
+    #[tokio::test]
+    async fn 转发取消让宿主停生成() {
+        let (addr, stub) = 慢桩上游();
+        let (req, host, _sr, _sh, _守卫) = 接线双节点(addr, "取消").await;
+        let token = CancelToken::new();
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let d2 = deltas.clone();
+        let req2 = req.clone();
+        let token2 = token.clone();
+        let task = tokio::spawn(async move {
+            let msgs = vec![RichMessage::text("user", "讲个长故事")];
+            let mut cb = move |d: &str| {
+                d2.lock().unwrap().push(d.to_string());
+            };
+            req2.gateway_chat(&msgs, &AiCallOptions::default(), &mut cb, Some(token2))
+                .await
+        });
+        等条件(
+            || !deltas.lock().unwrap().is_empty(),
+            "请求方应先收到第一片增量",
+        )
+        .await;
+        token.cancel();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("取消后 5 秒内网关调用必须收尾")
+            .expect("任务不应 panic");
+        let err = match out {
+            Ok(_) => panic!("取消后应以错误收尾"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, ServiceError::Ai(bluelink_ai::AiError::Cancelled)),
+            "应为 Cancelled，实际：{err}"
+        );
+        // 宿主真停：桩在 5 秒内读到连接 EOF（上游生成被中止）
+        等条件(|| stub.lock().unwrap().客户端已断开, "宿主应关闭上游连接").await;
+        // 两本账清干净：请求方等待者、宿主取消注册表都不得残留
+        等条件(
+            || {
+                req.proxy_waiters
+                    .try_lock()
+                    .map(|m| m.is_empty())
+                    .unwrap_or(false)
+            },
+            "请求方等待者应摘除",
+        )
+        .await;
+        等条件(
+            || {
+                host.proxy_host_cancels
+                    .try_lock()
+                    .map(|m| m.is_empty())
+                    .unwrap_or(false)
+            },
+            "宿主取消注册表应摘除",
+        )
+        .await;
+    }
+
+    /// 断开结算：对端永不回应时，结算一到等待立即以「连接已断开」
+    /// 收尾——旧版此处无限期挂死。
+    #[tokio::test]
+    async fn 断开结算释放转发等待者() {
+        let (req, _base) = 临时节点("结算");
+        req.storage
+            .create_conversation(&Conversation {
+                id: "conv-r".to_string(),
+                kind: ConversationKind::Peer,
+                peer_device_id: Some("host-dev".to_string()),
+                title: "宿主机".to_string(),
+                draft: String::new(),
+                last_read_id: None,
+                created_at: 0,
+            })
+            .unwrap();
+        let (conn_r, _conn_h) = bluelink_transport::loopback_pair();
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        *req.peer.lock().await = Some(session_r.clone());
+        let req2 = req.clone();
+        let task = tokio::spawn(async move {
+            let msgs = vec![RichMessage::text("user", "在吗")];
+            let mut sink = |_: &str| {};
+            req2.gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+                .await
+        });
+        等条件(
+            || {
+                req.proxy_waiters
+                    .try_lock()
+                    .map(|m| m.len() == 1)
+                    .unwrap_or(false)
+            },
+            "等待者应已登记",
+        )
+        .await;
+        req.settle_transfers_on_disconnect(&session_r).await;
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("结算后 5 秒内等待必须收尾（不许挂死）")
+            .expect("任务不应 panic");
+        let err = match out {
+            Ok(_) => panic!("断开应以错误收尾"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("连接已断开"),
+            "错误应指明连接已断开，实际：{err}"
+        );
+        assert!(req.proxy_waiters.lock().await.is_empty());
+    }
+
+    /// 等待总超时兜底：宿主活着但永不回 Done 时，等待按给定时限
+    /// 收尾并摘除等待者（生产口径 600 秒，测试用 300 毫秒直调助手）。
+    #[tokio::test]
+    async fn 转发等待总超时兜底() {
+        let (req, _base) = 临时节点("超时");
+        let (conn_r, _conn_h) = bluelink_transport::loopback_pair();
+        let session = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<ProxyRecv>(64);
+        req.proxy_waiters
+            .lock()
+            .await
+            .insert("rid-timeout".to_string(), tx);
+        let started = std::time::Instant::now();
+        let out = req
+            .wait_proxy_reply(
+                &session,
+                "rid-timeout",
+                &mut rx,
+                None,
+                None,
+                std::time::Duration::from_millis(300),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        let err = out.expect_err("超时应以错误收尾");
+        assert!(
+            err.to_string().contains("超时"),
+            "错误应指明超时，实际：{err}"
+        );
+        assert!(elapsed >= std::time::Duration::from_millis(300));
+        assert!(elapsed < std::time::Duration::from_secs(5));
+        assert!(req.proxy_waiters.lock().await.is_empty());
+    }
+
+    /// 回归：正常转发一轮完整走完——正文、结束原因、宿主统计口径
+    /// 与 QA 277 之前一致。
+    #[tokio::test]
+    async fn 转发正常完成回归() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"世界\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let addr = 快桩上游(sse.to_string());
+        let (req, host, _sr, _sh, _守卫) = 接线双节点(addr, "回归").await;
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let out = req
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("正常转发应成功");
+        assert_eq!(out.text, "你好世界");
+        assert_eq!(out.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(out.tool_calls, None);
+        assert_eq!(host.proxy_today_stats().0, 1, "宿主统计应计 1 次");
+        assert!(req.proxy_waiters.lock().await.is_empty());
+        assert!(host.proxy_host_cancels.lock().await.is_empty());
     }
 }
