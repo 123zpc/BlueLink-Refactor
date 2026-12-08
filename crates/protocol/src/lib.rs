@@ -1528,4 +1528,121 @@ mod tests {
         let bytes = serde_json::to_vec(&plain_chunk).unwrap();
         assert!(!bytes.windows(11).any(|w| w == b"\"reasoning\""));
     }
+
+    /// QA 283：转发三帧（请求/分片/完成）载多字节文本与工具参数，
+    /// 编码字节流在每一个字节偏移切成两片喂 FrameDecoder，解出的
+    /// 帧必须与原帧逐字段一致、文本字段 U+FFFD 为 0；逐字节喂入
+    /// 与三帧连发逐偏移切分同样成立（切口可落在帧头/长度/CRC 区）。
+    #[test]
+    fn qa283_转发帧每字节偏移切分不乱码() {
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        let frames = vec![
+            Frame::Control(Control::AiProxyRequest {
+                request_id: "qa283-r".into(),
+                messages: vec![serde_json::json!({
+                    "role": "user",
+                    "content": "问题汉🙂🚀mix",
+                    "tool_calls": [{"id": "c0", "type": "function", "function": {"name": "echo", "arguments": 参数}}]
+                })],
+                model: None,
+                thinking: Some(true),
+                temperature: None,
+                max_tokens: None,
+                top_p: None,
+                tools: Some(serde_json::json!([{
+                    "type": "function",
+                    "function": {"name": "echo", "description": "回声汉🙂", "parameters": {"type": "object"}}
+                }])),
+                tool_choice: None,
+                params: Some(serde_json::json!({"seed": 7, "注记": "参数汉🚀"})),
+            }),
+            Frame::Control(Control::AiProxyChunk {
+                request_id: "qa283-r".into(),
+                delta: "正文汉🙂🚀长".into(),
+                reasoning: Some("思考🧠汉推导".into()),
+                response_id: Some("chatcmpl-qa283".into()),
+                model: Some("m-汉".into()),
+                system_fingerprint: Some("fp_🙂".into()),
+            }),
+            Frame::Control(Control::AiProxyDone {
+                request_id: "qa283-r".into(),
+                error: None,
+                thinking_applied: Some(true),
+                tool_calls: Some(serde_json::json!([{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "echo", "arguments": 参数}
+                }])),
+                finish_reason: Some("tool_calls".into()),
+                usage: None,
+                error_status: None,
+                error_body: None,
+                error_retry_after: None,
+                response_id: Some("chatcmpl-qa283".into()),
+                model: Some("m-汉".into()),
+                system_fingerprint: Some("fp_🙂".into()),
+            }),
+        ];
+        // 收集一帧里全部文本，统一验 U+FFFD 为 0
+        fn 帧文本(f: &Frame) -> String {
+            match f {
+                Frame::Control(c) => serde_json::to_string(c).unwrap_or_default(),
+                _ => String::new(),
+            }
+        }
+        let mut 切分数 = 0usize;
+        for frame in &frames {
+            let bytes = encode(frame).unwrap();
+            for cut in 0..=bytes.len() {
+                切分数 += 1;
+                let mut dec = FrameDecoder::new();
+                dec.push(&bytes[..cut]);
+                if cut < bytes.len() {
+                    assert!(
+                        dec.next_frame().is_none(),
+                        "切口 {cut} 不完整帧不应提前解出"
+                    );
+                }
+                dec.push(&bytes[cut..]);
+                let got = dec
+                    .next_frame()
+                    .unwrap_or_else(|| panic!("切口 {cut} 应解出完整帧"));
+                assert_eq!(&got, frame, "切口 {cut} 帧不一致");
+                assert!(
+                    !帧文本(&got).contains('\u{FFFD}'),
+                    "切口 {cut} 帧文本出现替换符"
+                );
+            }
+            // 逐字节喂入
+            let mut dec = FrameDecoder::new();
+            let mut got = None;
+            for b in &bytes {
+                dec.push(&[*b]);
+                if let Some(f) = dec.next_frame() {
+                    got = Some(f);
+                }
+            }
+            assert_eq!(got.as_ref(), Some(frame), "逐字节喂入帧不一致");
+        }
+        // 三帧连发：整条字节流逐偏移切两片，两片间不得丢帧/串帧
+        let mut stream: Vec<u8> = Vec::new();
+        for f in &frames {
+            stream.extend_from_slice(&encode(f).unwrap());
+        }
+        for cut in 0..=stream.len() {
+            切分数 += 1;
+            let mut dec = FrameDecoder::new();
+            dec.push(&stream[..cut]);
+            let mut got: Vec<Frame> = Vec::new();
+            while let Some(f) = dec.next_frame() {
+                got.push(f);
+            }
+            dec.push(&stream[cut..]);
+            while let Some(f) = dec.next_frame() {
+                got.push(f);
+            }
+            assert_eq!(got, frames, "连发切口 {cut} 帧序列不一致");
+        }
+        assert!(切分数 > 1000, "逐偏移切分应覆盖足够切口，实际 {切分数}");
+    }
 }

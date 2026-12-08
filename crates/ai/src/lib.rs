@@ -3249,6 +3249,278 @@ mod tests {
         assert_eq!(out, "一\u{FFFD}a");
     }
 
+    // ---- QA 283 编码/边界专项：多字节文本在任意字节切口不许出乱码 ----
+
+    /// QA 283 切分桩上游：收一次请求后，把响应正文在指定字节切口
+    /// 分两段写出（段间停 2ms，逼网络层按两片交付）。逐偏移循环
+    /// 调用即等价于「上游字节流在每一个字节偏移处被切成两片」。
+    fn qa283切分桩(正文: Vec<u8>, 内容类型: &str, 切口: usize) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctype = 内容类型.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let _ = sock.set_nodelay(true);
+            // 读全请求（头 + 按 content-length 的体），免得关连接时 RST 吞响应
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                正文.len()
+            );
+            if sock.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            if sock.write_all(&正文[..切口]).is_err() {
+                return;
+            }
+            let _ = sock.flush();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = sock.write_all(&正文[切口..]);
+            let _ = sock.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn qa283断言干净(s: &str, 场景: &str) {
+        assert!(
+            !s.contains('\u{FFFD}'),
+            "{场景} 出现替换符 U+FFFD：{s}"
+        );
+    }
+
+    /// QA 283 解码器层：五组文本（纯 3 字节汉字、纯 4 字节 emoji、
+    /// 混合、长思考文本、全角标点）在每一个字节偏移切成两片喂入，
+    /// 以及逐字节喂入，拼接必须逐字节等于原文、U+FFFD 计数为 0。
+    #[test]
+    fn qa283_解码器多文本每字节偏移切分() {
+        let texts: Vec<String> = vec![
+            "汉字三字节文本测试边界".to_string(),
+            "🙂🚀🧠✨🎉".to_string(),
+            "混合abc汉🙂123字🚀def".to_string(),
+            format!("长思考：{}完", "推导🙂汉字🚀abc；".repeat(24)),
+            "标点，。！？；：「」【】—…·".to_string(),
+        ];
+        let mut 切分数 = 0usize;
+        for text in &texts {
+            let bytes = text.as_bytes();
+            for cut in 0..=bytes.len() {
+                切分数 += 1;
+                let mut dec = Utf8StreamDecoder::new();
+                let mut out = dec.push(&bytes[..cut]);
+                out.push_str(&dec.push(&bytes[cut..]));
+                out.push_str(&dec.finish());
+                assert_eq!(&out, text, "切口 {cut} 解码不一致");
+                qa283断言干净(&out, "解码器两片切分");
+            }
+            // 逐字节喂入（每个偏移同时是切口的最坏切法）
+            let mut dec = Utf8StreamDecoder::new();
+            let mut out = String::new();
+            for b in bytes {
+                out.push_str(&dec.push(&[*b]));
+            }
+            out.push_str(&dec.finish());
+            assert_eq!(&out, text, "逐字节喂入解码不一致");
+            qa283断言干净(&out, "解码器逐字节");
+        }
+        assert!(切分数 > 400, "逐偏移切分应覆盖足够切口，实际 {切分数}");
+    }
+
+    /// QA 283 流式端到端：桩上游 SSE（正文/思考/工具参数同载多字节
+    /// 与转义）在每一个字节偏移切成两片交付，客户端经
+    /// chat_rich_stream_events 收到的正文、思考全文与拼装后的工具
+    /// 参数必须逐字节等于原文、U+FFFD 为 0。
+    #[test]
+    fn qa283_流式每字节偏移切分不乱码() {
+        let 正文 = "汉🙂a字";
+        let 思考 = "思考🧠汉长";
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        // 工具参数先在 SSE 分片层切一刀（切点落在多字节区间内侧的字符边界）
+        let 参数切口 = 参数
+            .char_indices()
+            .nth(11)
+            .map(|(i, _)| i)
+            .expect("参数应有足够字符");
+        let line = |delta: serde_json::Value, finish: serde_json::Value| {
+            serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]})
+        };
+        let mut sse = String::new();
+        for v in [
+            line(
+                serde_json::json!({"reasoning_content":思考,"content":正文,"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"echo","arguments":&参数[..参数切口]}}]}),
+                serde_json::Value::Null,
+            ),
+            line(
+                serde_json::json!({"tool_calls":[{"index":0,"function":{"arguments":&参数[参数切口..]}}]}),
+                serde_json::Value::Null,
+            ),
+            line(serde_json::json!({}), serde_json::json!("tool_calls")),
+        ] {
+            sse.push_str(&format!("data: {v}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let bytes = sse.into_bytes();
+        let msgs = vec![RichMessage::text("user", "回声")];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for cut in 0..=bytes.len() {
+            let addr = qa283切分桩(bytes.clone(), "text/event-stream", cut);
+            let client = 桩客户端(addr);
+            let out = rt
+                .block_on(client.chat_rich_stream_events(
+                    &msgs,
+                    &echo工具声明(),
+                    None,
+                    |_| {},
+                ))
+                .unwrap_or_else(|e| panic!("切口 {cut} 流式调用应成功：{e:?}"));
+            assert_eq!(out.text, 正文, "切口 {cut} 正文不一致");
+            assert_eq!(out.reasoning, 思考, "切口 {cut} 思考不一致");
+            let calls = out
+                .tool_calls
+                .unwrap_or_else(|| panic!("切口 {cut} 应拼装出工具调用"));
+            let got_args = calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("arguments 应为字符串");
+            assert_eq!(got_args, 参数, "切口 {cut} 工具参数不一致");
+            qa283断言干净(&out.text, "流式正文");
+            qa283断言干净(&out.reasoning, "流式思考");
+            qa283断言干净(got_args, "流式工具参数");
+        }
+    }
+
+    /// QA 283 非流式端到端：同一组文本走完整 JSON 响应，桩上游仍在
+    /// 每一个字节偏移切两片交付，解析结果逐字节一致、U+FFFD 为 0。
+    #[test]
+    fn qa283_非流式每字节偏移切分不乱码() {
+        let 正文 = "汉🙂a字🚀";
+        let 思考 = "思考🧠汉长推导";
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        let body = serde_json::json!({
+            "id": "chatcmpl-qa283",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": 正文,
+                    "reasoning_content": 思考,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "echo", "arguments": 参数}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string();
+        let bytes = body.into_bytes();
+        let msgs = vec![RichMessage::text("user", "回声")];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for cut in 0..=bytes.len() {
+            let addr = qa283切分桩(bytes.clone(), "application/json", cut);
+            let client = 桩客户端(addr);
+            let out = rt
+                .block_on(client.chat_rich_once_opts(&msgs, &echo工具声明(), None))
+                .unwrap_or_else(|e| panic!("切口 {cut} 非流式调用应成功：{e:?}"));
+            assert_eq!(out.text, 正文, "切口 {cut} 正文不一致");
+            assert_eq!(out.reasoning, 思考, "切口 {cut} 思考不一致");
+            let calls = out
+                .tool_calls
+                .unwrap_or_else(|| panic!("切口 {cut} 应带回工具调用"));
+            let got_args = calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("arguments 应为字符串");
+            assert_eq!(got_args, 参数, "切口 {cut} 工具参数不一致");
+            qa283断言干净(&out.text, "非流式正文");
+            qa283断言干净(&out.reasoning, "非流式思考");
+            qa283断言干净(got_args, "非流式工具参数");
+        }
+    }
+
+    /// QA 283 工具参数拼装：arguments 含多字节与 JSON 转义字符，
+    /// 在每一个字符边界切成两片喂 ToolCallAssembler，拼装结果与
+    /// 原文逐字节一致、U+FFFD 为 0（分片是 &str，只能落在字符边界；
+    /// 字节级切分由 qa283_流式每字节偏移切分不乱码 在其上游覆盖）。
+    #[test]
+    fn qa283_工具参数每字符边界拼装() {
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\",\"n\":3}";
+        let mut bounds: Vec<usize> = 参数.char_indices().map(|(i, _)| i).collect();
+        bounds.push(参数.len());
+        for cut in bounds {
+            let mut a = ToolCallAssembler::new();
+            a.push(&serde_json::json!({"index":0,"id":"call_1","type":"function","function":{"name":"echo","arguments":&参数[..cut]}}));
+            a.push(&serde_json::json!({"index":0,"function":{"arguments":&参数[cut..]}}));
+            let calls = a.finish().expect("应拼装出工具调用");
+            let got = calls[0]["function"]["arguments"]
+                .as_str()
+                .expect("arguments 应为字符串");
+            assert_eq!(got, 参数, "切口 {cut} 拼装不一致");
+            qa283断言干净(got, "工具参数拼装");
+        }
+    }
+
+    /// QA 283 DSML 边界：参数值含多字节与引号/反斜杠/换行的 DSML
+    /// 块混在多字节正文里，经 DsmlStreamFilter 在每一个字符边界
+    /// 切成两片喂入——提取出的参数值逐字等于原文、外发正文只剩
+    /// 前后文、U+FFFD 为 0。
+    #[test]
+    fn qa283_dsml流式每字符边界切分() {
+        let 值 = "汉🙂\"引\\径\n行";
+        let 块 = format!(
+            "<｜｜DSML｜｜tool_calls>\n<｜｜DSML｜｜invoke name=\"echo\">\n<｜｜DSML｜｜parameter name=\"text\" string=\"true\">{值}</｜｜DSML｜｜parameter>\n</｜｜DSML｜｜invoke>\n</｜｜DSML｜｜tool_calls>"
+        );
+        let full = format!("前🙂文{块}后🚀文");
+        let mut bounds: Vec<usize> = full.char_indices().map(|(i, _)| i).collect();
+        bounds.push(full.len());
+        for cut in bounds {
+            let mut f = DsmlStreamFilter::new();
+            let mut out = f.push(&full[..cut]);
+            out.push_str(&f.push(&full[cut..]));
+            let (rest, calls) = f.finish(false);
+            out.push_str(&rest);
+            assert_eq!(out, "前🙂文后🚀文", "切口 {cut} 外发正文不一致");
+            qa283断言干净(&out, "DSML 外发正文");
+            let calls = calls.unwrap_or_else(|| panic!("切口 {cut} 应提取出 DSML 调用"));
+            assert_eq!(calls[0]["function"]["name"], "echo");
+            let args: serde_json::Value = serde_json::from_str(
+                calls[0]["function"]["arguments"]
+                    .as_str()
+                    .expect("arguments 应为字符串"),
+            )
+            .expect("arguments 应为合法 JSON");
+            assert_eq!(args["text"], 值, "切口 {cut} DSML 参数值不一致");
+        }
+    }
+
     /// QA 277 慢桩状态：首片是否已发出、客户端连接是否已被其关闭。
     #[derive(Default)]
     struct 慢桩状态 {

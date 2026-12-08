@@ -2299,4 +2299,259 @@ mod tests {
             "空通道应回 502 而非 200 空流"
         );
     }
+
+    // ---- QA 283 编码/边界专项 ----
+
+    /// QA 283 请求侧：含多字节文本的请求体以 chunked 编码发送，
+    /// 整条 chunked 线缆字节流在每一个字节偏移切成两段写出（切口
+    /// 落在块大小行、CRLF、多字节字符中间都算），read_request_body
+    /// 解出的请求体必须逐字节等于原 payload；Content-Length 口径
+    /// 同样逐偏移切分验证（与 QA 282 的 A10 实现联动）。
+    #[tokio::test]
+    async fn qa283_chunked请求体每字节偏移切分() {
+        let payload: Vec<u8> =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"汉🙂🚀问\"}]}"
+                .as_bytes()
+                .to_vec();
+        // chunked 线缆：payload 本身再分两块（切点取 payload 中段）
+        let mid = payload.len() / 2;
+        let mut wire: Vec<u8> = Vec::new();
+        wire.extend_from_slice(format!("{:x}\r\n", mid).as_bytes());
+        wire.extend_from_slice(&payload[..mid]);
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(format!("{:x}\r\n", payload.len() - mid).as_bytes());
+        wire.extend_from_slice(&payload[mid..]);
+        wire.extend_from_slice(b"\r\n0\r\n\r\n");
+        for cut in 0..=wire.len() {
+            let (mut client, mut server) = 套接字对().await;
+            let (first, second) = (wire[..cut].to_vec(), wire[cut..].to_vec());
+            let writer = tokio::spawn(async move {
+                client.write_all(&first).await.unwrap();
+                client.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                client.write_all(&second).await.unwrap();
+                client.flush().await.unwrap();
+            });
+            let body = match read_request_body(&mut server, Vec::new(), 0, true).await {
+                BodyRead::Ok(b) => b,
+                _ => panic!("切口 {cut} chunked 体应完整解出"),
+            };
+            assert_eq!(body, payload, "切口 {cut} chunked 请求体不一致");
+            assert!(
+                !String::from_utf8(body).unwrap().contains('\u{FFFD}'),
+                "切口 {cut} 请求体出现替换符"
+            );
+            let _ = writer.await;
+        }
+        // Content-Length 口径：payload 逐偏移两段写出、reader 补读拼齐
+        for cut in 0..=payload.len() {
+            let (mut client, mut server) = 套接字对().await;
+            let (first, second) = (payload[..cut].to_vec(), payload[cut..].to_vec());
+            let writer = tokio::spawn(async move {
+                client.write_all(&first).await.unwrap();
+                client.flush().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                client.write_all(&second).await.unwrap();
+                client.flush().await.unwrap();
+            });
+            let body = match read_request_body(&mut server, Vec::new(), payload.len(), false)
+                .await
+            {
+                BodyRead::Ok(b) => b,
+                _ => panic!("切口 {cut} Content-Length 体应完整读出"),
+            };
+            assert_eq!(body, payload, "切口 {cut} Content-Length 请求体不一致");
+            let _ = writer.await;
+        }
+    }
+
+    /// QA 283 通用桩上游：收一次请求后按给定正文/类型回一次。
+    fn qa283桩上游(正文: String, 内容类型: &str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctype = 内容类型.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{正文}",
+                正文.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    async fn qa283读全部(client: &mut TcpStream) -> Vec<u8> {
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完响应"),
+            }
+        }
+        got
+    }
+
+    /// QA 283 本地 API 流式出口端到端：上游 SSE 的正文/思考/工具
+    /// 参数全载多字节与转义，客户端从网关 SSE 出口拼出的正文、
+    /// 思考与工具参数必须逐字节等于原文、整段响应 U+FFFD 为 0
+    /// （响应字节先过严格 UTF-8 校验，lossy 读法不许掩盖乱码）。
+    #[tokio::test]
+    async fn qa283_流式出口多字节不乱码() {
+        let 正文 = "正文汉🙂🚀答";
+        let 思考 = "思考🧠汉推导";
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        let 参数切 = 参数
+            .char_indices()
+            .nth(9)
+            .map(|(i, _)| i)
+            .unwrap();
+        let line = |delta: serde_json::Value, finish: serde_json::Value| {
+            serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]})
+        };
+        let mut sse = String::new();
+        for v in [
+            line(
+                serde_json::json!({"reasoning_content":思考,"content":正文,"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"echo","arguments":&参数[..参数切]}}]}),
+                serde_json::Value::Null,
+            ),
+            line(
+                serde_json::json!({"tool_calls":[{"index":0,"function":{"arguments":&参数[参数切..]}}]}),
+                serde_json::Value::Null,
+            ),
+            line(serde_json::json!({}), serde_json::json!("tool_calls")),
+        ] {
+            sse.push_str(&format!("data: {v}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        let node = 桩节点(qa283桩上游(sse, "text/event-stream"), true, "qa283流式出口").await;
+        let (mut client, mut server) = 套接字对().await;
+        let body: Vec<u8> =
+            r#"{"stream":true,"messages":[{"role":"user","content":"查汉🙂"}]}"#
+                .as_bytes()
+                .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        let got = qa283读全部(&mut client).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("处理应收尾");
+        let resp = String::from_utf8(got).expect("网关出口响应必须是合法 UTF-8");
+        assert!(!resp.contains('\u{FFFD}'), "流式出口出现替换符：{resp}");
+        // 逐个 SSE 分片拼装对账
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut args = String::new();
+        for raw in resp.split("\r\n") {
+            let Some(data) = raw.strip_prefix("data: ") else {
+                continue;
+            };
+            let data = data.trim();
+            if data == "[DONE]" {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(data)
+                .unwrap_or_else(|_| panic!("出口分片应为合法 JSON：{data}"));
+            let delta = &v["choices"][0]["delta"];
+            if let Some(c) = delta["content"].as_str() {
+                text.push_str(c);
+            }
+            if let Some(r) = delta["reasoning_content"].as_str() {
+                reasoning.push_str(r);
+            }
+            if let Some(arr) = delta["tool_calls"].as_array() {
+                for f in arr {
+                    if let Some(a) = f["function"]["arguments"].as_str() {
+                        args.push_str(a);
+                    }
+                }
+            }
+        }
+        assert_eq!(text, 正文, "流式出口正文不一致");
+        assert_eq!(reasoning, 思考, "流式出口思考不一致");
+        assert_eq!(args, 参数, "流式出口工具参数不一致");
+    }
+
+    /// QA 283 本地 API 非流式出口端到端：完整 JSON 响应里的正文/
+    /// 思考/工具参数逐字节等于上游原文、响应 U+FFFD 为 0。
+    #[tokio::test]
+    async fn qa283_非流式出口多字节不乱码() {
+        let 正文 = "正文汉🙂🚀答";
+        let 思考 = "思考🧠汉推导";
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        let body_json = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": 正文,
+                    "reasoning_content": 思考,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "echo", "arguments": 参数}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string();
+        let node = 桩节点(qa283桩上游(body_json, "application/json"), false, "qa283非流式出口").await;
+        let (mut client, mut server) = 套接字对().await;
+        let body: Vec<u8> = r#"{"messages":[{"role":"user","content":"查汉🙂"}]}"#
+            .as_bytes()
+            .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        let got = qa283读全部(&mut client).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("处理应收尾");
+        let resp = String::from_utf8(got).expect("网关出口响应必须是合法 UTF-8");
+        assert!(!resp.contains('\u{FFFD}'), "非流式出口出现替换符：{resp}");
+        let pos = resp.find("\r\n\r\n").expect("应有响应头分隔");
+        let v: serde_json::Value =
+            serde_json::from_str(&resp[pos + 4..]).expect("出口正文应为合法 JSON");
+        assert_eq!(v["choices"][0]["message"]["content"], 正文);
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], 思考);
+        assert_eq!(
+            v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            参数
+        );
+    }
 }

@@ -11537,4 +11537,207 @@ mod qa280_usage_tests {
             other => panic!("应为 UpstreamRaw 重建，实际：{other}"),
         }
     }
+
+    // ---- QA 283 编码/边界专项：蓝牙转发环回多字节 ----
+
+    /// QA 283 切片连接对：两条 Conn 之间加一对中间泵，字节流按
+    /// 固定大小切片逐片转发（模拟协议切片按字节切分、切口落在
+    /// 多字节字符中间），返回请求方与宿主方 Conn。
+    fn qa283切片连接对(
+        切片: usize,
+    ) -> (
+        bluelink_transport::Conn,
+        bluelink_transport::Conn,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a_io, x1) = tokio::io::duplex(256 * 1024);
+        let (b_io, x2) = tokio::io::duplex(256 * 1024);
+        tokio::spawn(async move {
+            let (mut r1, mut w1) = tokio::io::split(x1);
+            let (mut r2, mut w2) = tokio::io::split(x2);
+            let p1 = async move {
+                let mut buf = vec![0u8; 切片];
+                loop {
+                    let n = r1.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 || w2.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    let _ = w2.flush().await;
+                }
+            };
+            let p2 = async move {
+                let mut buf = vec![0u8; 切片];
+                loop {
+                    let n = r2.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 || w1.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                    let _ = w1.flush().await;
+                }
+            };
+            tokio::join!(p1, p2);
+        });
+        (
+            bluelink_transport::Conn::new(a_io, "qa283-a".into()),
+            bluelink_transport::Conn::new(b_io, "qa283-b".into()),
+        )
+    }
+
+    /// QA 283 转发环回共用断言：组装一对已接线的双节点（宿主带
+    /// 桩上游 SSE、请求方无本机配置强制走转发），跑一次网关事件
+    /// 调用，逐项对账正文/思考/工具参数并验 U+FFFD 为 0。
+    async fn qa283跑转发环回(
+        sse: String,
+        区分: &str,
+        切片: Option<usize>,
+        期望正文: String,
+        期望思考: &str,
+        期望参数: &str,
+    ) {
+        let addr = 桩上游(sse, "text/event-stream");
+        let (host, host_dir) = 桩节点(addr, true, &format!("{区分}-host")).await;
+        host.storage.set_setting("ai_proxy_allow", "1").unwrap();
+        let (req, req_dir) = 桩节点(String::new(), true, &format!("{区分}-req")).await;
+        req.set_ai_config(None).await;
+        let (conn_r, conn_h) = match 切片 {
+            Some(n) => qa283切片连接对(n),
+            None => bluelink_transport::loopback_pair(),
+        };
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let session_h = 测试会话(conn_h, "req-dev", "请求机", "conv-h");
+        *req.peer.lock().await = Some(session_r.clone());
+        *host.peer.lock().await = Some(session_h.clone());
+        let 泵1 = {
+            let (n, s) = (req.clone(), session_r.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let 泵2 = {
+            let (n, s) = (host.clone(), session_h.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let _守卫 = 接线守卫 {
+            _泵组: vec![泵1, 泵2],
+            _目录: vec![host_dir, req_dir],
+        };
+        let msgs = vec![RichMessage::text("user", "问题汉🙂🚀请查")];
+        let mut events: Vec<AiStreamEvent> = Vec::new();
+        let mut sink = |ev: AiStreamEvent| events.push(ev);
+        let out = req
+            .gateway_chat_events(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("QA 283 转发调用应成功");
+        assert_eq!(out.text, 期望正文, "转发正文不一致");
+        assert_eq!(out.reasoning, 期望思考, "转发思考不一致");
+        let calls = out.tool_calls.expect("转发应带回工具调用");
+        let got_args = calls[0]["function"]["arguments"]
+            .as_str()
+            .expect("arguments 应为字符串");
+        assert_eq!(got_args, 期望参数, "转发工具参数不一致");
+        // 事件侧拼接同样逐字一致
+        let ev_text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AiStreamEvent::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        let ev_reasoning: String = events
+            .iter()
+            .filter_map(|e| match e {
+                AiStreamEvent::Reasoning(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ev_text, 期望正文, "转发事件正文不一致");
+        assert_eq!(ev_reasoning, 期望思考, "转发事件思考不一致");
+        for s in [&out.text, &out.reasoning, got_args, &ev_text, &ev_reasoning] {
+            assert!(!s.contains('\u{FFFD}'), "转发路径出现替换符 U+FFFD：{s}");
+        }
+    }
+
+    fn qa283转发sse(正文: &str, 思考: &str, 参数: &str) -> String {
+        // 正文/思考各拆两片 SSE 增量、工具参数拆两片分片，逼拼装层跨片工作
+        let 正文切 = 正文
+            .char_indices()
+            .nth(2)
+            .map(|(i, _)| i)
+            .unwrap_or(正文.len());
+        let 思考切 = 思考
+            .char_indices()
+            .nth(2)
+            .map(|(i, _)| i)
+            .unwrap_or(思考.len());
+        let 参数切 = 参数
+            .char_indices()
+            .nth(9)
+            .map(|(i, _)| i)
+            .unwrap_or(参数.len());
+        let line = |delta: serde_json::Value, finish: serde_json::Value| {
+            serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]})
+        };
+        let mut sse = String::new();
+        for v in [
+            line(
+                serde_json::json!({"reasoning_content":&思考[..思考切]}),
+                serde_json::Value::Null,
+            ),
+            line(
+                serde_json::json!({"reasoning_content":&思考[思考切..],"content":&正文[..正文切],"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"echo","arguments":&参数[..参数切]}}]}),
+                serde_json::Value::Null,
+            ),
+            line(
+                serde_json::json!({"content":&正文[正文切..],"tool_calls":[{"index":0,"function":{"arguments":&参数[参数切..]}}]}),
+                serde_json::Value::Null,
+            ),
+            line(serde_json::json!({}), serde_json::json!("tool_calls")),
+        ] {
+            sse.push_str(&format!("data: {v}\n\n"));
+        }
+        sse.push_str("data: [DONE]\n\n");
+        sse
+    }
+
+    /// QA 283 转发环回（直通环回）：多字节正文/思考/工具参数经
+    /// AiProxyChunk 与 AiProxyDone 两帧往返，接收侧出口逐字节
+    /// 一致、U+FFFD 为 0。
+    #[tokio::test]
+    async fn qa283_转发环回多字节不乱码() {
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        qa283跑转发环回(
+            qa283转发sse("正文汉🙂🚀mix答", "思考🧠汉长推导", 参数),
+            "qa283fwd",
+            None,
+            "正文汉🙂🚀mix答".to_string(),
+            "思考🧠汉长推导",
+            参数,
+        )
+        .await;
+    }
+
+    /// QA 283 转发环回（512 字节切片变体）：连接字节流被中间泵
+    /// 按 512 字节切片逐片转发（长正文使 AiProxyChunk 帧 >512
+    /// 字节、切口落在多字节字符中间），结果仍逐字节一致、
+    /// U+FFFD 为 0。
+    #[tokio::test]
+    async fn qa283_转发环回512切片多字节不乱码() {
+        let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
+        let 正文 = "长正文汉🙂🚀段".repeat(60);
+        qa283跑转发环回(
+            qa283转发sse(&正文, "思考🧠汉长推导", 参数),
+            "qa283fwd512",
+            Some(512),
+            正文,
+            "思考🧠汉长推导",
+            参数,
+        )
+        .await;
+    }
 }

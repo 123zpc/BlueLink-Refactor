@@ -339,6 +339,82 @@ mod tests {
         assert_eq!(a.recv().await.unwrap(), Frame::Control(Control::Ping));
     }
 
+    /// QA 283：多字节转发帧经中间泵按固定小切片（512 / 64 / 7 字节，
+    /// 切口必然大量落在多字节字符中间）逐片转发，接收端 Conn 解出
+    /// 的帧必须与原帧逐字段一致、文本 U+FFFD 为 0。正文长 >3×512
+    /// 字节，保证 512 切片也产生多个切口。
+    #[tokio::test]
+    async fn qa283_切片转发多字节帧不乱码() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for slice in [512usize, 64, 7] {
+            let (a_io, x1) = tokio::io::duplex(64 * 1024);
+            let (b_io, x2) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(async move {
+                let (mut r1, mut w1) = tokio::io::split(x1);
+                let (mut r2, mut w2) = tokio::io::split(x2);
+                let p1 = async move {
+                    let mut buf = vec![0u8; slice];
+                    loop {
+                        let n = r1.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 || w2.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        let _ = w2.flush().await;
+                    }
+                };
+                let p2 = async move {
+                    let mut buf = vec![0u8; slice];
+                    loop {
+                        let n = r2.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 || w1.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                        let _ = w1.flush().await;
+                    }
+                };
+                tokio::join!(p1, p2);
+            });
+            let a = Conn::new(a_io, "qa283-a".into());
+            let b = Conn::new(b_io, "qa283-b".into());
+            let delta = "正文汉🙂🚀长".repeat(120);
+            let frame = Frame::Control(Control::AiProxyChunk {
+                request_id: "qa283-r".into(),
+                delta: delta.clone(),
+                reasoning: Some("思考🧠汉推导".repeat(50)),
+                response_id: Some("chatcmpl-qa283".into()),
+                model: Some("m-汉".into()),
+                system_fingerprint: None,
+            });
+            a.send(&frame).await.unwrap();
+            let got = b.recv().await.unwrap();
+            assert_eq!(got, frame, "切片 {slice} 转发后帧不一致");
+            if let Frame::Control(Control::AiProxyChunk {
+                delta: d,
+                reasoning: r,
+                ..
+            }) = &got
+            {
+                assert_eq!(d, &delta);
+                assert!(!d.contains('\u{FFFD}'), "切片 {slice} 正文出现替换符");
+                assert!(
+                    !r.as_deref().unwrap_or("").contains('\u{FFFD}'),
+                    "切片 {slice} 思考出现替换符"
+                );
+            } else {
+                panic!("应收到 AiProxyChunk 帧");
+            }
+            // 反方向同切片口径再走一帧聊天文本
+            let back = Frame::Control(Control::ChatText {
+                msg_id: "qa283-m".into(),
+                text: "回执汉🙂🚀".repeat(80),
+                reply_to: None,
+                ts: 7,
+            });
+            b.send(&back).await.unwrap();
+            assert_eq!(a.recv().await.unwrap(), back, "切片 {slice} 反向帧不一致");
+        }
+    }
+
     #[tokio::test]
     async fn tcp连接互发帧() {
         let listener = listen_tcp("127.0.0.1:0").await.unwrap();
