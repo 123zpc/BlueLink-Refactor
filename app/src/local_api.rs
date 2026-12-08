@@ -191,6 +191,9 @@ async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
 /// （[{type:"text",text:"…"},…]，TRAE 等编程工具发的是后者）。
 /// 数组时拼接全部 text 段，非文本段（图片等）跳过；v2.6.1 前只认纯字符串，
 /// 数组内容被解析成空字符串、空消息发到上游被 422 拒（真机实证）。
+/// QA 280 起本地 API 不再按字符数编用量（此前的唯一生产调用点），
+/// 本函数仅余单测守护解析口径，网关侧消息规范化在 ai 层。
+#[allow(dead_code)]
 fn message_content_text(content: Option<&serde_json::Value>) -> String {
     match content {
         Some(serde_json::Value::String(s)) => s.clone(),
@@ -269,18 +272,18 @@ fn final_finish_reason(upstream: Option<&str>, tool_calls: Option<&serde_json::V
 
 /// 组装非流式响应体（纯函数，供单测断言）：有工具调用时按 OpenAI 规范
 /// 在 message 里回写结构化 tool_calls；纯聊天时输出与旧版逐字段一致。
+/// usage 只回上游真实值（QA 280）：上游没给时整个字段省略——旧版
+/// 拿字符数现编（几个字算几个 token），调用方用量显示全错，不许再编。
 fn completion_body(
     model: &str,
     created: u64,
     outcome: &bluelink_services::AiOutcome,
-    prompt_chars: usize,
 ) -> serde_json::Value {
-    let completion_chars = outcome.text.chars().count();
     let mut message = serde_json::json!({"role": "assistant", "content": outcome.text});
     if let Some(tc) = &outcome.tool_calls {
         message["tool_calls"] = tc.clone();
     }
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "id": "chatcmpl-bluelink",
         "object": "chat.completion",
         "created": created,
@@ -289,13 +292,12 @@ fn completion_body(
             "index": 0,
             "message": message,
             "finish_reason": final_finish_reason(outcome.finish_reason.as_deref(), outcome.tool_calls.as_ref())
-        }],
-        "usage": {
-            "prompt_tokens": prompt_chars,
-            "completion_tokens": completion_chars,
-            "total_tokens": prompt_chars + completion_chars
-        }
-    })
+        }]
+    });
+    if let Some(u) = &outcome.usage {
+        body["usage"] = u.to_json();
+    }
+    body
 }
 
 /// 把拼好的 tool_calls 数组转成流式 delta 形态（纯函数）：OpenAI 流式
@@ -327,6 +329,9 @@ enum StreamItem {
     Done {
         tool_calls: Option<serde_json::Value>,
         finish_reason: Option<String>,
+        /// 上游真实用量（QA 280）：出口按客户端 include_usage 决定
+        /// 是否补发用量分片；没拿到真值时恒 None、不补发。
+        usage: Option<bluelink_ai::AiUsage>,
     },
     Failed(String),
 }
@@ -382,10 +387,6 @@ async fn chat_completions(
     let created = secs_now();
 
     if !stream {
-        let prompt_chars: usize = msgs
-            .iter()
-            .map(|m| message_content_text(m.content.as_ref()).chars().count())
-            .sum();
         let mut sink = |_: &str| {};
         // 断开哨兵（QA 277）：等待上游期间与「客户端是否还在」赛跑。
         // harness 点停止就是断开连接——没有哨兵时网关要等上游整段
@@ -399,12 +400,8 @@ async fn chat_completions(
             r = &mut call => {
                 return match r {
                     Ok(outcome) => {
-                        respond_json(
-                            sock,
-                            200,
-                            &completion_body(&model, created, &outcome, prompt_chars),
-                        )
-                        .await
+                        respond_json(sock, 200, &completion_body(&model, created, &outcome))
+                            .await
                     }
                     Err(e) => respond_error(sock, 502, &e.to_string()).await,
                 };
@@ -436,6 +433,7 @@ async fn chat_completions(
                 let _ = tx.send(StreamItem::Done {
                     tool_calls: outcome.tool_calls,
                     finish_reason: outcome.finish_reason,
+                    usage: outcome.usage,
                 });
             }
             Err(e) => {
@@ -443,7 +441,14 @@ async fn chat_completions(
             }
         }
     });
-    let result = write_stream_response(sock, &mut rx, &model, created).await;
+    // 客户端是否要求流式用量（QA 280）：OpenAI 规范是请求带
+    // stream_options.include_usage 才在收尾补发用量分片；没要求
+    // 就不发（网关内部仍向上游拿真值，只是不往外发）。
+    let want_usage = v
+        .pointer("/stream_options/include_usage")
+        .and_then(|u| u.as_bool())
+        .unwrap_or(false);
+    let result = write_stream_response(sock, &mut rx, &model, created, want_usage).await;
     // 无论正常收尾还是写失败：协作取消 + 优雅期收尾（见
     // 收尾生产任务）——绝不许它在客户端离开后把上游生成读完。
     收尾生产任务(&mut producer, &mut rx, &cancel).await;
@@ -597,6 +602,7 @@ async fn write_stream_response(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
     model: &str,
     created: u64,
+    want_usage: bool,
 ) -> std::io::Result<()> {
     // 先探第一条：若立刻失败且还没发响应头，改回明确的 502 错误 JSON
     let mut 上次探测 = std::time::Instant::now();
@@ -612,7 +618,11 @@ async fn write_stream_response(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
     )
     .await?;
-    let mut done: Option<(Option<serde_json::Value>, Option<String>)> = None;
+    let mut done: Option<(
+        Option<serde_json::Value>,
+        Option<String>,
+        Option<bluelink_ai::AiUsage>,
+    )> = None;
     loop {
         match item {
             Some(StreamItem::Delta(delta)) => {
@@ -628,8 +638,9 @@ async fn write_stream_response(
             Some(StreamItem::Done {
                 tool_calls,
                 finish_reason,
+                usage,
             }) => {
-                done = Some((tool_calls, finish_reason));
+                done = Some((tool_calls, finish_reason, usage));
                 break;
             }
             // 中途失败：直接收尾断开，好过让客户端假死等超时
@@ -644,7 +655,7 @@ async fn write_stream_response(
         };
     }
     // 工具调用整段随收尾发出（带 index 的 delta 分片），再发真实结束原因
-    let (tool_calls, upstream_finish) = done.unwrap_or((None, None));
+    let (tool_calls, upstream_finish, usage) = done.unwrap_or((None, None, None));
     if let Some(tc) = &tool_calls {
         let chunk = serde_json::json!({
             "id": "chatcmpl-bluelink",
@@ -663,6 +674,22 @@ async fn write_stream_response(
         "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish_reason(upstream_finish.as_deref(), tool_calls.as_ref())}]
     });
     write_sse(sock, &fin.to_string()).await?;
+    // 用量分片（QA 280）：客户端要求了 include_usage 且真值在手时，
+    // 按 OpenAI 规范在结束分片之后、[DONE] 之前补一个 choices 为空、
+    // 只带 usage 的分片；没要求或没真值都不发（不编数）。
+    if want_usage {
+        if let Some(u) = &usage {
+            let uchunk = serde_json::json!({
+                "id": "chatcmpl-bluelink",
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": model,
+                "choices": [],
+                "usage": u.to_json()
+            });
+            write_sse(sock, &uchunk.to_string()).await?;
+        }
+    }
     write_sse(sock, "[DONE]").await?;
     sock.write_all(b"0\r\n\r\n").await?;
     sock.flush().await
@@ -740,6 +767,7 @@ mod tests {
             thinking_applied: None,
             tool_calls,
             finish_reason: finish_reason.map(|s| s.to_string()),
+            usage: None,
         }
     }
 
@@ -750,26 +778,43 @@ mod tests {
             "function": {"name": "echo", "arguments": "{\"text\":\"hi\"}"}
         }]);
         let out = 样本结果("", Some(calls.clone()), Some("tool_calls"));
-        let body = completion_body("m", 1, &out, 4);
+        let body = completion_body("m", 1, &out);
         let choice = &body["choices"][0];
         assert_eq!(choice["message"]["tool_calls"], calls);
         assert_eq!(choice["message"]["content"], "");
         assert_eq!(choice["finish_reason"], "tool_calls");
         // 上游没给结束原因时，有工具调用也兜底为 tool_calls（不许写 stop）
         let out = 样本结果("", Some(calls), None);
-        let body = completion_body("m", 1, &out, 4);
+        let body = completion_body("m", 1, &out);
         assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
     }
 
     #[test]
     fn 非流式纯聊天出口与旧版一致() {
         let out = 样本结果("你好", None, None);
-        let body = completion_body("m", 1, &out, 2);
+        let body = completion_body("m", 1, &out);
         let choice = &body["choices"][0];
         assert_eq!(choice["message"]["content"], "你好");
         assert!(choice["message"].get("tool_calls").is_none());
         assert_eq!(choice["finish_reason"], "stop");
-        assert_eq!(body["usage"]["total_tokens"], 4);
+        // 没拿到上游真值时 usage 整个省略（QA 280）：旧版在此按
+        // 字符数现编 total=4，正是 harness 用量显示全错的根源
+        assert!(body.get("usage").is_none());
+    }
+
+    /// QA 280：非流式出口的 usage 必须是上游真值逐项原样，不是字符数。
+    #[test]
+    fn 非流式出口回上游真实用量() {
+        let mut out = 样本结果("你好世界", None, Some("stop"));
+        out.usage = Some(bluelink_ai::AiUsage {
+            prompt_tokens: 123,
+            completion_tokens: 45,
+            total_tokens: 168,
+        });
+        let body = completion_body("m", 1, &out);
+        assert_eq!(body["usage"]["prompt_tokens"], 123);
+        assert_eq!(body["usage"]["completion_tokens"], 45);
+        assert_eq!(body["usage"]["total_tokens"], 168);
     }
 
     #[test]
@@ -1210,5 +1255,122 @@ mod tests {
             "收尾应在优雅期内完成"
         );
         assert!(rx.try_recv().is_err(), "收尾后通道必须排空，不留积压");
+    }
+
+    /// QA 280 用量桩：读全请求后回带已知 usage 的固定 SSE
+    /// （内容分片 + 结束分片 + choices 为空的 usage 分片）。
+    fn 用量桩上游() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":432,\"completion_tokens\":21,\"total_tokens\":453}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse}",
+                sse.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// 跑一轮流式请求并收全响应原文（连接关闭即收完）。
+    async fn 跑流式请求(请求体: &str, 区分: &str) -> String {
+        let node = 桩节点(用量桩上游(), true, 区分).await;
+        let (mut client, mut server) = 套接字对().await;
+        let body: Vec<u8> = 请求体.as_bytes().to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完流式响应"),
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("处理应收尾")
+            .expect("任务不应 panic");
+        String::from_utf8_lossy(&got).to_string()
+    }
+
+    /// QA 280：客户端带 include_usage 时，收尾必须补发 choices
+    /// 为空、带真实 usage 的分片，且排在收尾 finish 分片之后、
+    /// [DONE] 之前，数值逐项与上游一致（harness 的用量显示就
+    /// 读这一片）。
+    #[tokio::test]
+    async fn 流式带include_usage补发真实用量分片() {
+        let resp = 跑流式请求(
+            r#"{"stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"在吗"}]}"#,
+            "用量开",
+        )
+        .await;
+        let upos = resp.find("\"usage\"").expect("应补发用量分片");
+        let dpos = resp.find("[DONE]").expect("应有 [DONE]");
+        let fpos = resp
+            .find("\"finish_reason\":\"stop\"")
+            .expect("应有收尾 finish 分片");
+        assert!(fpos < upos, "用量分片必须在收尾 finish 分片之后");
+        assert!(upos < dpos, "用量分片必须在 [DONE] 之前");
+        assert!(resp.contains("\"choices\":[]"), "用量分片 choices 应为空");
+        assert!(resp.contains("\"prompt_tokens\":432"));
+        assert!(resp.contains("\"completion_tokens\":21"));
+        assert!(resp.contains("\"total_tokens\":453"));
+    }
+
+    /// QA 280：客户端没要求 include_usage 时不许补发用量分片
+    /// （OpenAI 规范口径；网关内部照常向上游拿真值，只是不外发）。
+    #[tokio::test]
+    async fn 流式未要求include_usage不发用量分片() {
+        let resp = 跑流式请求(
+            r#"{"stream":true,"messages":[{"role":"user","content":"在吗"}]}"#,
+            "用量关",
+        )
+        .await;
+        assert!(resp.contains("[DONE]"));
+        assert!(!resp.contains("\"usage\""), "未要求时不应出现 usage");
     }
 }

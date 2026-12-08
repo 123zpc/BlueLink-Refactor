@@ -5840,7 +5840,7 @@ $("author-email").addEventListener("dblclick", async (e) => {
 // ② 设置页「项目」地址：点开走系统浏览器（后端 open_url 只放行 http/https）
 $("project-link").addEventListener("click", async (e) => {
   e.preventDefault();
-  try { await invoke("open_external_url", { url: "https://github.com/123zpc/BlueLink" }); }
+  try { await invoke("open_external_url", { url: "https://github.com/123zpc/BlueLink-Refactor" }); }
   catch (err) { showToast("打开失败：" + err); }
 });
 

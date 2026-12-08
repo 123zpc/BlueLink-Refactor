@@ -1653,6 +1653,9 @@ enum ProxyRecv {
         tool_calls: Option<serde_json::Value>,
         /// 上游真实结束原因（QA 276）：同上。
         finish_reason: Option<String>,
+        /// 上游真实用量（QA 280）：宿主随 Done 回传的 usage JSON，
+        /// 在此解析成结构化值；旧版宿主无此字段，恒 None。
+        usage: Option<bluelink_ai::AiUsage>,
     },
 }
 
@@ -1734,6 +1737,9 @@ pub struct AiOutcome {
     /// 上游真实结束原因（QA 276）：同上，其余路径为 None，
     /// 出口侧按无工具调用兜底为 "stop"（与旧版写死口径一致）。
     pub finish_reason: Option<String>,
+    /// 上游真实用量（QA 280）：直连与转发路径都透传；上游没给
+    /// （含旧版宿主）时为 None，出口宁可不回用量也不编数。
+    pub usage: Option<bluelink_ai::AiUsage>,
 }
 
 /// AI 请求级选项的服务层别名（与 ai 层同构，直接透传）。
@@ -3343,6 +3349,7 @@ impl Node {
                 thinking_applied,
                 tool_calls,
                 finish_reason,
+                usage,
             }) => {
                 self.handle_ai_proxy_frame(Control::AiProxyDone {
                     request_id,
@@ -3350,6 +3357,7 @@ impl Node {
                     thinking_applied,
                     tool_calls,
                     finish_reason,
+                    usage,
                 })
                 .await;
             }
@@ -8175,7 +8183,7 @@ impl Node {
                 let applied_of = |applied: bool| opts.thinking.map(|_| applied);
                 if cfg.stream {
                     let mut cb = on_delta;
-                    let (full, applied) = client
+                    let (full, applied, usage) = client
                         .chat_stream_opts(msgs, opts, cancel.as_ref(), |d| {
                             if let Some(f) = cb.as_deref_mut() {
                                 f(d);
@@ -8196,9 +8204,10 @@ impl Node {
                         thinking_applied: applied_of(applied),
                         tool_calls: None,
                         finish_reason: None,
+                        usage,
                     });
                 }
-                let (full, applied) = client
+                let (full, applied, usage) = client
                     .chat_once_opts(msgs, opts, cancel.as_ref())
                     .await
                     .map_err(|e| {
@@ -8218,6 +8227,7 @@ impl Node {
                     thinking_applied: applied_of(applied),
                     tool_calls: None,
                     finish_reason: None,
+                    usage,
                 });
             }
             if source == AiSource::Local {
@@ -8347,6 +8357,7 @@ impl Node {
                     thinking_applied: applied_of(out.thinking_applied),
                     tool_calls: out.tool_calls,
                     finish_reason: out.finish_reason,
+                    usage: out.usage,
                 });
             }
             let out = client
@@ -8367,6 +8378,7 @@ impl Node {
                 thinking_applied: applied_of(out.thinking_applied),
                 tool_calls: out.tool_calls,
                 finish_reason: out.finish_reason,
+                usage: out.usage,
             });
         }
         if self.is_connected().await {
@@ -8397,7 +8409,7 @@ impl Node {
     /// = 明确报错，绝不把半截正文当成功，更不许无限期挂死）。任一
     /// 出口都摘除等待者，本 future 被外部 abort/drop 时由 RAII
     /// 守卫兜底摘除（FF08-3）。
-    /// 返回（正文，思考生效，工具调用，结束原因）。
+    /// 返回（正文，思考生效，工具调用，结束原因，上游真实用量）。
     #[allow(clippy::too_many_arguments)]
     async fn wait_proxy_reply(
         &self,
@@ -8413,6 +8425,7 @@ impl Node {
             Option<bool>,
             Option<serde_json::Value>,
             Option<String>,
+            Option<bluelink_ai::AiUsage>,
         ),
         ServiceError,
     > {
@@ -8420,6 +8433,7 @@ impl Node {
         let mut thinking_applied: Option<bool> = None;
         let mut tool_calls: Option<serde_json::Value> = None;
         let mut finish_reason: Option<String> = None;
+        let mut usage: Option<bluelink_ai::AiUsage> = None;
         let cancel_wait = async {
             match &cancel {
                 Some(t) => t.cancelled().await,
@@ -8469,10 +8483,12 @@ impl Node {
                     thinking_applied: applied,
                     tool_calls: tc,
                     finish_reason: fr,
+                    usage: u,
                 } => {
                     thinking_applied = applied;
                     tool_calls = tc;
                     finish_reason = fr;
+                    usage = u;
                     if let Some(e) = error {
                         break Err(ServiceError::Other(e));
                     }
@@ -8494,7 +8510,7 @@ impl Node {
             )
             .await;
         }
-        result.map(|_| (full, thinking_applied, tool_calls, finish_reason))
+        result.map(|_| (full, thinking_applied, tool_calls, finish_reason, usage))
     }
 
     /// 富消息版对端转发：消息经 serde 原样过线（字段一个不少），
@@ -8539,7 +8555,7 @@ impl Node {
             self.proxy_waiters.lock().await.remove(&request_id);
             return Err(e.into());
         }
-        let (full, thinking_applied, tool_calls, finish_reason) = self
+        let (full, thinking_applied, tool_calls, finish_reason, usage) = self
             .wait_proxy_reply(
                 &session,
                 &request_id,
@@ -8558,6 +8574,7 @@ impl Node {
             thinking_applied,
             tool_calls,
             finish_reason,
+            usage,
         })
     }
 
@@ -8612,7 +8629,7 @@ impl Node {
             self.proxy_waiters.lock().await.remove(&request_id);
             return Err(e.into());
         }
-        let (full, thinking_applied, ..) = self
+        let (full, thinking_applied, .., usage) = self
             .wait_proxy_reply(
                 &session,
                 &request_id,
@@ -8630,6 +8647,7 @@ impl Node {
             thinking_applied,
             tool_calls: None,
             finish_reason: None,
+            usage,
         })
     }
 
@@ -8650,6 +8668,7 @@ impl Node {
                 thinking_applied,
                 tool_calls,
                 finish_reason,
+                usage,
             } => {
                 if let Some(tx) = self.proxy_waiters.lock().await.get(&request_id) {
                     let _ = tx
@@ -8658,6 +8677,9 @@ impl Node {
                             thinking_applied,
                             tool_calls,
                             finish_reason,
+                            // 帧里是 JSON 对象，在此解析成结构化用量；
+                            // 形态不对（旧版/异常宿主）按没给处理，不编数
+                            usage: usage.as_ref().and_then(bluelink_ai::AiUsage::parse),
                         })
                         .await;
                 }
@@ -8732,6 +8754,7 @@ impl Node {
                     thinking_applied: None,
                     tool_calls: None,
                     finish_reason: None,
+                    usage: None,
                 }))
                 .await?;
             return Ok(());
@@ -8747,6 +8770,7 @@ impl Node {
                     thinking_applied: None,
                     tool_calls: None,
                     finish_reason: None,
+                    usage: None,
                 }))
                 .await?;
             return Ok(());
@@ -8800,7 +8824,7 @@ impl Node {
             .await;
         drop(tx);
         let _ = forwarder.await;
-        let (error, thinking_applied, tool_calls, finish_reason) = match &result {
+        let (error, thinking_applied, tool_calls, finish_reason, usage) = match &result {
             Ok(out) => {
                 self.add_proxy_stats(prompt_chars + out.text.chars().count() as u64);
                 log::log_line(
@@ -8818,6 +8842,9 @@ impl Node {
                     // 忽略该字段、退化为纯文本，不假装成功
                     out.tool_calls.clone(),
                     out.finish_reason.clone(),
+                    // 上游真实用量随 Done 回传（QA 280）；上游没给
+                    // 则不带，请求方出口如实不回用量
+                    out.usage.map(|u| u.to_json()),
                 )
             }
             Err(bluelink_ai::AiError::Cancelled) => {
@@ -8825,13 +8852,13 @@ impl Node {
                 // 已中止、不计统计；Done 照常回（对方多半已不再等，
                 // 帧层无等待者时自动丢弃，无害）。
                 log::log_line("ai", "AI 转发已取消：对方停止了本次生成");
-                (Some("对方已取消本次生成".into()), None, None, None)
+                (Some("对方已取消本次生成".into()), None, None, None, None)
             }
             Err(e) => {
                 // 上游错误原文截断后记日志（文案含状态码、不含密钥）
                 let brief: String = e.to_string().chars().take(120).collect();
                 log::log_line("ai", &format!("AI 转发失败：上游返回 {brief}"));
-                (Some(e.to_string()), None, None, None)
+                (Some(e.to_string()), None, None, None, None)
             }
         };
         session
@@ -8842,6 +8869,7 @@ impl Node {
                 thinking_applied,
                 tool_calls,
                 finish_reason,
+                usage,
             }))
             .await?;
         Ok(())
@@ -10707,5 +10735,213 @@ mod qa277_cancel_tests {
         assert_eq!(host.proxy_today_stats().0, 1, "宿主统计应计 1 次");
         assert!(req.proxy_waiters.lock().await.is_empty());
         assert!(host.proxy_host_cancels.lock().await.is_empty());
+    }
+}
+
+/// QA 280 用量透传：桩上游回已知 usage，网关直连（流式/非流式）与
+/// 蓝牙转发环回三条路都必须逐项原样带回 AiOutcome——此前管线不
+/// 解析 usage，本地 API 用量只能字符数现编、流式恒 0。
+#[cfg(test)]
+mod qa280_usage_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    /// 一次性桩上游：读全请求后按给定正文回一次（同 qa276 桩口径）。
+    fn 桩上游(响应正文: String, 内容类型: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ctype = 内容类型.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{响应正文}",
+                响应正文.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    async fn 桩节点(地址: String, 流式: bool, 区分: &str) -> (Arc<Node>, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("bl-qa280-test-{}-{}", 区分, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        node.set_ai_config(Some(bluelink_ai::AiConfig {
+            base_url: 地址,
+            api_key: "k".into(),
+            model: "m".into(),
+            stream: 流式,
+            ..Default::default()
+        }))
+        .await;
+        (node, base)
+    }
+
+    const 已知用量: bluelink_ai::AiUsage = bluelink_ai::AiUsage {
+        prompt_tokens: 432,
+        completion_tokens: 21,
+        total_tokens: 453,
+    };
+
+    /// 非流式直连：响应体 usage 逐项带回。
+    #[tokio::test]
+    async fn 网关非流式带回真实用量() {
+        let resp = r#"{"choices":[{"message":{"role":"assistant","content":"你好"},"finish_reason":"stop"}],"usage":{"prompt_tokens":432,"completion_tokens":21,"total_tokens":453}}"#;
+        let addr = 桩上游(resp.to_string(), "application/json");
+        let (node, _base) = 桩节点(addr, false, "once").await;
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let out = node
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("网关调用应成功");
+        assert_eq!(out.text, "你好");
+        assert_eq!(out.usage, Some(已知用量));
+    }
+
+    /// 流式直连：末尾 usage 分片逐项带回。
+    #[tokio::test]
+    async fn 网关流式带回真实用量() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":432,\"completion_tokens\":21,\"total_tokens\":453}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let addr = 桩上游(sse.to_string(), "text/event-stream");
+        let (node, _base) = 桩节点(addr, true, "stream").await;
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let out = node
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("网关调用应成功");
+        assert_eq!(out.text, "你好");
+        assert_eq!(out.usage, Some(已知用量));
+    }
+
+    // ---- 转发环回：接线脚手架同 qa277 口径（泵驱动 handle_frame） ----
+
+    struct 接线守卫 {
+        _泵组: Vec<tokio::task::JoinHandle<()>>,
+        _目录: Vec<PathBuf>,
+    }
+
+    impl Drop for 接线守卫 {
+        fn drop(&mut self) {
+            for h in &self._泵组 {
+                h.abort();
+            }
+            for d in &self._目录 {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+
+    fn 测试会话(
+        conn: bluelink_transport::Conn,
+        peer_id: &str,
+        peer_name: &str,
+        conv: &str,
+    ) -> Arc<PeerSession> {
+        Arc::new(PeerSession {
+            conn: Arc::new(conn),
+            peer: Device {
+                device_id: peer_id.to_string(),
+                name: peer_name.to_string(),
+                code: "000000".to_string(),
+                last_seen: 0,
+            },
+            conversation_id: conv.to_string(),
+            last_inbound_ms: AtomicU64::new(0),
+            peer_goodbye: AtomicBool::new(false),
+            peer_app_version: String::new(),
+            peer_relay_update: false,
+            peer_relay_update_v2: false,
+        })
+    }
+
+    /// 转发：宿主上游回带 usage 的 SSE，请求方经 AiProxyDone 必须
+    /// 逐项拿到同一组真值（帧内 JSON → 结构化解析一环不许丢）。
+    #[tokio::test]
+    async fn 转发环回带回真实用量() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":432,\"completion_tokens\":21,\"total_tokens\":453}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let addr = 桩上游(sse.to_string(), "text/event-stream");
+        let (host, host_dir) = 桩节点(addr, true, "fwd-host").await;
+        host.storage.set_setting("ai_proxy_allow", "1").unwrap();
+        let (req, req_dir) = 桩节点(String::new(), true, "fwd-req").await;
+        // 请求方不配本机 AI（空地址即未就绪），强制走转发
+        req.set_ai_config(None).await;
+        let (conn_r, conn_h) = bluelink_transport::loopback_pair();
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let session_h = 测试会话(conn_h, "req-dev", "请求机", "conv-h");
+        *req.peer.lock().await = Some(session_r.clone());
+        *host.peer.lock().await = Some(session_h.clone());
+        let 泵1 = {
+            let (n, s) = (req.clone(), session_r.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let 泵2 = {
+            let (n, s) = (host.clone(), session_h.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let _守卫 = 接线守卫 {
+            _泵组: vec![泵1, 泵2],
+            _目录: vec![host_dir, req_dir],
+        };
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let out = req
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("转发调用应成功");
+        assert_eq!(out.text, "你好");
+        assert_eq!(out.usage, Some(已知用量), "转发路径用量必须逐项一致");
     }
 }

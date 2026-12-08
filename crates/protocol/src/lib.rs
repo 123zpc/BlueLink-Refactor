@@ -256,6 +256,12 @@ pub enum Control {
         /// 上游真实结束原因（QA 276）：同上混版兼容。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,
+        /// 上游真实用量（QA 280）：宿主把上游 usage 标准三项以 JSON
+        /// 对象随 Done 回传（{"prompt_tokens":…} 形态）；同上混版
+        /// 兼容——旧版请求方忽略、新版读旧宿主帧得 None（出口不回
+        /// 用量，绝不编数）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<serde_json::Value>,
     },
     /// 转发取消（QA 277）：请求方停止等待时发给宿主，请它中止这次
     /// 生成（不再白烧宿主的上游额度）。旧版宿主不认识此变体：serde
@@ -1287,10 +1293,12 @@ mod tests {
             Control::AiProxyDone {
                 tool_calls,
                 finish_reason,
+                usage,
                 ..
             } => {
                 assert_eq!(tool_calls, None);
                 assert_eq!(finish_reason, None);
+                assert_eq!(usage, None);
             }
             _ => panic!("应解析为 AiProxyDone"),
         }
@@ -1354,12 +1362,15 @@ mod tests {
             _ => panic!("应解析为 AiProxyRequest"),
         }
         let calls = serde_json::json!([{"id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}]);
+        let usage =
+            serde_json::json!({"prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18});
         let new_done = Control::AiProxyDone {
             request_id: "r2".into(),
             error: None,
             thinking_applied: None,
             tool_calls: Some(calls.clone()),
             finish_reason: Some("tool_calls".into()),
+            usage: Some(usage.clone()),
         };
         let json = serde_json::to_vec(&new_done).unwrap();
         let old: OldControl = serde_json::from_slice(&json).unwrap();
@@ -1376,13 +1387,27 @@ mod tests {
             Control::AiProxyDone {
                 tool_calls: tc,
                 finish_reason: fr,
+                usage: u,
                 ..
             } => {
                 assert_eq!(tc, Some(calls));
                 assert_eq!(fr, Some("tool_calls".to_string()));
+                assert_eq!(u, Some(usage));
             }
             _ => panic!("应解析为 AiProxyDone"),
         }
+        // 不带 usage 时序列化里不出现它（QA 280）：旧请求方收到的
+        // Done 帧与旧版逐字节一致
+        let plain_done = Control::AiProxyDone {
+            request_id: "r3".into(),
+            error: None,
+            thinking_applied: None,
+            tool_calls: None,
+            finish_reason: None,
+            usage: None,
+        };
+        let bytes = serde_json::to_vec(&plain_done).unwrap();
+        assert!(!bytes.windows(7).any(|w| w == b"\"usage\""));
         // 不带新字段时序列化里不出现它们（旧对端收到的帧与旧版一致）
         let plain = Control::AiProxyRequest {
             request_id: "r3".into(),
