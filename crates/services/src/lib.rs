@@ -11543,12 +11543,7 @@ mod qa280_usage_tests {
     /// QA 283 切片连接对：两条 Conn 之间加一对中间泵，字节流按
     /// 固定大小切片逐片转发（模拟协议切片按字节切分、切口落在
     /// 多字节字符中间），返回请求方与宿主方 Conn。
-    fn qa283切片连接对(
-        切片: usize,
-    ) -> (
-        bluelink_transport::Conn,
-        bluelink_transport::Conn,
-    ) {
+    fn qa283切片连接对(切片: usize) -> (bluelink_transport::Conn, bluelink_transport::Conn) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (a_io, x1) = tokio::io::duplex(256 * 1024);
         let (b_io, x2) = tokio::io::duplex(256 * 1024);
@@ -11680,9 +11675,7 @@ mod qa280_usage_tests {
             .nth(9)
             .map(|(i, _)| i)
             .unwrap_or(参数.len());
-        let line = |delta: serde_json::Value, finish: serde_json::Value| {
-            serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]})
-        };
+        let line = |delta: serde_json::Value, finish: serde_json::Value| serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]});
         let mut sse = String::new();
         for v in [
             line(

@@ -3313,10 +3313,7 @@ mod tests {
     }
 
     fn qa283断言干净(s: &str, 场景: &str) {
-        assert!(
-            !s.contains('\u{FFFD}'),
-            "{场景} 出现替换符 U+FFFD：{s}"
-        );
+        assert!(!s.contains('\u{FFFD}'), "{场景} 出现替换符 U+FFFD：{s}");
     }
 
     /// QA 283 解码器层：五组文本（纯 3 字节汉字、纯 4 字节 emoji、
@@ -3371,9 +3368,7 @@ mod tests {
             .nth(11)
             .map(|(i, _)| i)
             .expect("参数应有足够字符");
-        let line = |delta: serde_json::Value, finish: serde_json::Value| {
-            serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]})
-        };
+        let line = |delta: serde_json::Value, finish: serde_json::Value| serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]});
         let mut sse = String::new();
         for v in [
             line(
@@ -3396,12 +3391,7 @@ mod tests {
             let addr = qa283切分桩(bytes.clone(), "text/event-stream", cut);
             let client = 桩客户端(addr);
             let out = rt
-                .block_on(client.chat_rich_stream_events(
-                    &msgs,
-                    &echo工具声明(),
-                    None,
-                    |_| {},
-                ))
+                .block_on(client.chat_rich_stream_events(&msgs, &echo工具声明(), None, |_| {}))
                 .unwrap_or_else(|e| panic!("切口 {cut} 流式调用应成功：{e:?}"));
             assert_eq!(out.text, 正文, "切口 {cut} 正文不一致");
             assert_eq!(out.reasoning, 思考, "切口 {cut} 思考不一致");

@@ -2309,10 +2309,9 @@ mod tests {
     /// 同样逐偏移切分验证（与 QA 282 的 A10 实现联动）。
     #[tokio::test]
     async fn qa283_chunked请求体每字节偏移切分() {
-        let payload: Vec<u8> =
-            "{\"messages\":[{\"role\":\"user\",\"content\":\"汉🙂🚀问\"}]}"
-                .as_bytes()
-                .to_vec();
+        let payload: Vec<u8> = "{\"messages\":[{\"role\":\"user\",\"content\":\"汉🙂🚀问\"}]}"
+            .as_bytes()
+            .to_vec();
         // chunked 线缆：payload 本身再分两块（切点取 payload 中段）
         let mid = payload.len() / 2;
         let mut wire: Vec<u8> = Vec::new();
@@ -2354,8 +2353,7 @@ mod tests {
                 client.write_all(&second).await.unwrap();
                 client.flush().await.unwrap();
             });
-            let body = match read_request_body(&mut server, Vec::new(), payload.len(), false)
-                .await
+            let body = match read_request_body(&mut server, Vec::new(), payload.len(), false).await
             {
                 BodyRead::Ok(b) => b,
                 _ => panic!("切口 {cut} Content-Length 体应完整读出"),
@@ -2439,14 +2437,8 @@ mod tests {
         let 正文 = "正文汉🙂🚀答";
         let 思考 = "思考🧠汉推导";
         let 参数 = "{\"text\":\"汉🙂\\\"引\\\"\\\\径\\n行\"}";
-        let 参数切 = 参数
-            .char_indices()
-            .nth(9)
-            .map(|(i, _)| i)
-            .unwrap();
-        let line = |delta: serde_json::Value, finish: serde_json::Value| {
-            serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]})
-        };
+        let 参数切 = 参数.char_indices().nth(9).map(|(i, _)| i).unwrap();
+        let line = |delta: serde_json::Value, finish: serde_json::Value| serde_json::json!({"choices":[{"delta":delta,"finish_reason":finish}]});
         let mut sse = String::new();
         for v in [
             line(
@@ -2464,10 +2456,9 @@ mod tests {
         sse.push_str("data: [DONE]\n\n");
         let node = 桩节点(qa283桩上游(sse, "text/event-stream"), true, "qa283流式出口").await;
         let (mut client, mut server) = 套接字对().await;
-        let body: Vec<u8> =
-            r#"{"stream":true,"messages":[{"role":"user","content":"查汉🙂"}]}"#
-                .as_bytes()
-                .to_vec();
+        let body: Vec<u8> = r#"{"stream":true,"messages":[{"role":"user","content":"查汉🙂"}]}"#
+            .as_bytes()
+            .to_vec();
         let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
         let got = qa283读全部(&mut client).await;
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
@@ -2532,7 +2523,12 @@ mod tests {
             }]
         })
         .to_string();
-        let node = 桩节点(qa283桩上游(body_json, "application/json"), false, "qa283非流式出口").await;
+        let node = 桩节点(
+            qa283桩上游(body_json, "application/json"),
+            false,
+            "qa283非流式出口",
+        )
+        .await;
         let (mut client, mut server) = 套接字对().await;
         let body: Vec<u8> = r#"{"messages":[{"role":"user","content":"查汉🙂"}]}"#
             .as_bytes()
