@@ -5517,6 +5517,10 @@ let updAbandoned = false;
 // 与直连的 updHandle 互斥。reqId/transferId 用于对账传输事件，
 // signature 是查版本时对端回传的签名、收包后验签用。
 let relayCtx = null;
+// QA 284 直连自取包上下文（安装目录不可写时替代插件下载/安装）：
+// 非空时更新框走自取包流程，与 relayCtx、插件 updHandle 互斥。
+// version 是插件 check 所示版本，取包后按同快照纪律再核对一次。
+let directCtx = null;
 
 /** 更新说明 Markdown 子集 → HTML（v1.0.2 换包修复）：发布说明原文是
  *  Markdown，旧实现用 textContent 原样贴出，# / ** 标记裸显，还被
@@ -5796,6 +5800,122 @@ async function relayOnPackageReady(p) {
   updSetStatus("新版本已下载，待安装");
 }
 
+/** QA 284：插件流程发现安装目录不可写时切换到自取包流程（所示
+ * 版本沿用插件 check 的结果，取包后按同快照纪律再核对一次）。 */
+async function startDirectUpdate() {
+  directCtx = {
+    version: updHandle ? updHandle.version : "",
+    signature: null,
+    path: null,
+    abandoned: false,
+  };
+  await directUpdateAction();
+}
+
+/** QA 284 自取包流程的按钮动作（与中继共用一个按钮，靠 directCtx
+ * 分流）：found → 后端自取包到暂存目录（进度走 direct_update_progress
+ * 事件）→ 验签 → downloaded 呈现；downloaded → install_update_package
+ *（后端按安装目录可写性决定是否提权启动安装器）。 */
+async function directUpdateAction() {
+  const ctx = directCtx;
+  if (!ctx) return;
+  if (updPhase === "found") {
+    updPhase = "downloading";
+    ctx.abandoned = false;
+    $("update-action").disabled = true;
+    $("update-cancel").textContent = "取消";
+    $("update-cancel").disabled = false;
+    $("update-progress-wrap").classList.remove("hidden");
+    $("update-progress-bar").style.width = "0%";
+    $("update-progress-text").textContent = "正在下载…";
+    updSetStatus("正在下载新版本");
+    let res;
+    try {
+      res = await invoke("direct_update_fetch");
+    } catch (e) {
+      if (directCtx !== ctx) return;
+      updPhase = "found";
+      $("update-action").disabled = false;
+      $("update-progress-wrap").classList.add("hidden");
+      showToast("下载失败：" + String((e && e.message) || e || "").slice(0, 80));
+      return;
+    }
+    if (directCtx !== ctx || ctx.abandoned) {
+      // 已取消/易主：取回的是无主包，清掉暂存文件，不留垃圾
+      if (res && res.path) invoke("discard_update_package", { path: res.path }).catch(() => {});
+      return;
+    }
+    // 取包所据版本与所示版本不一致：取消更新，不装错版本（与中继同纪律）
+    if (res.version && res.version !== ctx.version) {
+      invoke("discard_update_package", { path: res.path }).catch(() => {});
+      directCtx = null;
+      updPhase = "idle";
+      $("update-modal").classList.add("hidden");
+      updSetStatus("检查失败，请稍后再试");
+      showToast("取回的更新版本与所示版本不一致，已取消更新");
+      return;
+    }
+    ctx.path = res.path;
+    ctx.signature = res.signature;
+    $("update-progress-text").textContent = "正在校验更新包签名…";
+    try {
+      await invoke("verify_update_package", { path: ctx.path, signature: ctx.signature, expectedVersion: ctx.version });
+    } catch (err) {
+      if (directCtx !== ctx) return;
+      directCtx = null;
+      updPhase = "idle";
+      $("update-modal").classList.add("hidden");
+      updSetStatus("更新包签名校验未通过，已取消更新");
+      invoke("log_frontend", { msg: "直连自取包验签失败：" + String((err && err.message) || err || "") }).catch(() => {});
+      showToast("更新包签名校验未通过，已取消更新");
+      return;
+    }
+    if (directCtx !== ctx || ctx.abandoned) return;
+    updPhase = "downloaded";
+    $("update-title").textContent = "下载完成";
+    $("update-notes").textContent = "新版本已下载并校验通过。点「安装并重启」将自动完成安装（会弹出一次系统管理员授权）并重新打开 BlueLink。";
+    $("update-progress-wrap").classList.add("hidden");
+    $("update-action").textContent = "安装并重启";
+    $("update-action").disabled = false;
+    $("update-cancel").textContent = "以后再说";
+    $("update-cancel").disabled = false;
+    updSetStatus("新版本已下载，待安装");
+  } else if (updPhase === "downloaded") {
+    updPhase = "installing";
+    $("update-action").disabled = true;
+    $("update-cancel").disabled = true;
+    $("update-action").textContent = "正在安装…";
+    try {
+      await invoke("install_update_package", { path: ctx.path, signature: ctx.signature, expectedVersion: ctx.version });
+      // 成功时本进程随即退出，不会走到这里之后
+    } catch (e) {
+      updPhase = "downloaded";
+      $("update-action").disabled = false;
+      $("update-cancel").disabled = false;
+      $("update-action").textContent = "安装并重启";
+      showToast("安装失败：" + String((e && e.message) || e || "").slice(0, 80));
+    }
+  }
+}
+
+// QA 284 自取包下载进度（后端 direct_update_fetch 边下边发）：
+// 只喂更新框进度条，与中继的传输事件互不串台（靠 directCtx 在场判定）
+if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) {
+  window.__TAURI__.event.listen("direct_update_progress", (e) => {
+    if (!directCtx || directCtx.abandoned || updPhase !== "downloading") return;
+    const p = e.payload || {};
+    const total = p.total || 0;
+    const got = p.received || 0;
+    if (total > 0) {
+      const pct = Math.min(100, Math.round((got / total) * 100));
+      $("update-progress-bar").style.width = pct + "%";
+      $("update-progress-text").textContent = `正在下载… ${pct}%`;
+    } else {
+      $("update-progress-text").textContent = `正在下载… ${Math.round(got / 1024)} KB`;
+    }
+  }).catch(() => {});
+}
+
 $("btn-check-update").addEventListener("click", async () => {
   const btn = $("btn-check-update");
   if (btn.disabled) return;
@@ -5812,6 +5932,7 @@ $("btn-check-update").addEventListener("click", async () => {
     }
     updHandle = update;
     relayCtx = null;
+    directCtx = null;
     presentUpdateFound(update.version, update.body, false);
   } catch (e) {
     // ① 原始错误（含插件英文原文）记进运行日志，界面只给人话版
@@ -5845,6 +5966,16 @@ $("project-link").addEventListener("click", async (e) => {
 });
 
 $("update-cancel").addEventListener("click", () => {
+  if (directCtx) {
+    // 自取包取消：下载是单次调用掐不断，只置放弃标记——调用返回后
+    // directUpdateAction 会发现上下文已弃、清掉无主包不安装
+    directCtx.abandoned = true;
+    if (updPhase === "downloading") updSetStatus("已取消更新");
+    if (updPhase === "found") updSetStatus("仅手动检查，不会自动联网");
+    directCtx = null;
+    $("update-modal").classList.add("hidden");
+    return;
+  }
   if (relayCtx) {
     // 中继取消：传输已开始就真取消（走现成的传输取消命令），还在
     // 等对端下载就只置放弃标记——取包调用返回后 relayUpdateAction
@@ -5866,8 +5997,14 @@ $("update-cancel").addEventListener("click", () => {
 
 $("update-action").addEventListener("click", async () => {
   if (relayCtx) { await relayUpdateAction(); return; }
+  if (directCtx) { await directUpdateAction(); return; }
   if (!updHandle) return;
   if (updPhase === "found") {
+    // QA 284：安装目录不可写（装在 Program Files 等受保护目录）时
+    // 插件启动安装器不提权、必然失败——先分流到自取包+提权安装
+    let needElev = false;
+    try { needElev = await invoke("update_needs_elevation"); } catch (_) { /* 查不到按原插件流程走 */ }
+    if (needElev) { await startDirectUpdate(); return; }
     updPhase = "downloading";
     updAbandoned = false;
     $("update-action").disabled = true;

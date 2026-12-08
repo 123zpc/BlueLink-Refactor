@@ -2764,9 +2764,407 @@ fn discard_update_package(state: State<'_, AppState>, path: String) -> Result<()
     std::fs::remove_file(&p).map_err(|e| format!("清理更新包失败：{e}"))
 }
 
+// ---------- QA 284：装在受保护目录（Program Files 等）时的更新提权 ----------
+// v1.1.10 实报：应用装在 C 盘受保护目录时应用内更新失败，以管理员
+// 身份重跑应用才成功。诊断（代码实证）：两条更新路径启动安装器时
+// 都不提权——updater 插件 Windows 安装实现用 ShellExecuteW 的
+// 「open」动词（非 runas），且启动成功即退出本进程，安装器随后的
+// 失败无人知晓；中继路径 install_update_package 用普通
+// Command::spawn（CreateProcess 继承本进程令牌）。安装器继承普通
+// 用户令牌后写不进受保护的安装目录即失败；管理员重跑应用能成功，
+// 正因整条链继承了管理员令牌。故修法：安装前先探安装目录可写性，
+// 不可写时改走自取包（直连路径）+ 以 runas 提权启动安装器，用户
+// 只需在 UAC 弹窗点一次「是」；UAC 被拒则回明确人话、不退出进程。
+
+/// 更新安装包类型（按扩展名分）：启动方式与参数口径按类型不同。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum InstallerKind {
+    Nsis,
+    Msi,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn installer_kind(path: &std::path::Path) -> Option<InstallerKind> {
+    match path.extension().and_then(|s| s.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("exe") => Some(InstallerKind::Nsis),
+        Some(e) if e.eq_ignore_ascii_case("msi") => Some(InstallerKind::Msi),
+        _ => None,
+    }
+}
+
+/// 目录可写性探针：真在目录里建个临时文件、写一字节、再删——ACL
+/// 推断不可靠（所有权/继承/组权限交织），以实际写入结果为准。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn dir_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".bluelink-write-probe-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(mut f) => {
+            use std::io::Write as _;
+            let ok = f.write_all(b"x").is_ok();
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            ok
+        }
+        Err(_) => false,
+    }
+}
+
+/// 安装目录（本进程 exe 所在目录）是否不可写、更新安装需要提权。
+/// 非 Windows 恒 false（AppImage/.app 都在用户可写位置，本轮不动）。
+fn install_needs_elevation() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        match std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        {
+            Some(dir) => !dir_writable(&dir),
+            None => false,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+/// 前端在走插件下载前先问：需要提权就改走自取包 + 提权安装流程。
+#[tauri::command]
+fn update_needs_elevation() -> bool {
+    install_needs_elevation()
+}
+
+/// NSIS 更新口径参数（与 updater 插件 Passive 模式一致：/P 被动
+/// 进度、/UPDATE 更新模式、/R 装完重启应用；应用原启动参数（若有）
+/// 经 /ARGS 续传给新版）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn nsis_update_args(extra_args: &[String]) -> Vec<String> {
+    let mut args = vec!["/P".to_string(), "/UPDATE".to_string(), "/R".to_string()];
+    if !extra_args.is_empty() {
+        args.push("/ARGS".to_string());
+        args.extend(extra_args.iter().cloned());
+    }
+    args
+}
+
+/// MSI 更新口径参数（与插件一致：/i 安装、/passive 被动进度、
+/// /promptrestart 需要重启系统时提示；AUTOLAUNCHAPP 让安装器装完
+/// 拉起应用，LAUNCHAPPARGS 续传原启动参数）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn msi_update_args(path: &std::path::Path, extra_args: &[String]) -> Vec<String> {
+    let mut args = vec![
+        "/i".to_string(),
+        format!("\"{}\"", path.to_string_lossy()),
+        "/passive".to_string(),
+        "/promptrestart".to_string(),
+        "AUTOLAUNCHAPP=True".to_string(),
+    ];
+    if !extra_args.is_empty() {
+        args.push(format!("LAUNCHAPPARGS=\"{}\"", extra_args.join(" ")));
+    }
+    args
+}
+
+/// 提权启动失败的归类：用户在 UAC 弹窗点「否」时错误码为 1223
+/// （ERROR_CANCELLED，其 HRESULT 形态 0x800704C7），要与真失败
+/// 分开给提示；其余一律按启动失败处理（原文附在提示后备查）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum LaunchFailure {
+    Cancelled,
+    Failed,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_launch_failure(code: u32) -> LaunchFailure {
+    match code {
+        1223 | 0x8007_04C7 => LaunchFailure::Cancelled,
+        _ => LaunchFailure::Failed,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn launch_failure_message(failure: LaunchFailure, detail: &str) -> String {
+    match failure {
+        LaunchFailure::Cancelled => {
+            "你取消了管理员授权，更新没有安装。再次点「安装并重启」，并在系统弹窗里点「是」即可继续"
+                .to_string()
+        }
+        LaunchFailure::Failed => format!("启动安装程序失败：{detail}"),
+    }
+}
+
+/// msiexec 路径（与 updater 插件同款解析：%SYSTEMROOT%\System32）。
+#[cfg(target_os = "windows")]
+fn msiexec_path() -> std::path::PathBuf {
+    match std::env::var_os("SYSTEMROOT") {
+        Some(root) => std::path::PathBuf::from(root)
+            .join("System32")
+            .join("msiexec.exe"),
+        None => std::path::PathBuf::from("msiexec.exe"),
+    }
+}
+
+/// 经 ShellExecuteExW 启动安装器：verb 为 runas（弹 UAC 提权）或
+/// open（普通启动）。用 Ex 版是为了在失败时拿到确切错误码、把
+/// 「用户取消授权」与真失败分开（见 classify_launch_failure）。
+#[cfg(target_os = "windows")]
+fn shell_execute_launch(verb: &str, file: &std::path::Path, params: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+    let verb_w: Vec<u16> = verb.encode_utf16().chain([0]).collect();
+    let file_w: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let params_w: Vec<u16> = params.encode_utf16().chain([0]).collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = PCWSTR(verb_w.as_ptr());
+    info.lpFile = PCWSTR(file_w.as_ptr());
+    info.lpParameters = PCWSTR(params_w.as_ptr());
+    info.nShow = SW_SHOW.0;
+    match unsafe { ShellExecuteExW(&mut info) } {
+        Ok(()) => {
+            if !info.hProcess.0.is_null() {
+                let _ = unsafe { CloseHandle(info.hProcess) };
+            }
+            Ok(())
+        }
+        Err(e) => Err(launch_failure_message(
+            classify_launch_failure(e.code().0 as u32),
+            &e.to_string(),
+        )),
+    }
+}
+
+/// 启动更新安装器的统一入口：elevated 时经 runas 提权（NSIS 直接
+/// 提权安装包、MSI 提权 msiexec）；不提权时 NSIS 维持原有普通
+/// spawn（中继路径既有行为一字不变）、MSI 走 open 动词（与插件
+/// 的启动方式等价）。非 Windows 不支持（中继安装本就仅 Windows）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn launch_update_installer(path: &std::path::Path, elevated: bool) -> Result<(), String> {
+    let kind = installer_kind(path).ok_or_else(|| "更新包类型不受支持，已拒绝".to_string())?;
+    #[cfg(target_os = "windows")]
+    {
+        let extra: Vec<String> = std::env::args().skip(1).collect();
+        match (kind, elevated) {
+            (InstallerKind::Nsis, false) => std::process::Command::new(path)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("启动安装包失败：{e}")),
+            (InstallerKind::Nsis, true) => {
+                shell_execute_launch("runas", path, &nsis_update_args(&extra).join(" "))
+            }
+            (InstallerKind::Msi, _) => {
+                let verb = if elevated { "runas" } else { "open" };
+                shell_execute_launch(
+                    verb,
+                    &msiexec_path(),
+                    &msi_update_args(path, &extra).join(" "),
+                )
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, elevated, kind);
+        Err("本平台暂不支持中继更新的安装".into())
+    }
+}
+
+/// 直连更新端点：以应用配置（tauri.conf.json 的 plugins.updater
+/// .endpoints）为单一来源，读不到时回退到与中继取包相同的官方地址。
+fn updater_endpoint(app: &AppHandle) -> String {
+    let cfg = serde_json::to_value(app.config()).unwrap_or_default();
+    cfg.pointer("/plugins/updater/endpoints/0")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            "https://github.com/123zpc/BlueLink-Refactor/releases/latest/download/latest.json"
+                .to_string()
+        })
+}
+
+/// 直连自取包的平台键：Windows 按本二进制的打包类型选同类安装包
+/// （MSI 装的用 MSI 更新、NSIS 装的用 NSIS 更新，与 updater 插件
+/// 按 bundle_type 查找 latest.json 的口径一致）；未知类型回退到
+/// 无后缀键（现行 latest.json 里即 MSI 包，类型由扩展名另行判定）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn direct_platform_key_for(bundle: Option<&str>) -> &'static str {
+    match bundle {
+        Some("msi") => "windows-x86_64-msi",
+        Some("nsis") => "windows-x86_64-nsis",
+        _ => "windows-x86_64",
+    }
+}
+
+fn direct_platform_key() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use tauri::utils::config::BundleType;
+        let name = match tauri::utils::platform::bundle_type() {
+            Some(BundleType::Msi) => Some("msi"),
+            Some(BundleType::Nsis) => Some("nsis"),
+            _ => None,
+        };
+        direct_platform_key_for(name).to_string()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        relay_update_platform().to_string()
+    }
+}
+
+/// 从 latest.json 按平台键解析直连更新信息（与中继取包同口径校验：
+/// 版本/地址/签名齐全、下载地址只认官方仓库域名，终局还有验签）。
+/// 返回（版本号、下载地址、签名）。
+fn parse_direct_update(
+    v: &serde_json::Value,
+    platform: &str,
+) -> Result<(String, String, String), String> {
+    let version = v
+        .get("version")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if version.is_empty() {
+        return Err("更新信息缺少版本号".into());
+    }
+    let entry = v
+        .get("platforms")
+        .and_then(|p| p.get(platform))
+        .ok_or_else(|| format!("更新信息里没有本平台（{platform}）的安装包"))?;
+    let url = entry
+        .get("url")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let signature = entry
+        .get("signature")
+        .and_then(|x| x.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if url.is_empty() || signature.is_empty() {
+        return Err("更新信息不完整（缺下载地址或签名）".into());
+    }
+    if !url.starts_with("https://github.com/") {
+        return Err("更新信息里的下载地址不是官方地址，已拒绝".into());
+    }
+    Ok((version, url, signature))
+}
+
+/// 直连自取包的 HTTP 客户端（与 services 中继取包同口径：原生根
+/// 证书、600 秒总超时、认 HTTPS_PROXY 环境变量）。
+fn direct_update_http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .tls_built_in_native_certs(true)
+        .timeout(std::time::Duration::from_secs(600))
+        .connect_timeout(std::time::Duration::from_secs(30));
+    if let Ok(p) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
+        if let Ok(proxy) = reqwest::Proxy::all(&p) {
+            builder = builder.proxy(proxy);
+        }
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// 直连自取更新包的受理结果：本地路径 + 本次取包所据的版本与签名
+/// （同一次 latest.json 快照，前端据此核对所示版本、并以这份签名
+/// 验包，与中继取包同一纪律）。
+#[derive(serde::Serialize)]
+struct DirectUpdateOutcome {
+    path: String,
+    version: String,
+    signature: String,
+}
+
+/// 直连自取更新包（QA 284）：安装目录不可写时 updater 插件的安装
+/// 环节无法提权，改由应用自己把安装包下到更新暂存目录，后续验签
+/// （verify_update_package）与安装（install_update_package，不可写
+/// 时提权启动）与中继路径完全共用。下载进度经 direct_update_progress
+/// 事件回前端（received/total 字节）；大小上限 200 MB 与中继同口径，
+/// 落盘先写临时名再改名，防半写文件被当完整包。
+#[tauri::command]
+async fn direct_update_fetch(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<DirectUpdateOutcome, String> {
+    const MAX_PKG_BYTES: u64 = 200 * 1024 * 1024;
+    let client = direct_update_http_client();
+    let resp = client
+        .get(updater_endpoint(&app))
+        .send()
+        .await
+        .map_err(|e| format!("连不上更新服务器：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("更新服务器返回 {}", resp.status()));
+    }
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("更新信息解析失败：{e}"))?;
+    let (version, url, signature) = parse_direct_update(&v, &direct_platform_key())?;
+    let fname = url
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("update-package.bin")
+        .to_string();
+    let dir = state.node.updates_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("更新暂存目录不可用：{e}"))?;
+    let tmp = dir.join(format!(".direct-{}.part", std::process::id()));
+    let target = dir.join(&fname);
+    let mut resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("下载更新包失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载更新包失败：服务器返回 {}", resp.status()));
+    }
+    let total = resp.content_length().unwrap_or(0);
+    if total > MAX_PKG_BYTES {
+        return Err("更新包大小异常（超过 200 MB），已拒绝下载".into());
+    }
+    let mut got: u64 = 0;
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create(&tmp).map_err(|e| format!("更新包保存失败：{e}"))?;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("下载更新包中断：{e}"))?
+        {
+            got += chunk.len() as u64;
+            if got > MAX_PKG_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err("更新包大小异常（超过 200 MB），已拒绝下载".into());
+            }
+            file.write_all(&chunk)
+                .map_err(|e| format!("更新包保存失败：{e}"))?;
+            let _ = app.emit(
+                "direct_update_progress",
+                serde_json::json!({ "received": got, "total": total }),
+            );
+        }
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| format!("更新包保存失败：{e}"))?;
+    Ok(DirectUpdateOutcome {
+        path: target.to_string_lossy().into_owned(),
+        version,
+        signature,
+    })
+}
+
 /// 中继更新包安装（仅 Windows）：先过路径守门、再对当前文件字节
 /// 重验一次签（防验签后文件被替换），然后拉起安装包并退出本进程
 /// 让安装器覆盖（与手动双击覆盖安装同一条路）。其余平台暂不支持。
+/// QA 284：安装目录不可写时改提权启动（runas），用户点一次 UAC
+/// 即可；启动失败（含取消授权）直接报错、不退出进程。
 #[tauri::command]
 fn install_update_package(
     app: AppHandle,
@@ -2783,9 +3181,9 @@ fn install_update_package(
         }
         let pubkey = updater_pubkey(&app)?;
         do_verify_update_package(&pubkey, &p.to_string_lossy(), &signature, &expected_version)?;
-        std::process::Command::new(&p)
-            .spawn()
-            .map_err(|e| format!("启动安装包失败：{e}"))?;
+        // QA 284：安装目录不可写（Program Files 等）时提权启动，
+        // 否则维持普通启动；启动失败直接报错、不走到下面的退出。
+        launch_update_installer(&p, install_needs_elevation())?;
         // 稍等安装器起步再退出，免得它发现旧版还在运行
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(600));
@@ -3836,6 +4234,8 @@ fn main() {
             verify_update_package,
             install_update_package,
             discard_update_package,
+            update_needs_elevation,
+            direct_update_fetch,
             set_window_theme,
             clean_cache,
             clear_chat_history,
@@ -3968,5 +4368,150 @@ mod tests {
             disarm_cancel_slot(&slot, &b).await;
             assert!(slot.lock().await.is_none(), "本命令收尾应清掉自己的令牌");
         });
+    }
+
+    /// QA 284：安装包类型只认 exe（NSIS）/msi，大小写不敏感，
+    /// 其余扩展名与无扩展名一律拒绝——启动方式按类型分流，认错
+    /// 类型等于用错参数口径。
+    #[test]
+    fn qa284_installer_kind_by_extension() {
+        use super::installer_kind;
+        use std::path::Path;
+        assert_eq!(
+            installer_kind(Path::new("BlueLink_1.1.11_x64-setup.exe")),
+            Some(super::InstallerKind::Nsis)
+        );
+        assert_eq!(
+            installer_kind(Path::new("BlueLink_1.1.11_x64_en-US.msi")),
+            Some(super::InstallerKind::Msi)
+        );
+        assert_eq!(
+            installer_kind(Path::new("SETUP.EXE")),
+            Some(super::InstallerKind::Nsis)
+        );
+        assert_eq!(installer_kind(Path::new("update.zip")), None);
+        assert_eq!(installer_kind(Path::new("noext")), None);
+    }
+
+    /// QA 284：可写性探针——真实临时目录可写、不存在的目录不可写；
+    /// 探针文件测后必须清掉，不许在目标目录留垃圾。
+    #[test]
+    fn qa284_dir_writable_probe() {
+        use super::dir_writable;
+        let dir = std::env::temp_dir().join(format!("bl-qa284-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(dir_writable(&dir), "临时目录应可写");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(leftovers.is_empty(), "探针文件应已自清");
+        std::fs::remove_dir(&dir).ok();
+        assert!(!dir_writable(&dir), "不存在的目录应判不可写");
+    }
+
+    /// QA 284：NSIS 参数口径与 updater 插件 Passive 一致（/P
+    /// /UPDATE /R），有原启动参数时才追加 /ARGS 续传。
+    #[test]
+    fn qa284_nsis_args_match_plugin_passive() {
+        use super::nsis_update_args;
+        assert_eq!(nsis_update_args(&[]), vec!["/P", "/UPDATE", "/R"]);
+        assert_eq!(
+            nsis_update_args(&["--flag".to_string()]),
+            vec!["/P", "/UPDATE", "/R", "/ARGS", "--flag"]
+        );
+    }
+
+    /// QA 284：MSI 参数口径——/i + 引号包路径在最前，其后是插件
+    /// 同款 /passive /promptrestart 与装完拉起应用的开关。
+    #[test]
+    fn qa284_msi_args_match_plugin_passive() {
+        use super::msi_update_args;
+        let args = msi_update_args(std::path::Path::new("C:\\Temp\\a b.msi"), &[]);
+        assert_eq!(
+            args,
+            vec![
+                "/i",
+                "\"C:\\Temp\\a b.msi\"",
+                "/passive",
+                "/promptrestart",
+                "AUTOLAUNCHAPP=True"
+            ]
+        );
+        let args = msi_update_args(
+            std::path::Path::new("C:\\Temp\\a.msi"),
+            &["--flag".to_string()],
+        );
+        assert_eq!(
+            args.last().map(|s| s.as_str()),
+            Some("LAUNCHAPPARGS=\"--flag\"")
+        );
+    }
+
+    /// QA 284：UAC 取消（1223 与其 HRESULT 形态）必须归类为
+    /// Cancelled 给专门提示；其余错误码归 Failed，不许把真失败
+    /// 也说成用户取消。
+    #[test]
+    fn qa284_classify_launch_failure() {
+        use super::{classify_launch_failure, LaunchFailure};
+        assert_eq!(classify_launch_failure(1223), LaunchFailure::Cancelled);
+        assert_eq!(
+            classify_launch_failure(0x8007_04C7),
+            LaunchFailure::Cancelled
+        );
+        assert_eq!(classify_launch_failure(5), LaunchFailure::Failed);
+        assert_eq!(classify_launch_failure(2), LaunchFailure::Failed);
+        let msg = super::launch_failure_message(LaunchFailure::Cancelled, "x");
+        assert!(msg.contains("取消了管理员授权"), "取消提示应是人话：{msg}");
+    }
+
+    /// QA 284：直连平台键——MSI/NSIS 各选同类包，未知回退无后缀键。
+    #[test]
+    fn qa284_direct_platform_key_for_bundle() {
+        use super::direct_platform_key_for;
+        assert_eq!(direct_platform_key_for(Some("msi")), "windows-x86_64-msi");
+        assert_eq!(direct_platform_key_for(Some("nsis")), "windows-x86_64-nsis");
+        assert_eq!(direct_platform_key_for(None), "windows-x86_64");
+        assert_eq!(direct_platform_key_for(Some("other")), "windows-x86_64");
+    }
+
+    /// QA 284：latest.json 解析——按平台键取到版本/地址/签名；
+    /// 缺键、缺签名、非官方域名地址都要拒绝（与中继取包同口径）。
+    #[test]
+    fn qa284_parse_direct_update() {
+        use super::parse_direct_update;
+        let v = serde_json::json!({
+            "version": "1.1.11",
+            "platforms": {
+                "windows-x86_64-msi": {
+                    "url": "https://github.com/123zpc/BlueLink-Refactor/releases/download/v1.1.11/BlueLink_1.1.11_x64_en-US.msi",
+                    "signature": "c2ln"
+                }
+            }
+        });
+        let (ver, url, sig) = parse_direct_update(&v, "windows-x86_64-msi").unwrap();
+        assert_eq!(ver, "1.1.11");
+        assert!(url.ends_with(".msi"));
+        assert_eq!(sig, "c2ln");
+        assert!(
+            parse_direct_update(&v, "windows-x86_64-nsis").is_err(),
+            "缺平台键应拒绝"
+        );
+        let bad = serde_json::json!({
+            "version": "1.1.11",
+            "platforms": { "windows-x86_64-msi": { "url": "https://example.com/x.msi", "signature": "c2ln" } }
+        });
+        assert!(
+            parse_direct_update(&bad, "windows-x86_64-msi").is_err(),
+            "非官方地址应拒绝"
+        );
+        let nosig = serde_json::json!({
+            "version": "1.1.11",
+            "platforms": { "windows-x86_64-msi": { "url": "https://github.com/x.msi", "signature": "" } }
+        });
+        assert!(
+            parse_direct_update(&nosig, "windows-x86_64-msi").is_err(),
+            "缺签名应拒绝"
+        );
     }
 }

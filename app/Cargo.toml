@@ -23,6 +23,9 @@ tokio = { workspace = true }
 # 中继更新收包验签：与 updater 插件同款 minisign 验签（版本对齐插件的 0.3）
 minisign-verify = "0.3"
 base64 = "0.22"
+# 直连自取更新包（QA 284）：安装目录不可写时插件安装环节无法提权，
+# 改由应用自己下载安装包再提权安装，客户端口径与 services 中继取包一致
+reqwest = { workspace = true }
 bluelink-domain = { path = "../crates/domain" }
 bluelink-storage = { path = "../crates/storage" }
 bluelink-transport = { path = "../crates/transport" }
@@ -43,6 +46,9 @@ windows = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_UI_Notifications",
+    "Win32_UI_Shell",
+    # windows 0.61 把 ShellExecuteExW 挂在这个特性下（QA 284 提权启动安装器用）
+    "Win32_System_Registry",
     "Win32_UI_WindowsAndMessaging",
 ] }
 # #[implement] 宏展开直接引用 windows_core，需显式直依赖
