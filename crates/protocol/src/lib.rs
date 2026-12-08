@@ -234,10 +234,33 @@ pub enum Control {
         /// 工具选择策略（QA 276）：与 tools 配套，同上混版兼容。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_choice: Option<serde_json::Value>,
+        /// 调用方原始参数底稿（QA 282，A1）：网关把调用方请求里除
+        /// 托管键外的全部顶层字段原样打包（对象形态），宿主据此以
+        /// 底稿组装上游请求体，长尾参数经转发也不丢。同上混版
+        /// 兼容：旧宿主忽略（退化为已提取的四项参数）、新版读旧
+        /// 请求帧得 None。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        params: Option<serde_json::Value>,
     },
     AiProxyChunk {
         request_id: String,
         delta: String,
+        /// 思考正文增量（QA 282，A2）：宿主把上游 reasoning_content
+        /// 增量随分片带回（此时 delta 可为空串）；旧版请求方忽略
+        /// 未知字段（思考不显示、聊天不受影响）、新版读旧宿主帧
+        /// 得 None，混版不破。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
+        /// 响应元信息（QA 282，A7/A9）：上游响应 id / 实际执行模型 /
+        /// system_fingerprint，仅由宿主在首个分片上附带（同一响应
+        /// 内恒定）；旧版请求方忽略、新版读旧宿主帧得 None（出口
+        /// 退回自生成 id 与网关模型名，不冒充上游真值）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_fingerprint: Option<String>,
     },
     AiProxyDone {
         request_id: String,
@@ -262,6 +285,26 @@ pub enum Control {
         /// 用量，绝不编数）。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<serde_json::Value>,
+        /// 上游错误原样（QA 282，A3）：宿主侧上游以 HTTP 错误收尾时，
+        /// 状态码/错误正文/Retry-After 随 Done 带回，请求方据此重建
+        /// 上游错误原样回给本地 API 调用方；error 文案保留给旧版
+        /// 请求方与日志。同上混版兼容：旧版请求方只读 error、新版
+        /// 读旧宿主帧三项皆 None（退回文案口径）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_status: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_retry_after: Option<String>,
+        /// 响应元信息（QA 282，A7/A9）：上游响应 id / 实际执行模型 /
+        /// system_fingerprint 的最终值（与首分片附带同值，Done 再
+        /// 带一次作准）；同上混版兼容。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system_fingerprint: Option<String>,
     },
     /// 转发取消（QA 277）：请求方停止等待时发给宿主，请它中止这次
     /// 生成（不再白烧宿主的上游额度）。旧版宿主不认识此变体：serde
@@ -1333,6 +1376,7 @@ mod tests {
             top_p: None,
             tools: Some(tools.clone()),
             tool_choice: Some(serde_json::json!("auto")),
+            params: Some(serde_json::json!({"stop": ["。"], "seed": 7})),
         };
         let json = serde_json::to_vec(&new_req).unwrap();
         let old: OldControl = serde_json::from_slice(&json).unwrap();
@@ -1354,10 +1398,12 @@ mod tests {
             Control::AiProxyRequest {
                 tools: t,
                 tool_choice: tc,
+                params: p,
                 ..
             } => {
                 assert_eq!(t, Some(tools));
                 assert_eq!(tc, Some(serde_json::json!("auto")));
+                assert_eq!(p, Some(serde_json::json!({"stop": ["。"], "seed": 7})));
             }
             _ => panic!("应解析为 AiProxyRequest"),
         }
@@ -1371,6 +1417,12 @@ mod tests {
             tool_calls: Some(calls.clone()),
             finish_reason: Some("tool_calls".into()),
             usage: Some(usage.clone()),
+            error_status: Some(401),
+            error_body: Some("{\"error\":{\"code\":\"x\"}}".into()),
+            error_retry_after: Some("17".into()),
+            response_id: Some("chatcmpl-2".into()),
+            model: Some("m-real".into()),
+            system_fingerprint: Some("fp_2".into()),
         };
         let json = serde_json::to_vec(&new_done).unwrap();
         let old: OldControl = serde_json::from_slice(&json).unwrap();
@@ -1388,11 +1440,23 @@ mod tests {
                 tool_calls: tc,
                 finish_reason: fr,
                 usage: u,
+                error_status: es,
+                error_body: eb,
+                error_retry_after: era,
+                response_id: rid,
+                model: md,
+                system_fingerprint: sf,
                 ..
             } => {
                 assert_eq!(tc, Some(calls));
                 assert_eq!(fr, Some("tool_calls".to_string()));
                 assert_eq!(u, Some(usage));
+                assert_eq!(es, Some(401));
+                assert_eq!(eb.as_deref(), Some("{\"error\":{\"code\":\"x\"}}"));
+                assert_eq!(era.as_deref(), Some("17"));
+                assert_eq!(rid.as_deref(), Some("chatcmpl-2"));
+                assert_eq!(md.as_deref(), Some("m-real"));
+                assert_eq!(sf.as_deref(), Some("fp_2"));
             }
             _ => panic!("应解析为 AiProxyDone"),
         }
@@ -1405,6 +1469,12 @@ mod tests {
             tool_calls: None,
             finish_reason: None,
             usage: None,
+            error_status: None,
+            error_body: None,
+            error_retry_after: None,
+            response_id: None,
+            model: None,
+            system_fingerprint: None,
         };
         let bytes = serde_json::to_vec(&plain_done).unwrap();
         assert!(!bytes.windows(7).any(|w| w == b"\"usage\""));
@@ -1419,9 +1489,43 @@ mod tests {
             top_p: None,
             tools: None,
             tool_choice: None,
+            params: None,
         };
         let bytes = serde_json::to_vec(&plain).unwrap();
         assert!(!bytes.windows(7).any(|w| w == b"\"tools\""));
         assert!(!bytes.windows(13).any(|w| w == b"\"tool_choice\""));
+        // Chunk 新字段（QA 282）：思考增量与元信息新→新往返保留、
+        // 旧版影子解析忽略；不带时序列化不出现
+        let chunk = Control::AiProxyChunk {
+            request_id: "r2".into(),
+            delta: String::new(),
+            reasoning: Some("思考增量".into()),
+            response_id: Some("chatcmpl-2".into()),
+            model: Some("m-real".into()),
+            system_fingerprint: Some("fp_2".into()),
+        };
+        let json = serde_json::to_vec(&chunk).unwrap();
+        let back: Control = serde_json::from_slice(&json).unwrap();
+        match back {
+            Control::AiProxyChunk {
+                reasoning: r,
+                response_id: rid,
+                ..
+            } => {
+                assert_eq!(r.as_deref(), Some("思考增量"));
+                assert_eq!(rid.as_deref(), Some("chatcmpl-2"));
+            }
+            _ => panic!("应解析为 AiProxyChunk"),
+        }
+        let plain_chunk = Control::AiProxyChunk {
+            request_id: "r3".into(),
+            delta: "x".into(),
+            reasoning: None,
+            response_id: None,
+            model: None,
+            system_fingerprint: None,
+        };
+        let bytes = serde_json::to_vec(&plain_chunk).unwrap();
+        assert!(!bytes.windows(11).any(|w| w == b"\"reasoning\""));
     }
 }

@@ -1643,8 +1643,21 @@ struct RecvState {
 
 /// 对端代理应答通道的消息（v2.6.1 起）：增量与完成分开建模，
 /// 完成时除错误外还带「思考开关是否真被上游接受」，请求方据此如实提示。
+// Done 变体字段多（收尾全量一次带齐）、增量变体高频小巧：整枚举
+// 按 Done 尺寸对齐的浪费可忽略（每请求同时只存活少量条目），
+// 不为 clippy 的尺寸提示给高频路径加 Box 间接层
+#[allow(clippy::large_enum_variant)]
 enum ProxyRecv {
     Delta(String),
+    /// 思考正文增量（QA 282，A2）：宿主分片的 reasoning 字段。
+    Reasoning(String),
+    /// 响应元信息（QA 282，A7/A9）：宿主在首个分片附带的上游
+    /// 响应 id / 实际执行模型 / system_fingerprint。
+    Meta {
+        id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
+    },
     Done {
         error: Option<String>,
         thinking_applied: Option<bool>,
@@ -1656,6 +1669,17 @@ enum ProxyRecv {
         /// 上游真实用量（QA 280）：宿主随 Done 回传的 usage JSON，
         /// 在此解析成结构化值；旧版宿主无此字段，恒 None。
         usage: Option<bluelink_ai::AiUsage>,
+        /// 上游错误原样（QA 282，A3）：宿主把上游 HTTP 状态码 /
+        /// 错误正文 / Retry-After 随 Done 带回；旧版宿主无此三项，
+        /// 恒 None（退回 error 文案口径）。
+        error_status: Option<u16>,
+        error_body: Option<String>,
+        error_retry_after: Option<String>,
+        /// 响应元信息最终值（QA 282，A7/A9）：同 Meta 字段口径，
+        /// Done 再带一次作准。
+        response_id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
     },
 }
 
@@ -1728,6 +1752,7 @@ impl Drop for HostCancelGuard {
 
 /// 一次 AI 调用的结果：正文 + 思考开关的生效情况
 /// （None = 没带开关或无从得知，如对端是旧版本；Some(false) = 带了但没生效）。
+#[derive(Debug)]
 pub struct AiOutcome {
     pub text: String,
     pub thinking_applied: Option<bool>,
@@ -1740,10 +1765,34 @@ pub struct AiOutcome {
     /// 上游真实用量（QA 280）：直连与转发路径都透传；上游没给
     /// （含旧版宿主）时为 None，出口宁可不回用量也不编数。
     pub usage: Option<bluelink_ai::AiUsage>,
+    /// 思考正文全文（QA 282，A2）：上游 reasoning_content 全文；
+    /// 转发路径由宿主分片的思考增量累积，上游没给时为空串。
+    pub reasoning: String,
+    /// 上游响应元信息（QA 282，A7/A9）：响应 id / 实际执行模型 /
+    /// system_fingerprint；上游没给（含旧版宿主）时为 None，出口
+    /// 侧退回自生成 id 与网关模型名，不冒充上游真值。
+    pub id: Option<String>,
+    pub model: Option<String>,
+    pub system_fingerprint: Option<String>,
 }
 
 /// AI 请求级选项的服务层别名（与 ai 层同构，直接透传）。
 pub type AiCallOptions = bluelink_ai::AiRequestOptions;
+
+/// 流式事件（QA 282）：网关出口消费的统一事件形态——直连路径由
+/// ai 层事件转换而来，转发路径由宿主分片/Done 转换而来（工具调用
+/// 在蓝牙上不逐片拆，由 Done 整段在收尾时逐个补发为分片事件）。
+#[derive(Debug, Clone)]
+pub enum AiStreamEvent {
+    Text(String),
+    Reasoning(String),
+    ToolCallFragment(serde_json::Value),
+    Meta {
+        id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
+    },
+}
 
 /// ㉓ 历史上下文 token 预算（估算口径，见 estimate_tokens）：组装上下文
 /// 时从最新往旧装、装满为止，被丢弃的老内容改走摘要纪要。
@@ -3297,6 +3346,7 @@ impl Node {
                 top_p,
                 tools,
                 tool_choice,
+                params,
                 ..
             }) => {
                 let node = self.clone();
@@ -3310,6 +3360,9 @@ impl Node {
                     // serde default 得 None，按纯聊天处理
                     tools,
                     tool_choice,
+                    // 调用方参数底稿随帧透传（QA 282，A1）；旧版
+                    // 请求方无此字段、serde default 得 None
+                    passthrough: params,
                 };
                 // 取消注册表（QA 277）：serve 结束自动摘除；收到
                 // AiProxyCancel 或会话断开结算时按 request_id 触发。
@@ -3339,27 +3392,11 @@ impl Node {
                     tok.cancel();
                 }
             }
-            Frame::Control(Control::AiProxyChunk { request_id, delta }) => {
-                self.handle_ai_proxy_frame(Control::AiProxyChunk { request_id, delta })
-                    .await;
+            Frame::Control(c @ Control::AiProxyChunk { .. }) => {
+                self.handle_ai_proxy_frame(c).await;
             }
-            Frame::Control(Control::AiProxyDone {
-                request_id,
-                error,
-                thinking_applied,
-                tool_calls,
-                finish_reason,
-                usage,
-            }) => {
-                self.handle_ai_proxy_frame(Control::AiProxyDone {
-                    request_id,
-                    error,
-                    thinking_applied,
-                    tool_calls,
-                    finish_reason,
-                    usage,
-                })
-                .await;
+            Frame::Control(c @ Control::AiProxyDone { .. }) => {
+                self.handle_ai_proxy_frame(c).await;
             }
             Frame::Control(Control::UpdateCheckRequest { req_id, platform }) => {
                 // 中继更新·被请求方：代取更新信息后回结果（慢操作，
@@ -8183,7 +8220,7 @@ impl Node {
                 let applied_of = |applied: bool| opts.thinking.map(|_| applied);
                 if cfg.stream {
                     let mut cb = on_delta;
-                    let (full, applied, usage) = client
+                    let (full, applied, usage, reasoning) = client
                         .chat_stream_opts(msgs, opts, cancel.as_ref(), |d| {
                             if let Some(f) = cb.as_deref_mut() {
                                 f(d);
@@ -8205,9 +8242,15 @@ impl Node {
                         tool_calls: None,
                         finish_reason: None,
                         usage,
+                        // 思考正文随结果带回（QA 282，A2 数据通路）；
+                        // AI 页界面呈现保持现状、不展示思考
+                        reasoning,
+                        id: None,
+                        model: None,
+                        system_fingerprint: None,
                     });
                 }
-                let (full, applied, usage) = client
+                let (full, applied, usage, reasoning) = client
                     .chat_once_opts(msgs, opts, cancel.as_ref())
                     .await
                     .map_err(|e| {
@@ -8228,6 +8271,10 @@ impl Node {
                     tool_calls: None,
                     finish_reason: None,
                     usage,
+                    reasoning,
+                    id: None,
+                    model: None,
+                    system_fingerprint: None,
                 });
             }
             if source == AiSource::Local {
@@ -8299,9 +8346,30 @@ impl Node {
         on_delta: &mut (dyn FnMut(&str) + Send),
         cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
+        // 正文增量口径保留（QA 282 前既有调用方）：内部走事件版，
+        // 只把正文增量转交 on_delta
+        let mut sink = |ev: AiStreamEvent| {
+            if let AiStreamEvent::Text(t) = ev {
+                on_delta(&t);
+            }
+        };
+        self.gateway_chat_events(msgs, opts, &mut sink, cancel)
+            .await
+    }
+
+    /// 网关事件版入口（QA 282）：正文/思考/工具分片/响应元信息以
+    /// AiStreamEvent 随到随发，本地 API 出口据此逐片写出（思考正文
+    /// 与工具分片不再等收尾整段补发）。
+    pub async fn gateway_chat_events(
+        &self,
+        msgs: &[RichMessage],
+        opts: &AiCallOptions,
+        on_event: &mut (dyn FnMut(AiStreamEvent) + Send),
+        cancel: Option<CancelToken>,
+    ) -> Result<AiOutcome, ServiceError> {
         log::log_line("api", &format!("本地 API 网关请求：{} 条消息", msgs.len()));
         let outcome = self
-            .gateway_core(msgs, on_delta, opts, cancel)
+            .gateway_core(msgs, on_event, opts, cancel)
             .await
             .map_err(|e| {
                 // 用户主动停止不记成失败（FF07-4 同口径）
@@ -8323,7 +8391,7 @@ impl Node {
     async fn gateway_core(
         &self,
         msgs: &[RichMessage],
-        on_delta: &mut (dyn FnMut(&str) + Send),
+        on_event: &mut (dyn FnMut(AiStreamEvent) + Send),
         opts: &AiCallOptions,
         cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
@@ -8341,7 +8409,26 @@ impl Node {
             let applied_of = |applied: bool| opts.thinking.map(|_| applied);
             if cfg.stream {
                 let out = client
-                    .chat_rich_stream_opts(msgs, opts, cancel.as_ref(), |d| on_delta(d))
+                    .chat_rich_stream_events(msgs, opts, cancel.as_ref(), |ev| {
+                        on_event(match ev {
+                            bluelink_ai::RichStreamEvent::Text(t) => AiStreamEvent::Text(t),
+                            bluelink_ai::RichStreamEvent::Reasoning(r) => {
+                                AiStreamEvent::Reasoning(r)
+                            }
+                            bluelink_ai::RichStreamEvent::ToolCallFragment(f) => {
+                                AiStreamEvent::ToolCallFragment(f)
+                            }
+                            bluelink_ai::RichStreamEvent::Meta {
+                                id,
+                                model,
+                                system_fingerprint,
+                            } => AiStreamEvent::Meta {
+                                id,
+                                model,
+                                system_fingerprint,
+                            },
+                        });
+                    })
                     .await
                     .map_err(|e| {
                         // 用户主动停止不记成失败（FF07-4 同口径）
@@ -8358,6 +8445,10 @@ impl Node {
                     tool_calls: out.tool_calls,
                     finish_reason: out.finish_reason,
                     usage: out.usage,
+                    reasoning: out.reasoning,
+                    id: out.id,
+                    model: out.model,
+                    system_fingerprint: out.system_fingerprint,
                 });
             }
             let out = client
@@ -8372,13 +8463,46 @@ impl Node {
                     }
                     e
                 })?;
-            on_delta(&out.text);
+            // 非流式配置：由完整结果合成事件序列（思考→正文→逐个
+            // 工具分片），出口侧与流式同形态拼装（QA 282）
+            if out.id.is_some() || out.model.is_some() || out.system_fingerprint.is_some() {
+                on_event(AiStreamEvent::Meta {
+                    id: out.id.clone(),
+                    model: out.model.clone(),
+                    system_fingerprint: out.system_fingerprint.clone(),
+                });
+            }
+            if !out.reasoning.is_empty() {
+                on_event(AiStreamEvent::Reasoning(out.reasoning.clone()));
+            }
+            if !out.text.is_empty() {
+                on_event(AiStreamEvent::Text(out.text.clone()));
+            }
+            if let Some(calls) = out.tool_calls.as_ref().and_then(|c| c.as_array()) {
+                for (i, call) in calls.iter().enumerate() {
+                    let mut frag = call.clone();
+                    // 元素不是对象就不是合法工具调用（无处安放
+                    // index、出口也拼不起来）：跳过不发（评审
+                    // QA 282）
+                    let Some(obj) = frag.as_object_mut() else {
+                        continue;
+                    };
+                    if obj.get("index").is_none() {
+                        obj.insert("index".to_string(), serde_json::Value::from(i as u64));
+                    }
+                    on_event(AiStreamEvent::ToolCallFragment(frag));
+                }
+            }
             return Ok(AiOutcome {
                 text: out.text,
                 thinking_applied: applied_of(out.thinking_applied),
                 tool_calls: out.tool_calls,
                 finish_reason: out.finish_reason,
                 usage: out.usage,
+                reasoning: out.reasoning,
+                id: out.id,
+                model: out.model,
+                system_fingerprint: out.system_fingerprint,
             });
         }
         if self.is_connected().await {
@@ -8387,7 +8511,7 @@ impl Node {
                 &format!("AI 网关请求路由：经对方设备转发（{} 条消息）", msgs.len()),
             );
             return self
-                .proxy_to_peer_rich(msgs, Some(on_delta), opts, cancel)
+                .proxy_to_peer_rich_events(msgs, on_event, opts, cancel)
                 .await
                 .map_err(|e| {
                     // 用户主动停止不记成失败（FF07-4 同口径）
@@ -8409,7 +8533,11 @@ impl Node {
     /// = 明确报错，绝不把半截正文当成功，更不许无限期挂死）。任一
     /// 出口都摘除等待者，本 future 被外部 abort/drop 时由 RAII
     /// 守卫兜底摘除（FF08-3）。
-    /// 返回（正文，思考生效，工具调用，结束原因，上游真实用量）。
+    /// QA 282：返回完整 AiOutcome（思考全文与响应元信息在内）；
+    /// on_event 给定时，思考/元信息随到随发，工具调用在 Done 时
+    /// 逐个补发为分片事件（蓝牙上不逐片拆，见 AiStreamEvent 注）；
+    /// 宿主带回上游错误原样（error_status 在场）时重建 UpstreamRaw，
+    /// 让本地 API 出口能把状态码与错误体原样回给调用方（A3）。
     #[allow(clippy::too_many_arguments)]
     async fn wait_proxy_reply(
         &self,
@@ -8417,23 +8545,21 @@ impl Node {
         request_id: &str,
         rx: &mut tokio::sync::mpsc::Receiver<ProxyRecv>,
         mut on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
+        mut on_event: Option<&mut (dyn FnMut(AiStreamEvent) + Send)>,
         cancel: Option<CancelToken>,
         wait_timeout: std::time::Duration,
-    ) -> Result<
-        (
-            String,
-            Option<bool>,
-            Option<serde_json::Value>,
-            Option<String>,
-            Option<bluelink_ai::AiUsage>,
-        ),
-        ServiceError,
-    > {
-        let mut full = String::new();
-        let mut thinking_applied: Option<bool> = None;
-        let mut tool_calls: Option<serde_json::Value> = None;
-        let mut finish_reason: Option<String> = None;
-        let mut usage: Option<bluelink_ai::AiUsage> = None;
+    ) -> Result<AiOutcome, ServiceError> {
+        let mut outcome = AiOutcome {
+            text: String::new(),
+            thinking_applied: None,
+            tool_calls: None,
+            finish_reason: None,
+            usage: None,
+            reasoning: String::new(),
+            id: None,
+            model: None,
+            system_fingerprint: None,
+        };
         let cancel_wait = async {
             match &cancel {
                 Some(t) => t.cancelled().await,
@@ -8476,7 +8602,38 @@ impl Node {
                     if let Some(f) = on_delta.as_deref_mut() {
                         f(&delta);
                     }
-                    full.push_str(&delta);
+                    if let Some(f) = on_event.as_deref_mut() {
+                        f(AiStreamEvent::Text(delta.clone()));
+                    }
+                    outcome.text.push_str(&delta);
+                }
+                ProxyRecv::Reasoning(r) => {
+                    if let Some(f) = on_event.as_deref_mut() {
+                        f(AiStreamEvent::Reasoning(r.clone()));
+                    }
+                    outcome.reasoning.push_str(&r);
+                }
+                ProxyRecv::Meta {
+                    id,
+                    model,
+                    system_fingerprint,
+                } => {
+                    if id.is_some() {
+                        outcome.id = id.clone();
+                    }
+                    if model.is_some() {
+                        outcome.model = model.clone();
+                    }
+                    if system_fingerprint.is_some() {
+                        outcome.system_fingerprint = system_fingerprint.clone();
+                    }
+                    if let Some(f) = on_event.as_deref_mut() {
+                        f(AiStreamEvent::Meta {
+                            id,
+                            model,
+                            system_fingerprint,
+                        });
+                    }
                 }
                 ProxyRecv::Done {
                     error,
@@ -8484,11 +8641,55 @@ impl Node {
                     tool_calls: tc,
                     finish_reason: fr,
                     usage: u,
+                    error_status,
+                    error_body,
+                    error_retry_after,
+                    response_id,
+                    model,
+                    system_fingerprint,
                 } => {
-                    thinking_applied = applied;
-                    tool_calls = tc;
-                    finish_reason = fr;
-                    usage = u;
+                    outcome.thinking_applied = applied;
+                    outcome.tool_calls = tc;
+                    outcome.finish_reason = fr;
+                    outcome.usage = u;
+                    if response_id.is_some() {
+                        outcome.id = response_id;
+                    }
+                    if model.is_some() {
+                        outcome.model = model;
+                    }
+                    if system_fingerprint.is_some() {
+                        outcome.system_fingerprint = system_fingerprint;
+                    }
+                    // 工具调用补发为分片事件（QA 282）：逐个带 index，
+                    // 出口侧与直连路径同形态拼装
+                    if let (Some(f), Some(calls)) = (
+                        on_event.as_deref_mut(),
+                        outcome.tool_calls.as_ref().and_then(|c| c.as_array()),
+                    ) {
+                        for (i, call) in calls.iter().enumerate() {
+                            let mut frag = call.clone();
+                            if frag.get("index").is_none() {
+                                if let Some(obj) = frag.as_object_mut() {
+                                    obj.insert(
+                                        "index".to_string(),
+                                        serde_json::Value::from(i as u64),
+                                    );
+                                }
+                            }
+                            f(AiStreamEvent::ToolCallFragment(frag));
+                        }
+                    }
+                    if let Some(status) = error_status {
+                        // 上游错误原样重建（A3）：正文缺失时用宿主的
+                        // 文案垫底，仍按上游错误形态回出口
+                        break Err(bluelink_ai::AiError::UpstreamRaw {
+                            status,
+                            body: error_body.or(error).unwrap_or_default(),
+                            retry_after: error_retry_after,
+                        }
+                        .into());
+                    }
                     if let Some(e) = error {
                         break Err(ServiceError::Other(e));
                     }
@@ -8510,15 +8711,15 @@ impl Node {
             )
             .await;
         }
-        result.map(|_| (full, thinking_applied, tool_calls, finish_reason, usage))
+        result.map(|_| outcome)
     }
 
     /// 富消息版对端转发：消息经 serde 原样过线（字段一个不少），
     /// 接收与等待逻辑与 proxy_to_peer 相同。
-    async fn proxy_to_peer_rich(
+    async fn proxy_to_peer_rich_events(
         &self,
         msgs: &[RichMessage],
-        on_delta: Option<&mut (dyn FnMut(&str) + Send)>,
+        on_event: &mut (dyn FnMut(AiStreamEvent) + Send),
         opts: &AiCallOptions,
         cancel: Option<CancelToken>,
     ) -> Result<AiOutcome, ServiceError> {
@@ -8549,33 +8750,32 @@ impl Node {
                 // 按纯文本回复，本侧据 Done 里有无 tool_calls 如实退化
                 tools: opts.tools.clone(),
                 tool_choice: opts.tool_choice.clone(),
+                // 调用方参数底稿随帧（QA 282，A1）：新版宿主据此组装
+                // 上游请求体，长尾参数经转发不丢；旧版宿主忽略
+                params: opts.passthrough.clone(),
             }))
             .await
         {
             self.proxy_waiters.lock().await.remove(&request_id);
             return Err(e.into());
         }
-        let (full, thinking_applied, tool_calls, finish_reason, usage) = self
+        let outcome = self
             .wait_proxy_reply(
                 &session,
                 &request_id,
                 &mut rx,
-                on_delta,
+                None,
+                Some(on_event),
                 cancel,
                 AI_PROXY_WAIT_TIMEOUT,
             )
             .await?;
-        // 纯工具调用回复正文可为空：正文与工具调用都空才算对方没给出东西
-        if full.is_empty() && tool_calls.is_none() {
+        // 纯工具调用回复正文可为空：正文、工具调用与思考都空才算
+        // 对方没给出东西（只有思考也是有效输出，评审 QA 282）
+        if outcome.text.is_empty() && outcome.tool_calls.is_none() && outcome.reasoning.is_empty() {
             return Err(ServiceError::Other("对方未能提供 AI 代理".into()));
         }
-        Ok(AiOutcome {
-            text: full,
-            thinking_applied,
-            tool_calls,
-            finish_reason,
-            usage,
-        })
+        Ok(outcome)
     }
 
     /// 本机当前生效的 AI 模型名（本地接口 /v1/models 用）：本机配置优先，
@@ -8623,43 +8823,69 @@ impl Node {
                 // 纯文本路径不发起工具调用（QA 276）：恒不带
                 tools: None,
                 tool_choice: None,
+                // 纯文本路径无调用方底稿（QA 282）：恒不带
+                params: None,
             }))
             .await
         {
             self.proxy_waiters.lock().await.remove(&request_id);
             return Err(e.into());
         }
-        let (full, thinking_applied, .., usage) = self
+        let outcome = self
             .wait_proxy_reply(
                 &session,
                 &request_id,
                 &mut rx,
                 on_delta,
+                None,
                 cancel,
                 AI_PROXY_WAIT_TIMEOUT,
             )
             .await?;
-        if full.is_empty() {
+        if outcome.text.is_empty() && outcome.reasoning.is_empty() {
             return Err(ServiceError::Other("对方未能提供 AI 代理".into()));
         }
         Ok(AiOutcome {
-            text: full,
-            thinking_applied,
             tool_calls: None,
             finish_reason: None,
-            usage,
+            ..outcome
         })
     }
 
     async fn handle_ai_proxy_frame(&self, c: Control) {
         match c {
-            Control::AiProxyChunk { request_id, delta } => {
-                // 空分片不入等待通道（转发端已滤空片，这里再防一手混版对端）。
-                if delta.is_empty() {
+            Control::AiProxyChunk {
+                request_id,
+                delta,
+                reasoning,
+                response_id,
+                model,
+                system_fingerprint,
+            } => {
+                let has_meta =
+                    response_id.is_some() || model.is_some() || system_fingerprint.is_some();
+                // 全空分片不入等待通道（转发端已滤空片，这里再防一手
+                // 混版对端）；QA 282 起带思考或元信息的分片即使正文
+                // 为空也必须入通道，不许按旧口径整片丢弃。
+                if delta.is_empty() && reasoning.is_none() && !has_meta {
                     return;
                 }
                 if let Some(tx) = self.proxy_waiters.lock().await.get(&request_id) {
-                    let _ = tx.send(ProxyRecv::Delta(delta)).await;
+                    if has_meta {
+                        let _ = tx
+                            .send(ProxyRecv::Meta {
+                                id: response_id,
+                                model,
+                                system_fingerprint,
+                            })
+                            .await;
+                    }
+                    if let Some(r) = reasoning {
+                        let _ = tx.send(ProxyRecv::Reasoning(r)).await;
+                    }
+                    if !delta.is_empty() {
+                        let _ = tx.send(ProxyRecv::Delta(delta)).await;
+                    }
                 }
             }
             Control::AiProxyDone {
@@ -8669,6 +8895,12 @@ impl Node {
                 tool_calls,
                 finish_reason,
                 usage,
+                error_status,
+                error_body,
+                error_retry_after,
+                response_id,
+                model,
+                system_fingerprint,
             } => {
                 if let Some(tx) = self.proxy_waiters.lock().await.get(&request_id) {
                     let _ = tx
@@ -8680,6 +8912,12 @@ impl Node {
                             // 帧里是 JSON 对象，在此解析成结构化用量；
                             // 形态不对（旧版/异常宿主）按没给处理，不编数
                             usage: usage.as_ref().and_then(bluelink_ai::AiUsage::parse),
+                            error_status,
+                            error_body,
+                            error_retry_after,
+                            response_id,
+                            model,
+                            system_fingerprint,
                         })
                         .await;
                 }
@@ -8755,6 +8993,12 @@ impl Node {
                     tool_calls: None,
                     finish_reason: None,
                     usage: None,
+                    error_status: None,
+                    error_body: None,
+                    error_retry_after: None,
+                    response_id: None,
+                    model: None,
+                    system_fingerprint: None,
                 }))
                 .await?;
             return Ok(());
@@ -8771,6 +9015,12 @@ impl Node {
                     tool_calls: None,
                     finish_reason: None,
                     usage: None,
+                    error_status: None,
+                    error_body: None,
+                    error_retry_after: None,
+                    response_id: None,
+                    model: None,
+                    system_fingerprint: None,
                 }))
                 .await?;
             return Ok(());
@@ -8798,33 +9048,109 @@ impl Node {
             })
             .sum();
         let client = AiClient::new(cfg.clone());
-        // 增量先入通道、由转发任务顺序发出，保证分片先于 Done 到达（不能逐段 spawn，会乱序）
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(64);
+        // 事件先入通道、由转发任务顺序发出，保证分片先于 Done 到达
+        // （不能逐段 spawn，会乱序）。QA 282：通道承载事件版——
+        // 正文/思考增量各成一帧，响应元信息附在首个出站分片上。
+        enum HostFwd {
+            Text(String),
+            Reasoning(String),
+            Meta {
+                id: Option<String>,
+                model: Option<String>,
+                system_fingerprint: Option<String>,
+            },
+        }
+        // 无界通道（评审 QA 282）：事件回调是同步的、转发任务受
+        // 蓝牙发送速度限制，有界通道满时 try_send 会静默丢增量；
+        // 无界的内存占用与响应全文同量级（客户端本就全量累积）
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<HostFwd>();
         let conn_fwd = session.conn.clone();
         let rid_fwd = request_id.clone();
         let forwarder = tokio::spawn(async move {
-            while let Some(d) = rx.recv().await {
-                // 空增量不转发：上游流式首片常只有角色、内容为空，而请求端把
-                // 「空增量」保留作 Done 的结束哨兵，转发空片会让对方误判结束。
-                if d.is_empty() {
+            // 元信息待附着：Meta 事件先到、先攒着，附在首个出站分片
+            // 上（同一响应内恒定）；全程无分片时只随 Done 带回
+            let mut pending_meta: Option<(Option<String>, Option<String>, Option<String>)> = None;
+            while let Some(item) = rx.recv().await {
+                let (delta, reasoning) = match item {
+                    HostFwd::Meta {
+                        id,
+                        model,
+                        system_fingerprint,
+                    } => {
+                        pending_meta = Some((id, model, system_fingerprint));
+                        continue;
+                    }
+                    HostFwd::Text(t) => (t, None),
+                    HostFwd::Reasoning(r) => {
+                        // 空思考增量按无增量处理：Some("") 会绕过
+                        // 下面的全空片判定、白占一帧并抢走待附着的
+                        // 元信息（评审 QA 282）
+                        (String::new(), if r.is_empty() { None } else { Some(r) })
+                    }
+                };
+                // 全空分片不转发：上游流式首片常只有角色、内容为空，
+                // 转发空片纯属浪费帧（请求侧对全空片亦整片丢弃）
+                if delta.is_empty() && reasoning.is_none() {
                     continue;
                 }
+                let (mid, mmodel, mfp) = pending_meta.take().unwrap_or((None, None, None));
                 let _ = conn_fwd
                     .send(&Frame::Control(Control::AiProxyChunk {
                         request_id: rid_fwd.clone(),
-                        delta: d,
+                        delta,
+                        reasoning,
+                        response_id: mid,
+                        model: mmodel,
+                        system_fingerprint: mfp,
                     }))
                     .await;
             }
         });
         let result = client
-            .chat_rich_stream_opts(&msgs, opts, Some(&cancel), |delta| {
-                let _ = tx.try_send(delta.to_string());
+            .chat_rich_stream_events(&msgs, opts, Some(&cancel), |ev| {
+                match ev {
+                    bluelink_ai::RichStreamEvent::Text(t) => {
+                        let _ = tx.send(HostFwd::Text(t));
+                    }
+                    bluelink_ai::RichStreamEvent::Reasoning(r) => {
+                        let _ = tx.send(HostFwd::Reasoning(r));
+                    }
+                    bluelink_ai::RichStreamEvent::Meta {
+                        id,
+                        model,
+                        system_fingerprint,
+                    } => {
+                        let _ = tx.send(HostFwd::Meta {
+                            id,
+                            model,
+                            system_fingerprint,
+                        });
+                    }
+                    // 工具调用不在蓝牙上逐片拆（QA 276 既有设计）：
+                    // 整段随 Done 回传，请求侧在 Done 时逐个补发
+                    bluelink_ai::RichStreamEvent::ToolCallFragment(_) => {}
+                }
             })
             .await;
         drop(tx);
         let _ = forwarder.await;
-        let (error, thinking_applied, tool_calls, finish_reason, usage) = match &result {
+        // Done 组装（QA 282）：成功带元信息权威值；上游错误带状态码
+        // 与正文原样，请求方据此重建上游错误回本地 API 调用方（A3）
+        let mut done = Control::AiProxyDone {
+            request_id,
+            error: None,
+            thinking_applied: None,
+            tool_calls: None,
+            finish_reason: None,
+            usage: None,
+            error_status: None,
+            error_body: None,
+            error_retry_after: None,
+            response_id: None,
+            model: None,
+            system_fingerprint: None,
+        };
+        match &result {
             Ok(out) => {
                 self.add_proxy_stats(prompt_chars + out.text.chars().count() as u64);
                 log::log_line(
@@ -8835,43 +9161,72 @@ impl Node {
                         out.text.chars().count()
                     ),
                 );
-                (
-                    None,
-                    opts.thinking.map(|_| out.thinking_applied),
+                if let Control::AiProxyDone {
+                    thinking_applied,
+                    tool_calls,
+                    finish_reason,
+                    usage,
+                    response_id,
+                    model,
+                    system_fingerprint,
+                    ..
+                } = &mut done
+                {
+                    *thinking_applied = opts.thinking.map(|_| out.thinking_applied);
                     // 工具调用整段随 Done 回传（QA 276）；旧版请求方
                     // 忽略该字段、退化为纯文本，不假装成功
-                    out.tool_calls.clone(),
-                    out.finish_reason.clone(),
-                    // 上游真实用量随 Done 回传（QA 280）；上游没给
-                    // 则不带，请求方出口如实不回用量
-                    out.usage.map(|u| u.to_json()),
-                )
+                    *tool_calls = out.tool_calls.clone();
+                    *finish_reason = out.finish_reason.clone();
+                    // 上游真实用量随 Done 回传（QA 280/282 底稿口径）；
+                    // 上游没给则不带，请求方出口如实不回用量
+                    *usage = out.usage.as_ref().map(|u| u.to_json());
+                    *response_id = out.id.clone();
+                    *model = out.model.clone();
+                    *system_fingerprint = out.system_fingerprint.clone();
+                }
             }
             Err(bluelink_ai::AiError::Cancelled) => {
                 // 对方点了停止（AiProxyCancel 帧）或会话已断开：生成
                 // 已中止、不计统计；Done 照常回（对方多半已不再等，
                 // 帧层无等待者时自动丢弃，无害）。
                 log::log_line("ai", "AI 转发已取消：对方停止了本次生成");
-                (Some("对方已取消本次生成".into()), None, None, None, None)
+                if let Control::AiProxyDone { error, .. } = &mut done {
+                    *error = Some("对方已取消本次生成".into());
+                }
+            }
+            Err(bluelink_ai::AiError::UpstreamRaw {
+                status,
+                body,
+                retry_after,
+            }) => {
+                // 上游错误原样随 Done 带回（A3）：error 文案保留给
+                // 旧版请求方与日志，正文与状态码给新版请求方重建
+                let brief: String = body.chars().take(120).collect();
+                log::log_line("ai", &format!("AI 转发失败：上游 {status} {brief}"));
+                if let Control::AiProxyDone {
+                    error,
+                    error_status,
+                    error_body,
+                    error_retry_after,
+                    ..
+                } = &mut done
+                {
+                    *error = Some(format!("对方 AI 上游返回错误（HTTP {status}）：{brief}"));
+                    *error_status = Some(*status);
+                    *error_body = Some(body.clone());
+                    *error_retry_after = retry_after.clone();
+                }
             }
             Err(e) => {
                 // 上游错误原文截断后记日志（文案含状态码、不含密钥）
                 let brief: String = e.to_string().chars().take(120).collect();
                 log::log_line("ai", &format!("AI 转发失败：上游返回 {brief}"));
-                (Some(e.to_string()), None, None, None, None)
+                if let Control::AiProxyDone { error, .. } = &mut done {
+                    *error = Some(e.to_string());
+                }
             }
         };
-        session
-            .conn
-            .send(&Frame::Control(Control::AiProxyDone {
-                request_id,
-                error,
-                thinking_applied,
-                tool_calls,
-                finish_reason,
-                usage,
-            }))
-            .await?;
+        session.conn.send(&Frame::Control(done)).await?;
         Ok(())
     }
 }
@@ -10697,6 +11052,7 @@ mod qa277_cancel_tests {
                 &mut rx,
                 None,
                 None,
+                None,
                 std::time::Duration::from_millis(300),
             )
             .await;
@@ -10794,6 +11150,56 @@ mod qa280_usage_tests {
         format!("http://127.0.0.1:{port}")
     }
 
+    /// 带状态码的桩上游（QA 282 错误透传环回用）：回给定状态行与
+    /// 正文，可附额外响应头（如 retry-after）。
+    fn 桩上游状态(状态行: &str, 响应正文: String, 额外头: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = 状态行.to_string();
+        let extra = 额外头.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n{响应正文}",
+                响应正文.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
     async fn 桩节点(地址: String, 流式: bool, 区分: &str) -> (Arc<Node>, PathBuf) {
         let base =
             std::env::temp_dir().join(format!("bl-qa280-test-{}-{}", 区分, std::process::id()));
@@ -10810,11 +11216,14 @@ mod qa280_usage_tests {
         (node, base)
     }
 
-    const 已知用量: bluelink_ai::AiUsage = bluelink_ai::AiUsage {
-        prompt_tokens: 432,
-        completion_tokens: 21,
-        total_tokens: 453,
-    };
+    /// QA 282 起 AiUsage 带底稿字段、不再是 const 可构造的纯数值
+    /// 结构：已知用量统一经 parse 从上游形态 JSON 构造。
+    fn 已知用量() -> bluelink_ai::AiUsage {
+        bluelink_ai::AiUsage::parse(&serde_json::json!({
+            "prompt_tokens": 432, "completion_tokens": 21, "total_tokens": 453
+        }))
+        .expect("已知用量应可解析")
+    }
 
     /// 非流式直连：响应体 usage 逐项带回。
     #[tokio::test]
@@ -10829,7 +11238,7 @@ mod qa280_usage_tests {
             .await
             .expect("网关调用应成功");
         assert_eq!(out.text, "你好");
-        assert_eq!(out.usage, Some(已知用量));
+        assert_eq!(out.usage, Some(已知用量()));
     }
 
     /// 流式直连：末尾 usage 分片逐项带回。
@@ -10850,7 +11259,7 @@ mod qa280_usage_tests {
             .await
             .expect("网关调用应成功");
         assert_eq!(out.text, "你好");
-        assert_eq!(out.usage, Some(已知用量));
+        assert_eq!(out.usage, Some(已知用量()));
     }
 
     // ---- 转发环回：接线脚手架同 qa277 口径（泵驱动 handle_frame） ----
@@ -10942,6 +11351,190 @@ mod qa280_usage_tests {
             .await
             .expect("转发调用应成功");
         assert_eq!(out.text, "你好");
-        assert_eq!(out.usage, Some(已知用量), "转发路径用量必须逐项一致");
+        assert_eq!(out.usage, Some(已知用量()), "转发路径用量必须逐项一致");
+    }
+
+    /// QA 281 转发：宿主上游回带 DeepSeek 形态缓存命中的 SSE，
+    /// 请求方经 AiProxyDone 必须把命中数逐项带回（帧内 JSON 走
+    /// OpenAI 标准形态中转，解析端两家形态都认，一环不许丢）。
+    #[tokio::test]
+    async fn 转发环回带回缓存命中() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":432,\"completion_tokens\":21,\"total_tokens\":453,\"prompt_cache_hit_tokens\":384,\"prompt_cache_miss_tokens\":48}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let addr = 桩上游(sse.to_string(), "text/event-stream");
+        let (host, host_dir) = 桩节点(addr, true, "fwd-host-c").await;
+        host.storage.set_setting("ai_proxy_allow", "1").unwrap();
+        let (req, req_dir) = 桩节点(String::new(), true, "fwd-req-c").await;
+        // 请求方不配本机 AI（空地址即未就绪），强制走转发
+        req.set_ai_config(None).await;
+        let (conn_r, conn_h) = bluelink_transport::loopback_pair();
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let session_h = 测试会话(conn_h, "req-dev", "请求机", "conv-h");
+        *req.peer.lock().await = Some(session_r.clone());
+        *host.peer.lock().await = Some(session_h.clone());
+        let 泵1 = {
+            let (n, s) = (req.clone(), session_r.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let 泵2 = {
+            let (n, s) = (host.clone(), session_h.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let _守卫 = 接线守卫 {
+            _泵组: vec![泵1, 泵2],
+            _目录: vec![host_dir, req_dir],
+        };
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let out = req
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("转发调用应成功");
+        assert_eq!(out.text, "你好");
+        // QA 282 起 AiUsage 带底稿：宿主出口 JSON 成为请求方底稿，
+        // 结构直比不再成立——按出口形态逐项对账（标准三项 + 命中数
+        // + DeepSeek 原生 hit/miss 字段经两跳仍在）
+        let u = out.usage.expect("应带回用量");
+        assert_eq!(u.prompt_tokens, 432);
+        assert_eq!(u.completion_tokens, 21);
+        assert_eq!(u.total_tokens, 453);
+        assert_eq!(u.cached_tokens, Some(384), "转发路径缓存命中必须逐项一致");
+        let j = u.to_json();
+        assert_eq!(j["prompt_tokens_details"]["cached_tokens"], 384);
+        assert_eq!(j["prompt_cache_hit_tokens"], 384);
+        assert_eq!(j["prompt_cache_miss_tokens"], 48);
+    }
+
+    /// QA 282 转发环回：宿主上游回带思考正文与响应元信息的 SSE，
+    /// 请求方必须经分片帧把思考增量、响应 id 与实际模型逐项带回
+    /// （A2/A7/A9 的蓝牙一跳对账）。
+    #[tokio::test]
+    async fn 转发环回带回思考与元信息() {
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-lb1\",\"model\":\"deepseek-reasoner\",\"system_fingerprint\":\"fp_lb\",\"choices\":[{\"delta\":{\"reasoning_content\":\"先想\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-lb1\",\"model\":\"deepseek-reasoner\",\"system_fingerprint\":\"fp_lb\",\"choices\":[{\"delta\":{\"reasoning_content\":\"再想\",\"content\":\"答\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-lb1\",\"model\":\"deepseek-reasoner\",\"system_fingerprint\":\"fp_lb\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let addr = 桩上游(sse.to_string(), "text/event-stream");
+        let (host, host_dir) = 桩节点(addr, true, "fwd-host-r").await;
+        host.storage.set_setting("ai_proxy_allow", "1").unwrap();
+        let (req, req_dir) = 桩节点(String::new(), true, "fwd-req-r").await;
+        req.set_ai_config(None).await;
+        let (conn_r, conn_h) = bluelink_transport::loopback_pair();
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let session_h = 测试会话(conn_h, "req-dev", "请求机", "conv-h");
+        *req.peer.lock().await = Some(session_r.clone());
+        *host.peer.lock().await = Some(session_h.clone());
+        let 泵1 = {
+            let (n, s) = (req.clone(), session_r.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let 泵2 = {
+            let (n, s) = (host.clone(), session_h.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let _守卫 = 接线守卫 {
+            _泵组: vec![泵1, 泵2],
+            _目录: vec![host_dir, req_dir],
+        };
+        let msgs = vec![RichMessage::text("user", "想一想")];
+        let mut events: Vec<AiStreamEvent> = Vec::new();
+        let mut sink = |ev: AiStreamEvent| events.push(ev);
+        let out = req
+            .gateway_chat_events(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect("转发调用应成功");
+        assert_eq!(out.text, "答");
+        assert_eq!(out.reasoning, "先想再想");
+        assert_eq!(out.id.as_deref(), Some("chatcmpl-lb1"));
+        assert_eq!(out.model.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(out.system_fingerprint.as_deref(), Some("fp_lb"));
+        // 事件侧：思考增量两片、Meta 至少一片、正文一片
+        let reasoning_events = events
+            .iter()
+            .filter(|e| matches!(e, AiStreamEvent::Reasoning(_)))
+            .count();
+        assert_eq!(reasoning_events, 2, "思考增量应逐片到达请求方");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AiStreamEvent::Meta { id: Some(i), .. } if i == "chatcmpl-lb1")));
+    }
+
+    /// QA 282 转发环回：宿主上游回 401 JSON 错误，请求方必须拿到
+    /// UpstreamRaw 重建（状态码与错误正文逐项一致），而不是被压
+    /// 成一句文案（A3 的蓝牙一跳对账）。
+    #[tokio::test]
+    async fn 转发环回带回上游错误原样() {
+        let body = r#"{"error":{"message":"Authentication Fails","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#;
+        let addr = 桩上游状态("401 Unauthorized", body.to_string(), "");
+        let (host, host_dir) = 桩节点(addr, true, "fwd-host-e").await;
+        host.storage.set_setting("ai_proxy_allow", "1").unwrap();
+        let (req, req_dir) = 桩节点(String::new(), true, "fwd-req-e").await;
+        req.set_ai_config(None).await;
+        let (conn_r, conn_h) = bluelink_transport::loopback_pair();
+        let session_r = 测试会话(conn_r, "host-dev", "宿主机", "conv-r");
+        let session_h = 测试会话(conn_h, "req-dev", "请求机", "conv-h");
+        *req.peer.lock().await = Some(session_r.clone());
+        *host.peer.lock().await = Some(session_h.clone());
+        let 泵1 = {
+            let (n, s) = (req.clone(), session_r.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let 泵2 = {
+            let (n, s) = (host.clone(), session_h.clone());
+            tokio::spawn(async move {
+                while let Ok(f) = s.conn.recv().await {
+                    let _ = n.handle_frame(&s, f).await;
+                }
+            })
+        };
+        let _守卫 = 接线守卫 {
+            _泵组: vec![泵1, 泵2],
+            _目录: vec![host_dir, req_dir],
+        };
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let mut sink = |_: &str| {};
+        let err = req
+            .gateway_chat(&msgs, &AiCallOptions::default(), &mut sink, None)
+            .await
+            .expect_err("上游 401 应以错误收尾");
+        match err {
+            ServiceError::Ai(bluelink_ai::AiError::UpstreamRaw {
+                status,
+                body: b,
+                retry_after,
+            }) => {
+                assert_eq!(status, 401);
+                assert_eq!(b, body, "错误正文必须逐字节一致");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("应为 UpstreamRaw 重建，实际：{other}"),
+        }
     }
 }

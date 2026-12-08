@@ -29,6 +29,11 @@ pub struct RichMessage {
     pub tool_call_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    /// 其余字段原样携带（QA 282，A8）：name 等已知字段之外的键经
+    /// flatten 收进这里、序列化时原样吐回——消息在网关里只换形态
+    /// 不丢字段（全透传口径），不再按五字段白名单收窄。
+    #[serde(default, flatten, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RichMessage {
@@ -40,6 +45,7 @@ impl RichMessage {
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -69,14 +75,17 @@ pub fn rich_content_text(content: Option<&serde_json::Value>) -> String {
 }
 
 /// 把富消息规范化为可直接发给上游的 JSON 消息数组（#13 核心修复）。
-/// 规则全部来自真 DeepSeek 接口的实测验收（2026-11-21 二分复现）：
-/// - 纯长历史（200 条、56 万 token）本身不被拒，被拒的只有消息形态；
-/// - assistant 的 content=null 且无 tool_calls/reasoning_content → 400，
-///   规范化为 content:""（空串实测可过）；
-/// - role=tool 的消息若找不到带匹配 tool_calls 的前置 assistant → 400，
-///   降级为 user 消息（内容不变），保证整段历史可达；
-/// - 分段数组 content 压平为文本（文本模型不收图片段）；
-/// - 规范的 tool 配对（assistant 带 tool_calls + content=null）原样保留。
+/// QA 282（A8）起改「底稿 + 最小修正」姿势：消息先按原样序列化
+/// （content 分段数组、name 等扩展字段、未知 role 全部原样），
+/// 只做两处有真 DeepSeek 实测依据的修正（2026-11-21 二分复现）：
+/// 一是 assistant 的 content 缺失且无 tool_calls/reasoning_content
+/// 时上游回 400，故补 content:""（空串实测可过）；带 tool_calls 时
+/// content 显式置 null（规范形态，实测可过）。二是 role=tool 的
+/// 消息若找不到带匹配 tool_calls 的前置 assistant 时上游回 400，
+/// 故降级为 user（有意行为，实测依据同上）：内容与扩展字段不丢，
+/// 仅摘除对 user 无意义且可能触发上游校验的 tool_call_id。
+/// 其余一律原样——旧版在此把分段数组压平纯文本（图片段静默丢
+/// 弃）、未知 role 压成 user，都是白名单收窄，不再重演。
 pub fn normalize_messages(msgs: &[RichMessage]) -> Vec<serde_json::Value> {
     // 先算每条 tool 消息是否有合法前置：向前跳过连续 tool 消息，
     // 找到最近的 assistant，检查其 tool_calls 是否含本条的 id。
@@ -115,42 +124,55 @@ pub fn normalize_messages(msgs: &[RichMessage]) -> Vec<serde_json::Value> {
     msgs.iter()
         .enumerate()
         .map(|(i, m)| {
-            let text = rich_content_text(m.content.as_ref());
+            // 底稿：消息原样序列化（扩展字段经 flatten 一并带出）
+            let mut v = serde_json::to_value(m).unwrap_or_else(|_| {
+                serde_json::json!({"role": m.role, "content": rich_content_text(m.content.as_ref())})
+            });
             let has_calls = m
                 .tool_calls
                 .as_ref()
                 .map(|t| t.as_array().map(|a| !a.is_empty()).unwrap_or(false))
                 .unwrap_or(false);
-            match m.role.as_str() {
-                "assistant" => {
-                    let mut v = serde_json::json!({"role": "assistant"});
-                    if has_calls {
-                        // 规范形态：content 可为 null，原样保留
-                        v["content"] = m.content.clone().unwrap_or(serde_json::Value::Null);
-                        v["tool_calls"] = m.tool_calls.clone().unwrap();
-                    } else if m.content.is_none() && m.reasoning_content.is_none() {
-                        // 上游硬拒形态（实测 400）：补空串
-                        v["content"] = serde_json::json!("");
-                    } else {
-                        v["content"] = serde_json::json!(text);
+            if m.role == "assistant" {
+                if has_calls {
+                    if m.content.is_none() {
+                        // 规范形态：content 显式 null（序列化时被
+                        // skip 掉，这里补回，实测可过）
+                        v["content"] = serde_json::Value::Null;
                     }
-                    if let Some(r) = &m.reasoning_content {
-                        v["reasoning_content"] = serde_json::json!(r);
-                    }
-                    v
+                } else if m.content.is_none() && m.reasoning_content.is_none() {
+                    // 上游硬拒形态（实测 400）：补空串
+                    v["content"] = serde_json::json!("");
                 }
-                "tool" if tool_ok[i] => serde_json::json!({
-                    "role": "tool",
-                    "content": text,
-                    "tool_call_id": m.tool_call_id.clone().unwrap_or_default(),
-                }),
-                "tool" => {
-                    // 失去前置 tool_calls 的工具结果：降级为 user，内容不丢
-                    serde_json::json!({"role": "user", "content": text})
+            } else if m.role == "tool" && !tool_ok[i] {
+                // 失去前置 tool_calls 的工具结果：降级为 user（有意
+                // 行为，依据见头注释），内容不丢、摘 tool_call_id
+                v["role"] = serde_json::json!("user");
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("tool_call_id");
                 }
-                "system" => serde_json::json!({"role": "system", "content": text}),
-                _ => serde_json::json!({"role": "user", "content": text}),
+                if m.content.is_none() {
+                    // user 消息同样不许缺 content 键（评审 QA 282）
+                    v["content"] = serde_json::json!("");
+                }
+            } else if m.role == "tool" && m.content.is_none() {
+                // tool 消息缺 content 键会被上游按畸形请求拒（评审
+                // QA 282）：底稿序列化 skip 掉 None，这里补空串
+                v["content"] = serde_json::json!("");
             }
+            // 空 tool_calls 数组不是有效形态：摘键（评审 QA 282；
+            // 旧实现从不输出该键）
+            if m.tool_calls
+                .as_ref()
+                .and_then(|t| t.as_array())
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                if let Some(obj) = v.as_object_mut() {
+                    obj.remove("tool_calls");
+                }
+            }
+            v
         })
         .collect()
 }
@@ -173,6 +195,17 @@ pub enum AiError {
     /// 无从查起，TRAE 长历史 422 就是这样被吞掉的。
     #[error("接口返回异常（状态码 {0}）：{1}")]
     Upstream(u16, String),
+    /// 上游错误原样（QA 282，A3）：状态码、错误正文与 Retry-After
+    /// 完整保留（正文不截断不折叠，上限 32KB 防异常巨体）。非成功
+    /// 状态一律走这个变体——401/403/429 不再只剩分类文案、正文
+    /// 被丢；网关据此把上游错误原样回给调用方（含 body 里的 code
+    /// 字段），应用内展示仍是这一条文案。
+    #[error("接口返回异常（状态码 {status}）：{body}")]
+    UpstreamRaw {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
     #[error("接口返回内容无法解析")]
     BadResponse,
     /// 被调用方取消（QA 277）：协作式取消令牌触发后流式读循环与
@@ -236,28 +269,50 @@ pub struct AiRequestOptions {
     pub top_p: Option<f32>,
     /// 工具声明（QA 276）：OpenAI 形态的 tools 数组原样 JSON，本地 API
     /// 网关从调用方请求里透传；Some 时原样写进上游请求体，None 不带
-    /// （纯聊天行为与旧版完全一致）。转发帧暂不承载此字段（对端路径
-    /// 仍为纯文本，见 QA 276 的 B 档范围）。
+    /// （纯聊天行为与旧版完全一致）。转发帧 AiProxyRequest 自 QA 276
+    /// 起同样承载此字段，对端路径与本机直连同口径（QA 282/A11 订正：
+    /// 旧注释称「转发帧暂不承载」与实现不符，已删）。
     pub tools: Option<serde_json::Value>,
     /// 工具选择策略（QA 276）：与 tools 配套透传（字符串或对象原样）。
     pub tool_choice: Option<serde_json::Value>,
+    /// 调用方原始参数底稿（QA 282，A1）：本地 API 网关把调用方请求
+    /// 里除网关托管键（messages/model/stream/tools/tool_choice）外
+    /// 的全部顶层字段原样收进这里（stop、response_format、
+    /// max_completion_tokens、thinking、stream_options 子字段等长尾
+    /// 参数都在内）；组装上游请求体时以它为底、只覆写网关必须改
+    /// 的键，不再按白名单逐项提取——未知字段默认透传（全透传口径）。
+    pub passthrough: Option<serde_json::Value>,
 }
 
-/// 上游真实用量（QA 280）：OpenAI 标准三项，只取标准字段——上游
-/// 的缓存命中等扩展字段不进此结构，出口只回标准形态。此前管线完全
+/// 上游真实用量（QA 280）：OpenAI 标准三项取上游真值，此前管线完全
 /// 不解析 usage，本地 API 的用量只能拿字符数现编、流式更是恒 0，
-/// 调用方软件（harness 类）的用量显示全错。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// 调用方软件（harness 类）的用量显示全错。缓存命中（QA 281）：
+/// DeepSeek 形态 prompt_cache_hit_tokens 与 OpenAI 形态
+/// prompt_tokens_details.cached_tokens 都认，出口统一回 OpenAI
+/// 标准形态；上游没给则不带，绝不编数（QA 280 真值口径不变）。
+/// 底稿（QA 282，A5）：parse 时把上游 usage 原文整份存进 raw，
+/// 出口以底稿为底、只覆写标准三项与缓存命中的标准出口字段——
+/// prompt_cache_miss_tokens、completion_tokens_details（reasoning
+/// _tokens 等）及其余未知子字段随底稿原样透传，不再按白名单丢弃。
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct AiUsage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// 缓存命中 token 数（QA 281）：上游给了才有，没给恒 None。
+    pub cached_tokens: Option<u64>,
+    /// 上游 usage 原文底稿（QA 282）：parse 的来源 JSON 整份；
+    /// 手工构造（测试/内部合成）时为 None，出口退回标准三项形态。
+    pub raw: Option<serde_json::Value>,
 }
 
 impl AiUsage {
     /// 从上游 usage JSON 解析：prompt/completion 两项缺一视为上游
     /// 没给（返回 None，出口宁可不回也不编数）；total 缺失时按两项
-    /// 之和补（仍是上游真值口径，不是估算）。
+    /// 之和补（仍是上游真值口径，不是估算）。缓存命中两家形态都认：
+    /// DeepSeek 的 prompt_cache_hit_tokens 优先，其次 OpenAI 的
+    /// prompt_tokens_details.cached_tokens；都没有则 None。
+    /// 原文整份存入 raw 作出口底稿（QA 282，A5）。
     pub fn parse(v: &serde_json::Value) -> Option<Self> {
         let prompt_tokens = v.get("prompt_tokens").and_then(|n| n.as_u64())?;
         let completion_tokens = v.get("completion_tokens").and_then(|n| n.as_u64())?;
@@ -265,20 +320,55 @@ impl AiUsage {
             .get("total_tokens")
             .and_then(|n| n.as_u64())
             .unwrap_or(prompt_tokens + completion_tokens);
+        let cached_tokens = v
+            .get("prompt_cache_hit_tokens")
+            .and_then(|n| n.as_u64())
+            .or_else(|| {
+                v.get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(|n| n.as_u64())
+            });
         Some(Self {
             prompt_tokens,
             completion_tokens,
             total_tokens,
+            cached_tokens,
+            raw: Some(v.clone()),
         })
     }
 
-    /// 出口 JSON 形态（OpenAI 标准三项）。
+    /// 出口 JSON 形态（QA 282，A5）：以底稿为底，覆写标准三项；
+    /// 有缓存命中真值时把 OpenAI 标准出口字段
+    /// prompt_tokens_details.cached_tokens 覆写/补齐（底稿里的
+    /// 其余 details 子字段保留）；底稿没有的字段绝不合成
+    /// （不编数口径不变）。无底稿时退回 QA 281 的标准形态。
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "prompt_tokens": self.prompt_tokens,
-            "completion_tokens": self.completion_tokens,
-            "total_tokens": self.total_tokens,
-        })
+        let mut j = self
+            .raw
+            .clone()
+            .filter(|r| r.is_object())
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "prompt_tokens": self.prompt_tokens,
+                    "completion_tokens": self.completion_tokens,
+                    "total_tokens": self.total_tokens,
+                })
+            });
+        j["prompt_tokens"] = self.prompt_tokens.into();
+        j["completion_tokens"] = self.completion_tokens.into();
+        j["total_tokens"] = self.total_tokens.into();
+        if let Some(c) = self.cached_tokens {
+            let details = j.get_mut("prompt_tokens_details").filter(|d| d.is_object());
+            match details {
+                Some(d) => {
+                    d["cached_tokens"] = c.into();
+                }
+                None => {
+                    j["prompt_tokens_details"] = serde_json::json!({ "cached_tokens": c });
+                }
+            }
+        }
+        j
     }
 }
 
@@ -299,6 +389,35 @@ pub struct RichChatOutcome {
     pub finish_reason: Option<String>,
     /// 上游真实用量（QA 280）：上游给了才有；没给恒 None，出口不编数。
     pub usage: Option<AiUsage>,
+    /// 思考正文全文（QA 282，A2）：上游流式/非流式回的
+    /// reasoning_content 逐片累积；没回则为空串。此前响应侧全链
+    /// 丢弃，接入工具看不到思考过程、多轮回喂链单向断裂。
+    pub reasoning: String,
+    /// 上游响应 id（QA 282，A7）：响应体/分片顶层 id 原值；
+    /// 上游没给则 None，出口此时才生成，绝不冒充上游真值。
+    pub id: Option<String>,
+    /// 上游响应里自报的实际执行模型（QA 282，A9）：出口响应的
+    /// model 以它为准，不拿配置名冒充实际执行者；没给则 None。
+    pub model: Option<String>,
+    /// 上游 system_fingerprint（QA 282，A7）：给了才透传。
+    pub system_fingerprint: Option<String>,
+}
+
+/// 富消息流式事件（QA 282）：正文之外，思考增量、工具调用分片与
+/// 响应元信息都逐个外发——旧版回调只有正文一条道，reasoning 在
+/// 解析层就蒸发、工具调用只能等流结束整段带回（出口被迫收尾
+/// 整段一发，A7）。Meta 在上游分片首次带出 id/model/指纹时发
+/// 一次（同一响应内恒定），出口据此用上游真值组装分片。
+#[derive(Debug, Clone, PartialEq)]
+pub enum RichStreamEvent {
+    Text(String),
+    Reasoning(String),
+    ToolCallFragment(serde_json::Value),
+    Meta {
+        id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
+    },
 }
 
 /// 上游是否支持思考模式开关：目前只有 DeepSeek 兼容接口认 thinking 参数
@@ -341,49 +460,7 @@ impl AiConfig {
                 .iter()
                 .map(|m| serde_json::json!({"role": m.role, "content": m.content})),
         );
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "messages": msgs,
-            "stream": stream,
-        });
-        // 用量回传（QA 280）：流式时主动向上游要 usage（在末尾分片
-        // 里给），与下游是否要求无关——先把真值拿到手，下游出口
-        // 再按它自己的 include_usage 决定发不发。
-        if stream {
-            body["stream_options"] = serde_json::json!({"include_usage": true});
-        }
-        // 请求级参数优先于配置级（网关/界面的单次指定不改用户保存的配置）
-        if let Some(t) = opts.temperature.or(self.temperature) {
-            body["temperature"] = t.into();
-        }
-        if let Some(m) = opts.max_tokens.or(self.max_tokens) {
-            body["max_tokens"] = m.into();
-        }
-        if let Some(p) = opts.top_p {
-            body["top_p"] = p.into();
-        }
-        // 工具声明（QA 276）：调用方给了才带，原样透传；不给则请求体里
-        // 完全不出现这两个字段（纯聊天与旧版逐字节一致）。
-        if let Some(t) = &opts.tools {
-            body["tools"] = t.clone();
-            // tool_choice 只随 tools 一起带（评审 QA 276 二轮 #1）：
-            // 单独出现会被上游按畸形请求拒绝
-            if let Some(tc) = &opts.tool_choice {
-                body["tool_choice"] = tc.clone();
-            }
-        }
-        // 思考模式：仅 DeepSeek 兼容接口带 thinking 参数，其余接口不带并
-        // 经第二个返回值如实告知未生效。
-        let mut thinking_applied = false;
-        if let Some(on) = opts.thinking {
-            if thinking_supported(&self.base_url) {
-                body["thinking"] = serde_json::json!({
-                    "type": if on { "enabled" } else { "disabled" }
-                });
-                thinking_applied = true;
-            }
-        }
-        (body, thinking_applied)
+        self.assemble_body(msgs, stream, opts)
     }
 
     /// 富消息版请求体（v2.6.2）：消息先经 normalize_messages 规范化，
@@ -400,25 +477,100 @@ impl AiConfig {
             msgs.push(serde_json::json!({"role": "system", "content": prompt}));
         }
         msgs.extend(normalize_messages(messages));
-        let mut body = serde_json::json!({
-            "model": self.model,
-            "messages": msgs,
-            "stream": stream,
-        });
-        // 用量回传（QA 280）：同 build_body_opts，流式主动要 usage。
+        self.assemble_body(msgs, stream, opts)
+    }
+
+    /// 组装上游请求体（QA 282，A1）：以调用方参数底稿为底，只覆写
+    /// 网关必须改的键——这是全透传口径的落点，旧版按封闭字段集
+    /// 重建请求体，长尾参数（stop/response_format/seed 等）在前门
+    /// 就被静默丢弃。覆写规则：
+    /// - model/messages/stream 由网关定（执行侧配置与规范化消息）；
+    /// - stream_options 与底稿合并：流式时强制 include_usage=true
+    ///   拿上游真值（QA 280，下游出口再按调用方原意决定发不发），
+    ///   底稿的其余子字段原样保留，不再整表覆盖；
+    /// - temperature/top_p：底稿没有时才由请求级/配置级补；
+    /// - 长度上限：底稿带 max_completion_tokens 或 max_tokens 时
+    ///   原样保留、不按配置另补；两者都没有才按请求级/配置级补
+    ///   max_tokens。例外：DeepSeek 兼容接口不认 max_completion_tokens
+    ///   （实测被忽略），底稿只有它时镜像一份到 max_tokens 才真生效；
+    /// - tools/tool_choice 与 thinking 由请求级选项覆写（底稿同名
+    ///   键在网关入口已被托管提取，不会双写）。
+    fn assemble_body(
+        &self,
+        msgs: Vec<serde_json::Value>,
+        stream: bool,
+        opts: &AiRequestOptions,
+    ) -> (serde_json::Value, bool) {
+        let mut body = serde_json::json!({});
+        if let Some(p) = &opts.passthrough {
+            if let Some(obj) = p.as_object() {
+                for (k, v) in obj {
+                    body[k] = v.clone();
+                }
+            }
+        }
+        body["model"] = serde_json::json!(self.model);
+        body["messages"] = serde_json::Value::Array(msgs);
+        body["stream"] = serde_json::json!(stream);
+        // 显式 null 的语义键按「未给」处理（评审 QA 282）：null 不是
+        // 有效值——thinking:null 若按「已有」保留会跳过开关布尔且
+        // applied 误报，max_completion_tokens:null 会挡住配置补全并
+        // 被镜像成 max_tokens:null 发给上游。一律摘除后走正常缺省
+        // 逻辑；其余长尾字段的 null 不动（原样透传是调用方与上游
+        // 之间的事）。
+        for k in [
+            "thinking",
+            "max_completion_tokens",
+            "max_tokens",
+            "temperature",
+            "top_p",
+        ] {
+            if body.get(k).map(|v| v.is_null()).unwrap_or(false) {
+                if let Some(o) = body.as_object_mut() {
+                    o.remove(k);
+                }
+            }
+        }
+        // stream_options 合并（QA 282）：底稿是对象时在它之上覆写，
+        // 不是对象（调用方给的怪值）时流式按网关需要重建、非流式原样。
         if stream {
-            body["stream_options"] = serde_json::json!({"include_usage": true});
+            let mut so = body
+                .get("stream_options")
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            // 用量回传（QA 280）：向上游强制要 usage，与下游是否
+            // 要求无关——先把真值拿到手，出口再按 include_usage 决定。
+            so.insert("include_usage".to_string(), serde_json::json!(true));
+            body["stream_options"] = serde_json::Value::Object(so);
         }
-        if let Some(t) = opts.temperature.or(self.temperature) {
-            body["temperature"] = t.into();
+        if body.get("temperature").is_none() {
+            if let Some(t) = opts.temperature.or(self.temperature) {
+                body["temperature"] = t.into();
+            }
         }
-        if let Some(m) = opts.max_tokens.or(self.max_tokens) {
-            body["max_tokens"] = m.into();
+        if body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none() {
+            if let Some(m) = opts.max_tokens.or(self.max_tokens) {
+                body["max_tokens"] = m.into();
+            }
         }
-        if let Some(p) = opts.top_p {
-            body["top_p"] = p.into();
+        // 长度上限翻译（QA 282 真实验收补正）：DeepSeek 兼容接口不认
+        // max_completion_tokens（实测原样带上会被上游忽略、生成不设
+        // 限），只认 max_tokens；故对这类接口把 max_completion_tokens
+        // 镜像一份到 max_tokens（原字段保留，两者并存上游亦可接受）。
+        // 非 DeepSeek 接口（如 OpenAI 本家）原生认 max_completion_tokens，
+        // 不动，避免给不认 max_tokens 的模型硬塞字段。
+        if body.get("max_tokens").is_none() && thinking_supported(&self.base_url) {
+            if let Some(m) = body.get("max_completion_tokens").cloned() {
+                body["max_tokens"] = m;
+            }
         }
-        // 工具声明（QA 276）：同 build_body_opts，给了才带、原样透传。
+        if body.get("top_p").is_none() {
+            if let Some(p) = opts.top_p {
+                body["top_p"] = p.into();
+            }
+        }
+        // 工具声明（QA 276）：调用方给了才带，原样透传；不给则请求体里
+        // 完全不出现这两个字段（纯聊天与旧版逐字节一致）。
         if let Some(t) = &opts.tools {
             body["tools"] = t.clone();
             // tool_choice 只随 tools 一起带（评审 QA 276 二轮 #1）：
@@ -427,8 +579,17 @@ impl AiConfig {
                 body["tool_choice"] = tc.clone();
             }
         }
+        // 思考模式：底稿带了 thinking（如网关调用方给的对象形态，
+        // 可能含 budget_tokens 等附加键）就原样保留、不许用开关
+        // 布尔覆写丢键；没给底稿时才按请求级布尔开关（界面/帧）
+        // 生成标准形态。仅 DeepSeek 兼容接口认 thinking 参数，
+        // 其余接口经第二个返回值如实告知未生效。reasoning_effort
+        // 等其余思考控制字段一直在底稿里原样透传（QA 282，A6：
+        // 不再硬编码 None 把调用方的思考控制无声吞掉）。
         let mut thinking_applied = false;
-        if let Some(on) = opts.thinking {
+        if body.get("thinking").is_some() {
+            thinking_applied = thinking_supported(&self.base_url);
+        } else if let Some(on) = opts.thinking {
             if thinking_supported(&self.base_url) {
                 body["thinking"] = serde_json::json!({
                     "type": if on { "enabled" } else { "disabled" }
@@ -522,6 +683,8 @@ pub fn parse_sse_delta(line: &str) -> Option<String> {
 pub struct SseRichDelta {
     /// 正文增量（本行没有正文增量时 None）。
     pub content: Option<String>,
+    /// 思考正文增量（QA 282，A2）：delta.reasoning_content；没给则 None。
+    pub reasoning: Option<String>,
     /// 本行的工具调用分片（delta.tool_calls 数组元素原样，带 index）。
     pub tool_call_fragments: Vec<serde_json::Value>,
     /// 本行给出的结束原因（只在收尾行非 null）；没给则 None。
@@ -529,6 +692,11 @@ pub struct SseRichDelta {
     /// 本行带的上游真实用量（QA 280）：只在末尾 usage 分片出现
     /// （该分片 choices 为空数组）；没给则 None。
     pub usage: Option<AiUsage>,
+    /// 响应元信息（QA 282，A7/A9）：分片顶层 id / model /
+    /// system_fingerprint，同一响应内恒定；没给则 None。
+    pub id: Option<String>,
+    pub model: Option<String>,
+    pub system_fingerprint: Option<String>,
 }
 
 pub fn parse_sse_rich_delta(line: &str) -> Option<SseRichDelta> {
@@ -543,12 +711,38 @@ pub fn parse_sse_rich_delta(line: &str) -> Option<SseRichDelta> {
     if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
         out.usage = AiUsage::parse(u);
     }
+    out.id = v.get("id").and_then(|i| i.as_str()).map(|s| s.to_string());
+    out.model = v
+        .get("model")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string());
+    out.system_fingerprint = v
+        .get("system_fingerprint")
+        .and_then(|f| f.as_str())
+        .map(|s| s.to_string());
     let Some(choice) = v.pointer("/choices/0") else {
-        // 没有任何 choice 又没有用量 → 与本解析无关的行
-        return if out.usage.is_some() { Some(out) } else { None };
+        // 没有任何 choice 又没有用量 → 与本解析无关的行（只带
+        // 元信息的行仍要交出去，出口要用上游真值组装分片）
+        return if out.usage.is_some()
+            || out.id.is_some()
+            || out.model.is_some()
+            || out.system_fingerprint.is_some()
+        {
+            Some(out)
+        } else {
+            None
+        };
     };
     if let Some(c) = choice.pointer("/delta/content").and_then(|c| c.as_str()) {
         out.content = Some(c.to_string());
+    }
+    if let Some(r) = choice
+        .pointer("/delta/reasoning_content")
+        .and_then(|r| r.as_str())
+    {
+        if !r.is_empty() {
+            out.reasoning = Some(r.to_string());
+        }
     }
     if let Some(arr) = choice
         .pointer("/delta/tool_calls")
@@ -560,19 +754,6 @@ pub fn parse_sse_rich_delta(line: &str) -> Option<SseRichDelta> {
         out.finish_reason = Some(f.to_string());
     }
     Some(out)
-}
-
-/// 纯文本流式一行的用量提取（QA 280）：parse_sse_delta 只取正文，
-/// 用量另从同一行 JSON 顶层取，口径同富解析。
-fn sse_line_usage(line: &str) -> Option<AiUsage> {
-    let data = line.strip_prefix("data:")?.trim();
-    if data == "[DONE]" || data.is_empty() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_str(data).ok()?;
-    v.get("usage")
-        .filter(|u| !u.is_null())
-        .and_then(AiUsage::parse)
 }
 
 /// 流式工具调用分片聚合（QA 276）：上游把一次工具调用拆成多片增量——
@@ -1083,6 +1264,157 @@ impl CancelToken {
     }
 }
 
+/// 富消息流式的逐行吸收状态（QA 282）：把一行 SSE 富解析结果拆成
+/// 对外事件并累积最终结果——正文过 DSML 过滤、思考直通、工具
+/// 分片既逐片外发也按 index 拼装、元信息首次见时发一次 Meta。
+struct RichStreamState {
+    full: String,
+    reasoning: String,
+    assembler: ToolCallAssembler,
+    finish_reason: Option<String>,
+    /// 上游真实用量（QA 280）：末尾 usage 分片到达时捕获，后到为准。
+    usage: Option<AiUsage>,
+    id: Option<String>,
+    model: Option<String>,
+    system_fingerprint: Option<String>,
+    meta_sent: bool,
+    /// 已发 Meta 的快照（评审 QA 282）：元信息分多行陆续到达时
+    /// 快照有变就补发一次，下游按覆写语义取最新，不再丢晚到项。
+    meta_snapshot: (Option<String>, Option<String>, Option<String>),
+    /// DSML 流式过滤（QA 276）：仅带 tools 时启用，防半截标记外漏；
+    /// 没带 tools 时为 None、正文逐片直通，与旧版逐字节一致。
+    dsml_filter: Option<DsmlStreamFilter>,
+}
+
+impl RichStreamState {
+    fn new(tools_requested: bool) -> Self {
+        Self {
+            full: String::new(),
+            reasoning: String::new(),
+            assembler: ToolCallAssembler::new(),
+            finish_reason: None,
+            usage: None,
+            id: None,
+            model: None,
+            system_fingerprint: None,
+            meta_sent: false,
+            meta_snapshot: (None, None, None),
+            dsml_filter: if tools_requested {
+                Some(DsmlStreamFilter::new())
+            } else {
+                None
+            },
+        }
+    }
+
+    fn absorb(&mut self, d: SseRichDelta, emit: &mut dyn FnMut(RichStreamEvent)) {
+        // 元信息：同一响应内恒定，首次拿到任一项就发一次 Meta，
+        // 出口赶在首个内容分片之前用上上游真值（QA 282，A7/A9）
+        if d.id.is_some() {
+            self.id = d.id.clone();
+        }
+        if d.model.is_some() {
+            self.model = d.model.clone();
+        }
+        if d.system_fingerprint.is_some() {
+            self.system_fingerprint = d.system_fingerprint.clone();
+        }
+        // 首次拿到任一项就发 Meta；其后快照有变（晚到的项补齐）
+        // 就补发一次，下游覆写取最新（评审 QA 282）
+        let snapshot = (
+            self.id.clone(),
+            self.model.clone(),
+            self.system_fingerprint.clone(),
+        );
+        if (snapshot.0.is_some() || snapshot.1.is_some() || snapshot.2.is_some())
+            && (!self.meta_sent || snapshot != self.meta_snapshot)
+        {
+            self.meta_sent = true;
+            self.meta_snapshot = snapshot.clone();
+            emit(RichStreamEvent::Meta {
+                id: snapshot.0,
+                model: snapshot.1,
+                system_fingerprint: snapshot.2,
+            });
+        }
+        if let Some(r) = &d.reasoning {
+            self.reasoning.push_str(r);
+            emit(RichStreamEvent::Reasoning(r.clone()));
+        }
+        if let Some(c) = &d.content {
+            match &mut self.dsml_filter {
+                Some(f) => {
+                    let out = f.push(c);
+                    if !out.is_empty() {
+                        self.full.push_str(&out);
+                        emit(RichStreamEvent::Text(out));
+                    }
+                }
+                None => {
+                    self.full.push_str(c);
+                    emit(RichStreamEvent::Text(c.clone()));
+                }
+            }
+        }
+        if !d.tool_call_fragments.is_empty() {
+            // 上游已给结构化调用：DSML 过滤立即放行扣住的
+            // 正文（评审 QA 276 #2），此后增量直通
+            if let Some(f) = &mut self.dsml_filter {
+                let out = f.release();
+                if !out.is_empty() {
+                    self.full.push_str(&out);
+                    emit(RichStreamEvent::Text(out));
+                }
+            }
+        }
+        for frag in &d.tool_call_fragments {
+            self.assembler.push(frag);
+            // 分片逐片外发（QA 282，A7）：出口与上游同节奏转发，
+            // 不再等流结束整段一发
+            emit(RichStreamEvent::ToolCallFragment(frag.clone()));
+        }
+        if d.finish_reason.is_some() {
+            self.finish_reason = d.finish_reason;
+        }
+        if d.usage.is_some() {
+            self.usage = d.usage;
+        }
+    }
+
+    /// 流结束收尾：DSML 扣住段放行/提取（口径同 QA 276），返回
+    /// （工具调用，结束原因）。提取出的调用在此逐个补发分片事件，
+    /// 让流式出口也能看见它们（非流式提取发生在 finish 时点）。
+    fn finish(
+        &mut self,
+        emit: &mut dyn FnMut(RichStreamEvent),
+    ) -> (Option<serde_json::Value>, Option<String>) {
+        let mut tool_calls = std::mem::take(&mut self.assembler).finish();
+        if let Some(f) = self.dsml_filter.take() {
+            let (rest, extracted) = f.finish(tool_calls.is_some());
+            if !rest.is_empty() {
+                self.full.push_str(&rest);
+                emit(RichStreamEvent::Text(rest));
+            }
+            if tool_calls.is_none() && extracted.is_some() {
+                tool_calls = extracted;
+                if let Some(calls) = tool_calls.as_ref().and_then(|t| t.as_array()) {
+                    for (i, c) in calls.iter().enumerate() {
+                        let mut frag = c.clone();
+                        if let Some(obj) = frag.as_object_mut() {
+                            obj.insert("index".to_string(), serde_json::json!(i));
+                        }
+                        emit(RichStreamEvent::ToolCallFragment(frag));
+                    }
+                }
+                if matches!(self.finish_reason.as_deref(), None | Some("stop")) {
+                    self.finish_reason = Some("tool_calls".to_string());
+                }
+            }
+        }
+        (tool_calls, self.finish_reason.clone())
+    }
+}
+
 /// AI 客户端。
 pub struct AiClient {
     cfg: AiConfig,
@@ -1131,38 +1463,48 @@ impl AiClient {
         }
     }
 
-    /// 非成功状态 → 错误：401/403 归鉴权、429 归限流，其余读上游错误
-    /// 正文（截断 400 字、折叠空白）包进 Upstream——原文只进错误与
-    /// 日志，绝不回显密钥（请求头不在正文里，天然不含）。
+    /// 非成功状态 → 错误（QA 282，A3）：不再按状态码分类丢正文——
+    /// 状态码、错误正文（原样保留，上限 32KB）与 Retry-After 一并
+    /// 装进 UpstreamRaw，网关据此原样回给调用方；正文天然不含请求
+    /// 头，绝不回显密钥。正文为空时以状态码合成一句说明（出口仍
+    /// 是上游状态码，不编造上游没给的错误结构）。
     /// 读错误体同样与取消赛跑（P04-2）：上游回了错误状态又挂住
     /// 正文时，点停止不能陪它等到 read_timeout 兜底才收尾。
     async fn status_error(resp: reqwest::Response, cancel: Option<&CancelToken>) -> AiError {
         let code = resp.status().as_u16();
-        match code {
-            401 | 403 => AiError::Auth,
-            429 => AiError::RateLimited,
-            _ => {
-                let body = match cancel {
-                    Some(tok) => tokio::select! {
-                        biased;
-                        _ = tok.cancelled() => return AiError::Cancelled,
-                        t = resp.text() => t.unwrap_or_default(),
-                    },
-                    None => resp.text().await.unwrap_or_default(),
-                };
-                let brief: String = body
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .chars()
-                    .take(400)
-                    .collect();
-                if brief.is_empty() {
-                    AiError::Server(code)
-                } else {
-                    AiError::Upstream(code, brief)
-                }
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let body = match cancel {
+            Some(tok) => tokio::select! {
+                biased;
+                _ = tok.cancelled() => return AiError::Cancelled,
+                t = resp.text() => t.unwrap_or_default(),
+            },
+            None => resp.text().await.unwrap_or_default(),
+        };
+        // 按字节截断到 32KB（评审 QA 282：旧实现按字符数截断，
+        // 多字节正文实际可达上限数倍）；在字符边界处收口
+        let body: String = if body.len() > 32 * 1024 {
+            let mut end = 32 * 1024;
+            while !body.is_char_boundary(end) {
+                end -= 1;
             }
+            body[..end].to_string()
+        } else {
+            body
+        };
+        let body = if body.trim().is_empty() {
+            format!("上游以状态码 {code} 拒绝了请求，未附错误正文")
+        } else {
+            body
+        };
+        AiError::UpstreamRaw {
+            status: code,
+            body,
+            retry_after,
         }
     }
 
@@ -1218,7 +1560,9 @@ impl AiClient {
     }
 
     /// 带请求级选项的流式对话：返回（完整文本，思考开关是否真被上游
-    /// 接受，上游真实用量）。用量口径同富消息路径（QA 280）。
+    /// 接受，上游真实用量，思考正文）。用量口径同富消息路径
+    /// （QA 280）；思考正文是数据通路（QA 282，A2）：解析层累积
+    /// 带回，界面呈现保持现状（问 AI 暂不展示，见 QA 282 报告）。
     /// cancel 为 Some 时流式读循环逐片与取消赛跑：令牌触发立即以
     /// AiError::Cancelled 收尾（响应流随之丢弃、上游连接关闭）。
     pub async fn chat_stream_opts<F: FnMut(&str)>(
@@ -1227,7 +1571,7 @@ impl AiClient {
         opts: &AiRequestOptions,
         cancel: Option<&CancelToken>,
         mut on_delta: F,
-    ) -> Result<(String, bool, Option<AiUsage>), AiError> {
+    ) -> Result<(String, bool, Option<AiUsage>, String), AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_opts(messages, true, opts);
         let resp = self.send_cancellable(&body, cancel).await?;
@@ -1235,10 +1579,32 @@ impl AiClient {
             return Err(Self::status_error(resp, cancel).await);
         }
         let mut full = String::new();
+        let mut reasoning = String::new();
         let mut usage: Option<AiUsage> = None;
         let mut buffer = String::new();
         let mut decoder = Utf8StreamDecoder::new();
         let mut stream = resp.bytes_stream();
+        // 一行的吸收：正文走回调、思考与用量累积（与富解析同口径）
+        fn absorb_plain(
+            line: &str,
+            full: &mut String,
+            reasoning: &mut String,
+            usage: &mut Option<AiUsage>,
+            on_delta: &mut dyn FnMut(&str),
+        ) {
+            if let Some(d) = parse_sse_rich_delta(line) {
+                if let Some(r) = &d.reasoning {
+                    reasoning.push_str(r);
+                }
+                if let Some(c) = &d.content {
+                    full.push_str(c);
+                    on_delta(c);
+                }
+                if d.usage.is_some() {
+                    *usage = d.usage;
+                }
+            }
+        }
         loop {
             let next = match cancel {
                 Some(tok) => tokio::select! {
@@ -1253,27 +1619,29 @@ impl AiClient {
             buffer.push_str(&decoder.push(&bytes));
             while let Some(pos) = buffer.find('\n') {
                 let line: String = buffer.drain(..=pos).collect();
-                if let Some(u) = sse_line_usage(line.trim()) {
-                    usage = Some(u);
-                }
-                if let Some(delta) = parse_sse_delta(line.trim()) {
-                    full.push_str(&delta);
-                    on_delta(&delta);
-                }
+                absorb_plain(
+                    line.trim(),
+                    &mut full,
+                    &mut reasoning,
+                    &mut usage,
+                    &mut on_delta,
+                );
             }
         }
         buffer.push_str(&decoder.finish());
-        if let Some(u) = sse_line_usage(buffer.trim()) {
-            usage = Some(u);
-        }
-        if let Some(delta) = parse_sse_delta(buffer.trim()) {
-            full.push_str(&delta);
-            on_delta(&delta);
-        }
-        if full.is_empty() {
+        absorb_plain(
+            buffer.trim(),
+            &mut full,
+            &mut reasoning,
+            &mut usage,
+            &mut on_delta,
+        );
+        // 只有思考没有正文（如 reasoner 被长度截断在思考阶段）也是
+        // 有效输出，不许误杀丢思考（评审 QA 282）
+        if full.is_empty() && reasoning.is_empty() {
             return Err(AiError::BadResponse);
         }
-        Ok((full, thinking_applied, usage))
+        Ok((full, thinking_applied, usage, reasoning))
     }
 
     /// 非流式对话（代理模式与连通性测试用）。
@@ -1285,13 +1653,14 @@ impl AiClient {
     }
 
     /// 带请求级选项的非流式对话：返回（完整文本，思考开关是否真被上游
-    /// 接受，上游真实用量）。cancel 语义同流式版（QA 277）。
+    /// 接受，上游真实用量，思考正文）。思考正文口径同流式版
+    /// （QA 282，A2 数据通路）。cancel 语义同流式版（QA 277）。
     pub async fn chat_once_opts(
         &self,
         messages: &[ChatMessage],
         opts: &AiRequestOptions,
         cancel: Option<&CancelToken>,
-    ) -> Result<(String, bool, Option<AiUsage>), AiError> {
+    ) -> Result<(String, bool, Option<AiUsage>, String), AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_opts(messages, false, opts);
         let resp = self.send_cancellable(&body, cancel).await?;
@@ -1305,12 +1674,19 @@ impl AiClient {
             .map(|s| s.to_string())
             .ok_or(AiError::BadResponse)?;
         let usage = v.get("usage").and_then(AiUsage::parse);
-        Ok((text, thinking_applied, usage))
+        let reasoning = v
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(|r| r.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok((text, thinking_applied, usage, reasoning))
     }
 
     /// 富消息流式对话（v2.6.2）：网关/转发专用，消息形态完整保留。
     /// QA 276 起返回 RichChatOutcome：正文增量仍经 on_delta 逐片回调，
     /// 工具调用分片在内部按 index 拼好后随结果整段带回。
+    /// 本函数是事件版的正文-only 包装（QA 282）：只需要正文的旧
+    /// 调用点行为不变，需要思考/工具分片/元信息的走事件版。
     pub async fn chat_rich_stream_opts<F: FnMut(&str)>(
         &self,
         messages: &[RichMessage],
@@ -1318,24 +1694,33 @@ impl AiClient {
         cancel: Option<&CancelToken>,
         mut on_delta: F,
     ) -> Result<RichChatOutcome, AiError> {
+        self.chat_rich_stream_events(messages, opts, cancel, |e| {
+            if let RichStreamEvent::Text(t) = e {
+                on_delta(&t);
+            }
+        })
+        .await
+    }
+
+    /// 富消息流式对话·事件版（QA 282）：正文、思考增量、工具调用
+    /// 分片与响应元信息逐个经 on_event 外发——网关出口据此实时组装
+    /// OpenAI 流式分片（reasoning_content 增量、tool_calls 逐片、
+    /// 首片 role），不再等流结束整段带回。结果 RichChatOutcome
+    /// 口径与正文版完全一致（分片在内部照旧按 index 拼好）。
+    pub async fn chat_rich_stream_events<F: FnMut(RichStreamEvent)>(
+        &self,
+        messages: &[RichMessage],
+        opts: &AiRequestOptions,
+        cancel: Option<&CancelToken>,
+        mut on_event: F,
+    ) -> Result<RichChatOutcome, AiError> {
         self.check_ready()?;
         let (body, thinking_applied) = self.cfg.build_body_rich(messages, true, opts);
         let resp = self.send_cancellable(&body, cancel).await?;
         if !resp.status().is_success() {
             return Err(Self::status_error(resp, cancel).await);
         }
-        let mut full = String::new();
-        let mut assembler = ToolCallAssembler::new();
-        let mut finish_reason: Option<String> = None;
-        // 上游真实用量（QA 280）：末尾 usage 分片到达时捕获，后到为准。
-        let mut usage: Option<AiUsage> = None;
-        // DSML 流式过滤（QA 276）：仅带 tools 时启用，防半截标记外漏；
-        // 没带 tools 时为 None、正文逐片直通，与旧版逐字节一致。
-        let mut dsml_filter = if opts.tools.is_some() {
-            Some(DsmlStreamFilter::new())
-        } else {
-            None
-        };
+        let mut st = RichStreamState::new(opts.tools.is_some());
         let mut buffer = String::new();
         let mut decoder = Utf8StreamDecoder::new();
         let mut stream = resp.bytes_stream();
@@ -1356,108 +1741,30 @@ impl AiClient {
             while let Some(pos) = buffer.find('\n') {
                 let line: String = buffer.drain(..=pos).collect();
                 if let Some(d) = parse_sse_rich_delta(line.trim()) {
-                    if let Some(c) = &d.content {
-                        match &mut dsml_filter {
-                            Some(f) => {
-                                let emit = f.push(c);
-                                if !emit.is_empty() {
-                                    full.push_str(&emit);
-                                    on_delta(&emit);
-                                }
-                            }
-                            None => {
-                                full.push_str(c);
-                                on_delta(c);
-                            }
-                        }
-                    }
-                    if !d.tool_call_fragments.is_empty() {
-                        // 上游已给结构化调用：DSML 过滤立即放行扣住的
-                        // 正文（评审 QA 276 #2），此后增量直通
-                        if let Some(f) = &mut dsml_filter {
-                            let emit = f.release();
-                            if !emit.is_empty() {
-                                full.push_str(&emit);
-                                on_delta(&emit);
-                            }
-                        }
-                    }
-                    for frag in &d.tool_call_fragments {
-                        assembler.push(frag);
-                    }
-                    if d.finish_reason.is_some() {
-                        finish_reason = d.finish_reason;
-                    }
-                    if d.usage.is_some() {
-                        usage = d.usage;
-                    }
+                    st.absorb(d, &mut on_event);
                 }
             }
         }
         buffer.push_str(&decoder.finish());
         if let Some(d) = parse_sse_rich_delta(buffer.trim()) {
-            if let Some(c) = &d.content {
-                match &mut dsml_filter {
-                    Some(f) => {
-                        let emit = f.push(c);
-                        if !emit.is_empty() {
-                            full.push_str(&emit);
-                            on_delta(&emit);
-                        }
-                    }
-                    None => {
-                        full.push_str(c);
-                        on_delta(c);
-                    }
-                }
-            }
-            if !d.tool_call_fragments.is_empty() {
-                // 上游已给结构化调用：DSML 过滤立即放行扣住的正文
-                // （评审 QA 276 #2），此后增量直通
-                if let Some(f) = &mut dsml_filter {
-                    let emit = f.release();
-                    if !emit.is_empty() {
-                        full.push_str(&emit);
-                        on_delta(&emit);
-                    }
-                }
-            }
-            for frag in &d.tool_call_fragments {
-                assembler.push(frag);
-            }
-            if d.finish_reason.is_some() {
-                finish_reason = d.finish_reason;
-            }
-            if d.usage.is_some() {
-                usage = d.usage;
-            }
+            st.absorb(d, &mut on_event);
         }
-        let mut tool_calls = assembler.finish();
-        // 过滤器收尾：扣住的残段在此放行（或把凑齐的 DSML 块翻成调用）
-        if let Some(f) = dsml_filter {
-            let (rest, extracted) = f.finish(tool_calls.is_some());
-            if !rest.is_empty() {
-                full.push_str(&rest);
-                on_delta(&rest);
-            }
-            if tool_calls.is_none() && extracted.is_some() {
-                tool_calls = extracted;
-                if matches!(finish_reason.as_deref(), None | Some("stop")) {
-                    finish_reason = Some("tool_calls".to_string());
-                }
-            }
-        }
+        let (tool_calls, finish_reason) = st.finish(&mut on_event);
         // 正文与工具调用都为空才是异常响应（纯工具调用回复正文为空属正常，
         // 旧版在此误报 BadResponse、整段吞掉调用）。
-        if full.is_empty() && tool_calls.is_none() {
+        if st.full.is_empty() && tool_calls.is_none() && st.reasoning.is_empty() {
             return Err(AiError::BadResponse);
         }
         Ok(RichChatOutcome {
-            text: full,
+            text: st.full,
             thinking_applied,
             tool_calls,
             finish_reason,
-            usage,
+            usage: st.usage,
+            reasoning: st.reasoning,
+            id: st.id,
+            model: st.model,
+            system_fingerprint: st.system_fingerprint,
         })
     }
 
@@ -1499,12 +1806,30 @@ impl AiClient {
             apply_dsml_fallback(text, tool_calls, finish_reason, opts.tools.is_some());
         // 上游真实用量（QA 280）：响应体 usage 原样解析，没给则 None。
         let usage = v.get("usage").and_then(AiUsage::parse);
+        // 思考正文与响应元信息（QA 282，A2/A7/A9）：message 里的
+        // reasoning_content 与顶层 id/model/system_fingerprint
+        // 原样带回，此前在解析层整段蒸发。
+        let reasoning = v
+            .pointer("/choices/0/message/reasoning_content")
+            .and_then(|r| r.as_str())
+            .unwrap_or("")
+            .to_string();
         Ok(RichChatOutcome {
             text,
             thinking_applied,
             tool_calls,
             finish_reason,
             usage,
+            reasoning,
+            id: v.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()),
+            model: v
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(|s| s.to_string()),
+            system_fingerprint: v
+                .get("system_fingerprint")
+                .and_then(|f| f.as_str())
+                .map(|s| s.to_string()),
         })
     }
 }
@@ -1685,7 +2010,8 @@ mod tests {
     }
 
     /// QA 280：用量解析口径——标准三项原样取；total 缺失按两项之和
-    /// 补；核心项缺失视为没给；扩展字段（缓存命中等）不进结构。
+    /// 补；核心项缺失视为没给。QA 281：OpenAI 形态的缓存命中要进
+    /// 结构并回出口；没给缓存字段时出口不带 prompt_tokens_details。
     #[test]
     fn 用量解析口径() {
         let u = AiUsage::parse(&serde_json::json!({
@@ -1698,25 +2024,65 @@ mod tests {
             AiUsage {
                 prompt_tokens: 100,
                 completion_tokens: 30,
-                total_tokens: 130
+                total_tokens: 130,
+                cached_tokens: Some(40),
+                raw: Some(serde_json::json!({
+                    "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+                    "prompt_tokens_details": {"cached_tokens": 40}
+                }))
             }
         );
+        // 出口带回 OpenAI 标准形态的缓存命中
+        let j = u.to_json();
+        assert_eq!(j["prompt_tokens_details"]["cached_tokens"], 40);
         let u = AiUsage::parse(&serde_json::json!({
             "prompt_tokens": 100, "completion_tokens": 30
         }))
         .expect("缺 total 应按和补");
         assert_eq!(u.total_tokens, 130);
+        assert_eq!(u.cached_tokens, None);
         assert_eq!(
             AiUsage::parse(&serde_json::json!({"completion_tokens": 30})),
             None
         );
         assert_eq!(AiUsage::parse(&serde_json::json!(null)), None);
-        // 出口形态只有标准三项
+        // 出口形态：标准三项；没缓存真值时不带 details（不编数）
         let j = u.to_json();
         assert_eq!(j["prompt_tokens"], 100);
         assert_eq!(j["completion_tokens"], 30);
         assert_eq!(j["total_tokens"], 130);
         assert!(j.get("prompt_tokens_details").is_none());
+    }
+
+    /// QA 281：DeepSeek 形态的缓存命中（prompt_cache_hit_tokens）
+    /// 必须解析进结构，出口翻译成 OpenAI 标准形态；命中为 0 也是
+    /// 上游真值，照样回（与“没给”严格区分）。
+    #[test]
+    fn 用量缓存命中字段解析() {
+        let u = AiUsage::parse(&serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+            "prompt_cache_hit_tokens": 88, "prompt_cache_miss_tokens": 12
+        }))
+        .expect("完整三项应解析");
+        assert_eq!(u.cached_tokens, Some(88));
+        let j = u.to_json();
+        assert_eq!(j["prompt_tokens_details"]["cached_tokens"], 88);
+        // 两家形态同时出现时以 DeepSeek 形态为准
+        let u = AiUsage::parse(&serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+            "prompt_cache_hit_tokens": 88,
+            "prompt_tokens_details": {"cached_tokens": 40}
+        }))
+        .expect("完整三项应解析");
+        assert_eq!(u.cached_tokens, Some(88));
+        // 命中 0 是真值不是没给
+        let u = AiUsage::parse(&serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+            "prompt_cache_hit_tokens": 0, "prompt_cache_miss_tokens": 100
+        }))
+        .expect("完整三项应解析");
+        assert_eq!(u.cached_tokens, Some(0));
+        assert_eq!(u.to_json()["prompt_tokens_details"]["cached_tokens"], 0);
     }
 
     /// QA 280：流式请求体主动带 stream_options.include_usage（无论
@@ -1744,7 +2110,11 @@ mod tests {
             Some(AiUsage {
                 prompt_tokens: 100,
                 completion_tokens: 30,
-                total_tokens: 130
+                total_tokens: 130,
+                cached_tokens: None,
+                raw: Some(serde_json::json!({
+                    "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130
+                }))
             })
         );
         // 普通内容分片不带用量
@@ -1770,7 +2140,11 @@ mod tests {
             Some(AiUsage {
                 prompt_tokens: 321,
                 completion_tokens: 12,
-                total_tokens: 333
+                total_tokens: 333,
+                cached_tokens: None,
+                raw: Some(serde_json::json!({
+                    "prompt_tokens": 321, "completion_tokens": 12, "total_tokens": 333
+                }))
             })
         );
     }
@@ -1843,12 +2217,54 @@ mod tests {
             Some(AiUsage {
                 prompt_tokens: 50,
                 completion_tokens: 2,
-                total_tokens: 52
+                total_tokens: 52,
+                cached_tokens: None,
+                raw: Some(serde_json::json!({
+                    "prompt_tokens": 50, "completion_tokens": 2, "total_tokens": 52
+                }))
             })
         );
         let sent: serde_json::Value =
             serde_json::from_str(&captured.lock().unwrap()).expect("请求体应为 JSON");
         assert_eq!(sent["stream_options"]["include_usage"], true);
+    }
+
+    /// QA 281 流式：末尾 usage 分片带 DeepSeek 形态缓存命中时，
+    /// 调用级必须逐项带回（命中数与上游原文一致）。
+    #[test]
+    fn 流式分片带回缓存命中() {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":2,\"total_tokens\":52,\"prompt_cache_hit_tokens\":44,\"prompt_cache_miss_tokens\":6}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (addr, _) = 桩上游(sse.to_string(), "text/event-stream");
+        let client = 桩客户端(addr);
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt
+            .block_on(client.chat_rich_stream_opts(
+                &msgs,
+                &AiRequestOptions::default(),
+                None,
+                |_| {},
+            ))
+            .expect("调用应成功");
+        assert_eq!(out.text, "你好");
+        assert_eq!(
+            out.usage,
+            Some(AiUsage {
+                prompt_tokens: 50,
+                completion_tokens: 2,
+                total_tokens: 52,
+                cached_tokens: Some(44),
+                raw: Some(serde_json::json!({
+                    "prompt_tokens": 50, "completion_tokens": 2, "total_tokens": 52,
+                    "prompt_cache_hit_tokens": 44, "prompt_cache_miss_tokens": 6
+                }))
+            })
+        );
     }
 
     /// QA 276 非流式：桩上游返回结构化 tool_calls，客户端必须原样带回，
@@ -1972,6 +2388,7 @@ mod tests {
                 }])),
                 tool_call_id: None,
                 reasoning_content: None,
+                extra: serde_json::Map::new(),
             },
             RichMessage {
                 role: "tool".into(),
@@ -1979,6 +2396,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_1".into()),
                 reasoning_content: None,
+                extra: serde_json::Map::new(),
             },
         ];
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -2210,6 +2628,7 @@ mod tests {
             tool_calls: Some(calls),
             tool_call_id: None,
             reasoning_content: None,
+            extra: serde_json::Map::new(),
         });
         history.push(RichMessage {
             role: "tool".into(),
@@ -2217,6 +2636,7 @@ mod tests {
             tool_calls: None,
             tool_call_id: Some(call_id),
             reasoning_content: None,
+            extra: serde_json::Map::new(),
         });
         let out = rt
             .block_on(client.chat_rich_once_opts(&history, &opts, None))
@@ -2420,6 +2840,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: None,
                 reasoning_content: None,
+                extra: serde_json::Map::new(),
             },
             RichMessage {
                 role: "tool".into(),
@@ -2427,6 +2848,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_9".into()),
                 reasoning_content: None,
+                extra: serde_json::Map::new(),
             },
             RichMessage::text("user", "继续"),
         ];
@@ -2448,6 +2870,7 @@ mod tests {
                 }])),
                 tool_call_id: None,
                 reasoning_content: None,
+                extra: serde_json::Map::new(),
             },
             RichMessage {
                 role: "tool".into(),
@@ -2455,6 +2878,7 @@ mod tests {
                 tool_calls: None,
                 tool_call_id: Some("call_1".into()),
                 reasoning_content: None,
+                extra: serde_json::Map::new(),
             },
         ];
         let out = normalize_messages(&msgs);
@@ -2464,21 +2888,332 @@ mod tests {
         assert_eq!(out[1]["tool_call_id"], "call_1");
     }
 
+    /// QA 282（A8）：分段数组 content 原样透传——旧版在此压平为
+    /// 纯文本、图片段被静默丢弃；新口径下数组逐段保留，上游若拒
+    /// 图片段会以错误原文回调用方（A3），不许网关私自吞段。
     #[test]
-    fn 规范化压平分段数组内容() {
+    fn 规范化分段数组原样透传() {
+        let parts = serde_json::json!([
+            {"type": "text", "text": "前"},
+            {"type": "image_url", "image_url": {"url": "data:..."}},
+            {"type": "text", "text": "后"}
+        ]);
         let msgs = vec![RichMessage {
             role: "user".into(),
-            content: Some(serde_json::json!([
-                {"type": "text", "text": "前"},
-                {"type": "image_url", "image_url": {"url": "data:..."}},
-                {"type": "text", "text": "后"}
-            ])),
+            content: Some(parts.clone()),
             tool_calls: None,
             tool_call_id: None,
             reasoning_content: None,
+            extra: serde_json::Map::new(),
         }];
         let out = normalize_messages(&msgs);
-        assert_eq!(out[0]["content"], "前后");
+        assert_eq!(out[0]["content"], parts);
+    }
+
+    /// QA 282（A8）：扩展字段与未知 role 原样透传——name 等字段经
+    /// extra 底稿带出，未知 role 不再被压成 user；孤儿 tool 降级时
+    /// tool_call_id 被摘除（对 user 无意义、可能触发上游校验）。
+    #[test]
+    fn 规范化保留扩展字段与未知role() {
+        let mut extra = serde_json::Map::new();
+        extra.insert("name".to_string(), serde_json::json!("worker-1"));
+        let msgs = vec![
+            RichMessage {
+                role: "user".into(),
+                content: Some(serde_json::json!("在吗")),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                extra,
+            },
+            RichMessage {
+                role: "developer".into(),
+                content: Some(serde_json::json!("内部指令")),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+                extra: serde_json::Map::new(),
+            },
+            RichMessage {
+                role: "tool".into(),
+                content: Some(serde_json::json!("孤儿结果")),
+                tool_calls: None,
+                tool_call_id: Some("call_x".into()),
+                reasoning_content: None,
+                extra: serde_json::Map::new(),
+            },
+        ];
+        let out = normalize_messages(&msgs);
+        assert_eq!(out[0]["name"], "worker-1");
+        assert_eq!(out[1]["role"], "developer");
+        assert_eq!(out[2]["role"], "user");
+        assert!(out[2].get("tool_call_id").is_none());
+        assert_eq!(out[2]["content"], "孤儿结果");
+    }
+
+    /// QA 282（A5）：usage 出口以底稿为底——DeepSeek 的 miss、
+    /// OpenAI 的 reasoning_tokens 等 details 子字段随底稿原样
+    /// 透传，标准三项与 cached_tokens 标准出口字段覆写补齐，
+    /// 底稿没有的字段绝不出现。
+    #[test]
+    fn 用量底稿全透传() {
+        let raw = serde_json::json!({
+            "prompt_tokens": 100, "completion_tokens": 30, "total_tokens": 130,
+            "prompt_cache_hit_tokens": 88, "prompt_cache_miss_tokens": 12,
+            "completion_tokens_details": {"reasoning_tokens": 25, "accepted_prediction_tokens": 3},
+            "prompt_tokens_details": {"audio_tokens": 2}
+        });
+        let u = AiUsage::parse(&raw).expect("应解析");
+        let j = u.to_json();
+        assert_eq!(j["prompt_cache_hit_tokens"], 88);
+        assert_eq!(j["prompt_cache_miss_tokens"], 12);
+        assert_eq!(j["completion_tokens_details"]["reasoning_tokens"], 25);
+        assert_eq!(
+            j["completion_tokens_details"]["accepted_prediction_tokens"],
+            3
+        );
+        assert_eq!(j["prompt_tokens_details"]["audio_tokens"], 2);
+        // 缓存命中补齐 OpenAI 标准出口字段（与底稿子字段共存）
+        assert_eq!(j["prompt_tokens_details"]["cached_tokens"], 88);
+        // 无底稿的手工值：退回标准形态，不合成 details
+        let u = AiUsage {
+            prompt_tokens: 1,
+            completion_tokens: 2,
+            total_tokens: 3,
+            cached_tokens: None,
+            raw: None,
+        };
+        let j = u.to_json();
+        assert!(j.get("prompt_tokens_details").is_none());
+        assert!(j.get("completion_tokens_details").is_none());
+    }
+
+    /// QA 282（A1/A6）：请求体以调用方底稿为底——长尾参数全透传、
+    /// max_completion_tokens 在场时不按配置另补（DeepSeek 接口镜像
+    /// 为 max_tokens 才真生效、非 DeepSeek 接口不镜像）、
+    /// stream_options 只合并 include_usage、底稿 thinking 原样带上。
+    #[test]
+    fn 请求体底稿全透传() {
+        let cfg = AiConfig {
+            base_url: "https://api.deepseek.com".into(),
+            api_key: "k".into(),
+            model: "deepseek-chat".into(),
+            max_tokens: Some(999),
+            ..Default::default()
+        };
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let passthrough = serde_json::json!({
+            "stop": ["。"], "response_format": {"type": "json_object"},
+            "seed": 42, "logit_bias": {"123": -5}, "frequency_penalty": 0.5,
+            "presence_penalty": 0.25, "logprobs": true, "n": 1, "user": "u-1",
+            "max_completion_tokens": 777,
+            "stream_options": {"custom_flag": true},
+            "thinking": {"type": "enabled"}
+        });
+        let opts = AiRequestOptions {
+            passthrough: Some(passthrough),
+            ..Default::default()
+        };
+        let (body, applied) = cfg.build_body_rich(&msgs, true, &opts);
+        assert_eq!(body["stop"], serde_json::json!(["。"]));
+        assert_eq!(body["response_format"]["type"], "json_object");
+        assert_eq!(body["seed"], 42);
+        assert_eq!(body["logit_bias"]["123"], -5);
+        assert_eq!(body["frequency_penalty"], 0.5);
+        assert_eq!(body["presence_penalty"], 0.25);
+        assert_eq!(body["logprobs"], true);
+        assert_eq!(body["n"], 1);
+        assert_eq!(body["user"], "u-1");
+        // max_completion_tokens 在场：配置的 999 不许硬塞进来；但本
+        // 配置是 DeepSeek 接口，要把 777 镜像到 max_tokens 才真生效
+        assert_eq!(body["max_completion_tokens"], 777);
+        assert_eq!(body["max_tokens"], 777);
+        // stream_options：调用方子字段保留、include_usage 被合并覆写
+        assert_eq!(body["stream_options"]["custom_flag"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        // 底稿 thinking 原样透传且如实回报已生效（A6）
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert!(applied);
+        // 非 DeepSeek 接口不镜像：原生认 max_completion_tokens
+        let cfg_oai = AiConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            model: "gpt-x".into(),
+            ..Default::default()
+        };
+        let (body, _) = cfg_oai.build_body_rich(&msgs, false, &opts);
+        assert_eq!(body["max_completion_tokens"], 777);
+        assert!(body.get("max_tokens").is_none());
+        // 底稿没给长度上限时才按配置补 max_tokens
+        let opts = AiRequestOptions {
+            passthrough: Some(serde_json::json!({"seed": 1})),
+            ..Default::default()
+        };
+        let (body, _) = cfg.build_body_rich(&msgs, false, &opts);
+        assert_eq!(body["max_tokens"], 999);
+        assert_eq!(body["seed"], 1);
+    }
+
+    /// QA 282（A2/A7）：富解析要同时拿出思考增量与响应元信息。
+    #[test]
+    fn sse富解析提取思考与元信息() {
+        let line = r#"data: {"id":"chatcmpl-9","model":"deepseek-chat","system_fingerprint":"fp_1","choices":[{"delta":{"reasoning_content":"想一想","content":"答"},"finish_reason":null}]}"#;
+        let d = parse_sse_rich_delta(line).unwrap();
+        assert_eq!(d.reasoning.as_deref(), Some("想一想"));
+        assert_eq!(d.content.as_deref(), Some("答"));
+        assert_eq!(d.id.as_deref(), Some("chatcmpl-9"));
+        assert_eq!(d.model.as_deref(), Some("deepseek-chat"));
+        assert_eq!(d.system_fingerprint.as_deref(), Some("fp_1"));
+    }
+
+    /// 带状态码的桩上游（QA 282 错误透传测试用）：可附额外响应头。
+    fn 桩上游状态(
+        状态行: &str,
+        响应正文: String,
+        额外头: &str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let status = 状态行.to_string();
+        let extra = 额外头.to_string();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") && n < tmp.len() {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{extra}connection: close\r\n\r\n{响应正文}",
+                响应正文.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+        });
+        (format!("http://127.0.0.1:{port}"), captured)
+    }
+
+    /// QA 282（A3）：401 的状态码与错误正文（含 code）必须原样
+    /// 到达错误值里，不许只剩分类文案；429 的 Retry-After 同理。
+    #[test]
+    fn 上游错误原样带回() {
+        let body = r#"{"error":{"message":"Authentication Fails, Your api key is invalid","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#;
+        let (addr, _) = 桩上游状态("401 Unauthorized", body.to_string(), "");
+        let client = 桩客户端(addr);
+        let msgs = vec![RichMessage::text("user", "在吗")];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default(), None))
+            .expect_err("401 应以错误收尾");
+        match err {
+            AiError::UpstreamRaw {
+                status,
+                body: b,
+                retry_after,
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(b, body);
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("应为 UpstreamRaw，实际：{other}"),
+        }
+        // 429 + Retry-After
+        let body = r#"{"error":{"message":"Rate limit reached","type":"rate_limit_error","code":"rate_limited"}}"#;
+        let (addr, _) = 桩上游状态(
+            "429 Too Many Requests",
+            body.to_string(),
+            "retry-after: 17\r\n",
+        );
+        let client = 桩客户端(addr);
+        let err = rt
+            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default(), None))
+            .expect_err("429 应以错误收尾");
+        match err {
+            AiError::UpstreamRaw {
+                status,
+                body: b,
+                retry_after,
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(b, body);
+                assert_eq!(retry_after.as_deref(), Some("17"));
+            }
+            other => panic!("应为 UpstreamRaw，实际：{other}"),
+        }
+    }
+
+    /// QA 282（A2/A7）：非流式响应里的思考正文与元信息必须带回。
+    #[test]
+    fn 非流式带回思考与元信息() {
+        let resp = r#"{"id":"chatcmpl-x1","model":"deepseek-reasoner","system_fingerprint":"fp_9","choices":[{"message":{"role":"assistant","content":"答案","reasoning_content":"推导过程"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+        let (addr, _) = 桩上游(resp.to_string(), "application/json");
+        let client = 桩客户端(addr);
+        let msgs = vec![RichMessage::text("user", "1+1")];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let out = rt
+            .block_on(client.chat_rich_once_opts(&msgs, &AiRequestOptions::default(), None))
+            .expect("调用应成功");
+        assert_eq!(out.text, "答案");
+        assert_eq!(out.reasoning, "推导过程");
+        assert_eq!(out.id.as_deref(), Some("chatcmpl-x1"));
+        assert_eq!(out.model.as_deref(), Some("deepseek-reasoner"));
+        assert_eq!(out.system_fingerprint.as_deref(), Some("fp_9"));
+    }
+
+    /// QA 282（A2/A7）：流式事件版——思考增量、工具分片逐片外发、
+    /// Meta 先于内容到达；结果里的思考全文与拼装调用与旧口径一致。
+    #[test]
+    fn 流式事件版逐片外发() {
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-e1\",\"model\":\"m-x\",\"choices\":[{\"delta\":{\"reasoning_content\":\"思\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-e1\",\"model\":\"m-x\",\"choices\":[{\"delta\":{\"reasoning_content\":\"考\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-e1\",\"model\":\"m-x\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"chatcmpl-e1\",\"model\":\"m-x\",\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let (addr, _) = 桩上游(sse.to_string(), "text/event-stream");
+        let client = 桩客户端(addr);
+        let msgs = vec![RichMessage::text("user", "回声")];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut events: Vec<RichStreamEvent> = Vec::new();
+        let out = rt
+            .block_on(
+                client
+                    .chat_rich_stream_events(&msgs, &echo工具声明(), None, |e| events.push(e)),
+            )
+            .expect("调用应成功");
+        // Meta 先于一切内容事件
+        assert!(matches!(events.first(), Some(RichStreamEvent::Meta { .. })));
+        let reasoning: String = events
+            .iter()
+            .filter_map(|e| match e {
+                RichStreamEvent::Reasoning(r) => Some(r.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "思考");
+        let frags = events
+            .iter()
+            .filter(|e| matches!(e, RichStreamEvent::ToolCallFragment(_)))
+            .count();
+        assert_eq!(frags, 2, "工具分片应逐片外发（两片）");
+        assert_eq!(out.reasoning, "思考");
+        assert_eq!(out.id.as_deref(), Some("chatcmpl-e1"));
+        assert_eq!(out.model.as_deref(), Some("m-x"));
+        let calls = out.tool_calls.expect("应拼装出工具调用");
+        assert_eq!(calls[0]["function"]["name"], "echo");
+        assert_eq!(calls[0]["function"]["arguments"], "{}");
+        assert_eq!(out.finish_reason.as_deref(), Some("tool_calls"));
     }
 
     /// #4 回归：多字节汉字在任意字节切口被劈开时，增量解码必须拼回

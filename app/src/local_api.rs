@@ -62,16 +62,27 @@ fn secs_now() -> u64 {
         .unwrap_or(0)
 }
 
-fn status_text(code: u16) -> &'static str {
-    match code {
-        200 => "200 OK",
-        400 => "400 Bad Request",
-        401 => "401 Unauthorized",
-        404 => "404 Not Found",
-        413 => "413 Payload Too Large",
-        502 => "502 Bad Gateway",
-        _ => "500 Internal Server Error",
-    }
+fn status_text(code: u16) -> String {
+    // QA 282（A3）：上游状态码原样回调用方，状态行短语按常见码表；
+    // 表外码用通用短语，状态码本身如实
+    let phrase = match code {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    format!("{code} {phrase}")
 }
 
 async fn respond_json(
@@ -90,19 +101,126 @@ async fn respond_json(
     sock.flush().await
 }
 
-/// OpenAI 风格错误体：调用方软件能直接把 message 展示给用户。
-async fn respond_error(sock: &mut TcpStream, code: u16, msg: &str) -> std::io::Result<()> {
+/// 网关自身错误体（QA 282，A3）：只用于网关自己的问题（请求不
+/// 合法、未配置等）；上游错误不走这里——原样回（respond_raw）。
+/// 形状按 OpenAI 惯例带 code 字段，调用方能按 code 分支处理。
+async fn respond_error(
+    sock: &mut TcpStream,
+    code: u16,
+    msg: &str,
+    err_code: &str,
+) -> std::io::Result<()> {
     respond_json(
         sock,
         code,
-        &serde_json::json!({"error": {"message": msg, "type": "bluelink_error"}}),
+        &serde_json::json!({"error": {"message": msg, "type": "bluelink_error", "param": null, "code": err_code}}),
     )
     .await
 }
 
-/// 写一个 chunked 分块（SSE 的一条 data 事件）。
+/// 上游错误原样回（QA 282，A3）：状态码与错误正文一个字节不改，
+/// 429 的 Retry-After 有就透传——调用方拿到的是上游的真实错误，
+/// 不是网关转述的 502。
+async fn respond_raw(
+    sock: &mut TcpStream,
+    code: u16,
+    body: &str,
+    retry_after: Option<&str>,
+) -> std::io::Result<()> {
+    let retry = retry_after
+        .map(|r| format!("retry-after: {r}\r\n"))
+        .unwrap_or_default();
+    let head = format!(
+        "HTTP/1.1 {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n{retry}connection: close\r\n\r\n",
+        status_text(code),
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await?;
+    sock.write_all(body.as_bytes()).await?;
+    sock.flush().await
+}
+
+/// 网关错误分型（QA 282，A3/A4）：上游错误（带状态码与正文原样）
+/// 与网关自身错误（只有文案）分开——出口据此决定原样回还是
+/// 用网关信封，流式中途失败亦按此型发送 error 事件。
+#[derive(Debug, Clone)]
+enum GatewayError {
+    Upstream {
+        status: u16,
+        body: String,
+        retry_after: Option<String>,
+    },
+    Message(String),
+}
+
+impl GatewayError {
+    /// 非流式出口：按型写出响应。
+    async fn respond(&self, sock: &mut TcpStream) -> std::io::Result<()> {
+        match self {
+            GatewayError::Upstream {
+                status,
+                body,
+                retry_after,
+            } => respond_raw(sock, *status, body, retry_after.as_deref()).await,
+            GatewayError::Message(m) => respond_error(sock, 502, m, "gateway_error").await,
+        }
+    }
+
+    /// 流式中途失败的 error 事件正文（A4）：上游错误体若是合法
+    /// JSON 就原样作事件数据（已是 OpenAI 错误形态）；否则合成
+    /// 标准错误对象。绝不伪装成正常结束分片。
+    fn sse_payload(&self) -> String {
+        match self {
+            GatewayError::Upstream { body, .. } => {
+                if serde_json::from_str::<serde_json::Value>(body).is_ok() {
+                    body.clone()
+                } else {
+                    serde_json::json!({"error": {"message": body, "type": "upstream_error", "param": null, "code": "upstream_error"}})
+                        .to_string()
+                }
+            }
+            GatewayError::Message(m) => {
+                serde_json::json!({"error": {"message": m, "type": "bluelink_error", "param": null, "code": "gateway_error"}})
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// 服务层错误 → 网关错误分型：只有 AiError::UpstreamRaw 带上游
+/// 原样（直连与蓝牙转发两条路径都收敛到这个变体）；其余皆为
+/// 网关侧文案（未配置、未连接、取消、传输问题等）。
+fn map_gateway_error(e: bluelink_services::ServiceError) -> GatewayError {
+    match e {
+        bluelink_services::ServiceError::Ai(bluelink_ai::AiError::UpstreamRaw {
+            status,
+            body,
+            retry_after,
+        }) => GatewayError::Upstream {
+            status,
+            body,
+            retry_after,
+        },
+        other => GatewayError::Message(other.to_string()),
+    }
+}
+
+/// 写一个 chunked 分块（SSE 的一条 data 事件）。data 含换行时
+/// 按 SSE 规范逐行加 data: 前缀（评审 QA 282：多行 JSON 错误体
+/// 原样拼会让第二行起脱离 data 字段、事件解析失效）。
 async fn write_sse(sock: &mut TcpStream, data: &str) -> std::io::Result<()> {
-    let payload = format!("data: {data}\n\n");
+    let payload = if data.contains('\n') {
+        let mut p = String::with_capacity(data.len() + 16);
+        for line in data.split('\n') {
+            p.push_str("data: ");
+            p.push_str(line);
+            p.push('\n');
+        }
+        p.push('\n');
+        p
+    } else {
+        format!("data: {data}\n\n")
+    };
     sock.write_all(format!("{:x}\r\n", payload.len()).as_bytes())
         .await?;
     sock.write_all(payload.as_bytes()).await?;
@@ -134,6 +252,7 @@ async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
     let mut content_length = 0usize;
+    let mut chunked = false;
     let mut authorization = String::new();
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
@@ -141,22 +260,28 @@ async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
         };
         match k.trim().to_ascii_lowercase().as_str() {
             "content-length" => content_length = v.trim().parse().unwrap_or(0),
+            // QA 282（A10）：chunked 请求体必须认——只认 Content-Length
+            // 时 chunked 客户端的请求体被当空体（messages 为空 400）
+            "transfer-encoding" => {
+                // 多个 TE 头逐个合并判定，不许后一个覆盖前一个
+                // （评审 QA 282）
+                chunked = chunked || v.to_ascii_lowercase().contains("chunked");
+            }
             "authorization" => authorization = v.trim().to_string(),
             _ => {}
         }
     }
-    if content_length > 4 * 1024 * 1024 {
-        return respond_error(&mut sock, 413, "请求体过大").await;
+    if !chunked && content_length > 4 * 1024 * 1024 {
+        return respond_error(&mut sock, 413, "请求体过大", "request_too_large").await;
     }
-    let mut body: Vec<u8> = buf.split_off(header_end);
-    while body.len() < content_length {
-        let n = sock.read(&mut tmp).await?;
-        if n == 0 {
-            break;
+    let rest: Vec<u8> = buf.split_off(header_end);
+    let body = match read_request_body(&mut sock, rest, content_length, chunked).await {
+        BodyRead::Ok(b) => b,
+        BodyRead::TooLarge => {
+            return respond_error(&mut sock, 413, "请求体过大", "request_too_large").await;
         }
-        body.extend_from_slice(&tmp[..n]);
-    }
-    body.truncate(content_length);
+        BodyRead::Closed => return Ok(()),
+    };
 
     // 本机访问密钥：设置了才校验（留空 = 本机任何软件可调）
     let expect_key = node
@@ -166,7 +291,7 @@ async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
         .flatten()
         .unwrap_or_default();
     if !expect_key.is_empty() && authorization != format!("Bearer {expect_key}") {
-        return respond_error(&mut sock, 401, "本地接口访问密钥不正确").await;
+        return respond_error(&mut sock, 401, "本地接口访问密钥不正确", "invalid_api_key").await;
     }
 
     match (method.as_str(), path.as_str()) {
@@ -183,7 +308,149 @@ async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
             .await
         }
         ("POST", "/v1/chat/completions") => chat_completions(node, &mut sock, &body).await,
-        _ => respond_error(&mut sock, 404, "接口不存在").await,
+        _ => respond_error(&mut sock, 404, "接口不存在", "not_found").await,
+    }
+}
+
+/// 请求体读取结果（QA 282，A10）。
+enum BodyRead {
+    Ok(Vec<u8>),
+    TooLarge,
+    Closed,
+}
+
+/// 顺序字节读取器：在已缓冲字节之上按需从套接字补读，供
+/// Content-Length 与 chunked 两种定界共用一套实现。
+struct BodyReader<'a> {
+    sock: &'a mut TcpStream,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> BodyReader<'a> {
+    /// 缓冲耗尽时补读一块；返回 false = 对端已关闭。
+    async fn fill(&mut self) -> std::io::Result<bool> {
+        if self.pos > 0 {
+            self.buf.drain(..self.pos);
+            self.pos = 0;
+        }
+        let mut tmp = [0u8; 8192];
+        let n = self.sock.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.buf.extend_from_slice(&tmp[..n]);
+        Ok(true)
+    }
+
+    async fn read_exact_n(&mut self, n: usize) -> std::io::Result<Option<Vec<u8>>> {
+        let mut out: Vec<u8> = Vec::with_capacity(n.min(64 * 1024));
+        while out.len() < n {
+            let avail = self.buf.len() - self.pos;
+            if avail == 0 {
+                if !self.fill().await? {
+                    return Ok(None);
+                }
+                continue;
+            }
+            let take = avail.min(n - out.len());
+            out.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+        }
+        Ok(Some(out))
+    }
+
+    /// 读到 CRLF 为止的一行（不含 CRLF）；None = 对端关闭。
+    async fn read_line(&mut self) -> std::io::Result<Option<Vec<u8>>> {
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let avail = &self.buf[self.pos..];
+            if let Some(p) = find(avail, b"\r\n") {
+                out.extend_from_slice(&avail[..p]);
+                self.pos += p + 2;
+                return Ok(Some(out));
+            }
+            // 无 CRLF 时整段可用字节都属本行（末尾单个 \r 可能是
+            // CRLF 被切开的前半，留一个字节不吞）
+            let keep = if avail.last() == Some(&b'\r') { 1 } else { 0 };
+            let take = avail.len() - keep;
+            out.extend_from_slice(&avail[..take]);
+            self.pos += take;
+            if out.len() > 64 * 1024 {
+                return Ok(Some(out));
+            }
+            if !self.fill().await? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// 读完整请求体（QA 282，A10）：Content-Length 定界与 chunked
+/// 分块传输都支持，总量上限 4 MB 与既有口径一致。
+async fn read_request_body(
+    sock: &mut TcpStream,
+    rest: Vec<u8>,
+    content_length: usize,
+    chunked: bool,
+) -> BodyRead {
+    let mut reader = BodyReader {
+        sock,
+        buf: rest,
+        pos: 0,
+    };
+    if !chunked {
+        return match reader.read_exact_n(content_length).await {
+            Ok(Some(b)) => BodyRead::Ok(b),
+            _ => BodyRead::Closed,
+        };
+    }
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let line = match reader.read_line().await {
+            Ok(Some(l)) => l,
+            _ => return BodyRead::Closed,
+        };
+        let size_str = String::from_utf8_lossy(&line);
+        // 块大小可带 ; 扩展参数，取分号前十六进制数
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return BodyRead::Closed;
+        };
+        if size == 0 {
+            // 尾部头字段读到空行为止（通常紧跟一个 CRLF）；累计
+            // 字节设上限，防无结尾 trailer 让连接无限读（评审
+            // QA 282）
+            let mut trailer_bytes = 0usize;
+            loop {
+                match reader.read_line().await {
+                    Ok(Some(l)) if !l.is_empty() => {
+                        trailer_bytes += l.len();
+                        if trailer_bytes > 64 * 1024 {
+                            return BodyRead::Closed;
+                        }
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            return BodyRead::Ok(out);
+        }
+        // 减法形态防溢出：size 是客户端可控的十六进制数，可达
+        // usize::MAX，`out.len() + size` 在 release 下回绕绕过
+        // 上限（评审 QA 282）
+        if size > 4 * 1024 * 1024 - out.len() {
+            return BodyRead::TooLarge;
+        }
+        match reader.read_exact_n(size).await {
+            Ok(Some(part)) => out.extend_from_slice(&part),
+            _ => return BodyRead::Closed,
+        }
+        // 每块正文后固定跟一个 CRLF
+        match reader.read_exact_n(2).await {
+            Ok(Some(_)) => {}
+            _ => return BodyRead::Closed,
+        }
     }
 }
 
@@ -216,12 +483,16 @@ fn message_content_text(content: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// 从请求体提取可透传的生成参数（temperature / max_tokens / top_p）：
-/// 只收数值合法的，其余忽略——调用方软件给什么尽量带给上游（经对端
-/// 转发时随 AiProxy 请求一起带过去），不给就按执行侧配置走。
-/// QA 276 起一并透传工具声明：tools 只收非空数组、tool_choice 收任意
-/// 非 null 值，均原样下传（本机直连时进上游请求体）；不给则为 None，
-/// 纯聊天请求与旧版完全一致。
+/// 从请求体组装透传选项（QA 282，A1：底稿姿势）：托管键
+/// （messages / model / stream / tools / tool_choice 与三个数值
+/// 参数）由网关结构化处理、不进底稿；其余全部顶层字段（stop /
+/// response_format / seed / logprobs / max_completion_tokens /
+/// stream_options / thinking 等长尾参数）原样进 passthrough 底稿，
+/// ai 层组装上游请求体时以底稿为底。数值三项保留既有合法性校验
+/// （QA 276 前口径）：合法值走结构化字段、非法值直接丢弃（底稿
+/// 也不留，避免同一个键双写打架）。工具声明口径同 QA 276：
+/// tools 只收非空数组，tool_choice 与 tools 绑定（无 tools 时
+/// 一并丢弃，防上游收到畸形请求体）。
 fn gateway_options(v: &serde_json::Value) -> bluelink_services::AiCallOptions {
     let tools = v
         .get("tools")
@@ -235,30 +506,69 @@ fn gateway_options(v: &serde_json::Value) -> bluelink_services::AiCallOptions {
     } else {
         None
     };
+    let temperature = v
+        .get("temperature")
+        .and_then(|t| t.as_f64())
+        .map(|t| t as f32)
+        .filter(|t| (0.0..=2.0).contains(t));
+    let max_tokens = v
+        .get("max_tokens")
+        .and_then(|t| t.as_u64())
+        .and_then(|t| u32::try_from(t).ok())
+        .filter(|t| *t > 0);
+    let top_p = v
+        .get("top_p")
+        .and_then(|t| t.as_f64())
+        .map(|t| t as f32)
+        .filter(|t| (0.0..=1.0).contains(t));
+    // 底稿：对象顶层除托管键外全保留；托管键统一摘除（数值三项
+    // 无论合法与否都不进底稿——合法值走结构化字段、非法值丢弃）
+    const MANAGED: [&str; 8] = [
+        "messages",
+        "model",
+        "stream",
+        "tools",
+        "tool_choice",
+        "temperature",
+        "max_tokens",
+        "top_p",
+    ];
+    let mut base = v.as_object().cloned().unwrap_or_default();
+    for k in MANAGED {
+        base.remove(k);
+    }
+    // thinking（A6）：对象原样留在底稿里透传上游（assemble 见底稿
+    // 有 thinking 就原样保留、不覆写）；这里只按其 type 派生一个
+    // 布尔给 opts.thinking，供执行侧的「是否生效」如实回报口径
+    // （applied_of）。非对象形态不派生、同样留在底稿透传。
+    let thinking = match v.get("thinking") {
+        Some(serde_json::Value::Object(o)) => match o.get("type").and_then(|t| t.as_str()) {
+            Some("enabled") => Some(true),
+            Some("disabled") => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
     bluelink_services::AiCallOptions {
-        thinking: None,
-        temperature: v
-            .get("temperature")
-            .and_then(|t| t.as_f64())
-            .map(|t| t as f32)
-            .filter(|t| (0.0..=2.0).contains(t)),
-        max_tokens: v
-            .get("max_tokens")
-            .and_then(|t| t.as_u64())
-            .and_then(|t| u32::try_from(t).ok())
-            .filter(|t| *t > 0),
-        top_p: v
-            .get("top_p")
-            .and_then(|t| t.as_f64())
-            .map(|t| t as f32)
-            .filter(|t| (0.0..=1.0).contains(t)),
+        thinking,
+        temperature,
+        max_tokens,
+        top_p,
         tools,
         tool_choice,
+        passthrough: if base.is_empty() {
+            None
+        } else {
+            Some(serde_json::Value::Object(base))
+        },
     }
 }
 
-/// 出口的结束原因（QA 276）：优先用上游原值；上游没给时按有无工具
-/// 调用兜底——有调用为 "tool_calls"，纯聊天为 "stop"（旧版写死口径）。
+/// 出口的结束原因：优先用上游原值（QA 276 起透传上游真值）。
+/// 上游确实没给时按流结束实况映射（QA 282，A7 依据）：流能正常
+/// 结束而上游未报原因时，实况只有两种——带回了结构化工具调用
+/// （客户端必须据此执行工具，只能是 "tool_calls"）或纯文本说完
+/// （OpenAI 语义即自然停止 "stop"）；除此之外不许合成其他值。
 fn final_finish_reason(upstream: Option<&str>, tool_calls: Option<&serde_json::Value>) -> String {
     if let Some(f) = upstream {
         return f.to_string();
@@ -274,66 +584,94 @@ fn final_finish_reason(upstream: Option<&str>, tool_calls: Option<&serde_json::V
 /// 在 message 里回写结构化 tool_calls；纯聊天时输出与旧版逐字段一致。
 /// usage 只回上游真实值（QA 280）：上游没给时整个字段省略——旧版
 /// 拿字符数现编（几个字算几个 token），调用方用量显示全错，不许再编。
+/// QA 282（A2/A7/A9）：id 与 model 用上游自报真值（没有才退回网关
+/// 生成 id 与网关模型名，不冒充）；思考正文以 reasoning_content
+/// 回写 message；system_fingerprint 上游给了才带。
 fn completion_body(
     model: &str,
     created: u64,
     outcome: &bluelink_services::AiOutcome,
 ) -> serde_json::Value {
     let mut message = serde_json::json!({"role": "assistant", "content": outcome.text});
+    if !outcome.reasoning.is_empty() {
+        message["reasoning_content"] = serde_json::json!(outcome.reasoning);
+    }
     if let Some(tc) = &outcome.tool_calls {
         message["tool_calls"] = tc.clone();
     }
     let mut body = serde_json::json!({
-        "id": "chatcmpl-bluelink",
+        "id": outcome.id.as_deref().unwrap_or("chatcmpl-bluelink"),
         "object": "chat.completion",
         "created": created,
-        "model": model,
+        "model": outcome.model.as_deref().unwrap_or(model),
         "choices": [{
             "index": 0,
             "message": message,
             "finish_reason": final_finish_reason(outcome.finish_reason.as_deref(), outcome.tool_calls.as_ref())
         }]
     });
+    if let Some(fp) = &outcome.system_fingerprint {
+        body["system_fingerprint"] = serde_json::json!(fp);
+    }
     if let Some(u) = &outcome.usage {
         body["usage"] = u.to_json();
     }
     body
 }
 
-/// 把拼好的 tool_calls 数组转成流式 delta 形态（纯函数）：OpenAI 流式
-/// 规范要求每个分片带 index——整段带回的数组逐条补上序号即可，
-/// arguments 已是完整字符串，调用方按一片收齐处理。
-fn tool_calls_stream_delta(calls: &serde_json::Value) -> serde_json::Value {
-    let Some(arr) = calls.as_array() else {
-        return calls.clone();
-    };
-    let out: Vec<serde_json::Value> = arr
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let mut c = c.clone();
-            if let Some(obj) = c.as_object_mut() {
-                obj.insert("index".to_string(), serde_json::json!(i));
-            }
-            c
-        })
-        .collect();
-    serde_json::Value::Array(out)
-}
-
-/// 流式通道消息（QA 276）：正文增量之外，完成时把结构化工具调用与
-/// 真实结束原因整段带回（出口再按流式规范发出）；失败单独一类，
-/// 以便响应头未发时还能改回 502 错误体。
+/// 流式通道消息（QA 282）：与服务层 AiStreamEvent 一一对应的事件
+/// 流（正文/思考/工具分片/元信息随到随发，出口逐片写出）；Done
+/// 带收尾全量（结束原因、用量与元信息权威值）；失败单独一类且
+/// 带分型——响应头未发时按上游原样/网关信封回错误，已发头时按
+/// A4 口径发 error 事件后直接关流。
 enum StreamItem {
-    Delta(String),
+    Text(String),
+    Reasoning(String),
+    ToolFragment(serde_json::Value),
+    Meta {
+        id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
+    },
     Done {
         tool_calls: Option<serde_json::Value>,
         finish_reason: Option<String>,
         /// 上游真实用量（QA 280）：出口按客户端 include_usage 决定
         /// 是否补发用量分片；没拿到真值时恒 None、不补发。
         usage: Option<bluelink_ai::AiUsage>,
+        id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
     },
-    Failed(String),
+    Failed(GatewayError),
+}
+
+/// 单条消息解析（QA 282，A8）：整条 serde 直解优先——RichMessage
+/// 的 extra 底稿会把 name 等未建模字段全数保留；直解失败（缺
+/// role、类型不符）才回退手工宽容形态（role 缺省 user、已知字段
+/// 逐个取），不因一条坏消息拒整段请求。
+fn parse_rich_message(m: &serde_json::Value) -> RichMessage {
+    if let Ok(r) = serde_json::from_value::<RichMessage>(m.clone()) {
+        return r;
+    }
+    RichMessage {
+        role: m
+            .get("role")
+            .and_then(|r| r.as_str())
+            .unwrap_or("user")
+            .to_string(),
+        content: m.get("content").cloned(),
+        tool_calls: m.get("tool_calls").cloned(),
+        tool_call_id: m
+            .get("tool_call_id")
+            .and_then(|t| t.as_str())
+            .map(|t| t.to_string()),
+        reasoning_content: m
+            .get("reasoning_content")
+            .and_then(|t| t.as_str())
+            .map(|t| t.to_string()),
+        extra: serde_json::Map::new(),
+    }
 }
 
 async fn chat_completions(
@@ -343,36 +681,23 @@ async fn chat_completions(
 ) -> std::io::Result<()> {
     let v: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(_) => return respond_error(sock, 400, "请求不是有效 JSON").await,
+        Err(_) => return respond_error(sock, 400, "请求不是有效 JSON", "invalid_request").await,
     };
     let stream = v.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     // 富消息解析（v2.6.2，#13）：content 原样、tool_calls/tool_call_id
     // 完整保留——旧版在这里就压平成纯文本，对端组装时工具调用历史
     // 必然残缺、被上游拒收（TRAE 长历史必 422 的第一现场）。
+    // QA 282（A8）：改为整条消息 serde 直解——name 等全部字段经
+    // RichMessage.extra 底稿保留，未知 role 原样；直解失败（缺
+    // role 等）才回退手工宽容形态。
     let mut msgs: Vec<RichMessage> = Vec::new();
     if let Some(arr) = v.get("messages").and_then(|m| m.as_array()) {
         for m in arr {
-            msgs.push(RichMessage {
-                role: m
-                    .get("role")
-                    .and_then(|r| r.as_str())
-                    .unwrap_or("user")
-                    .to_string(),
-                content: m.get("content").cloned(),
-                tool_calls: m.get("tool_calls").cloned(),
-                tool_call_id: m
-                    .get("tool_call_id")
-                    .and_then(|t| t.as_str())
-                    .map(|t| t.to_string()),
-                reasoning_content: m
-                    .get("reasoning_content")
-                    .and_then(|t| t.as_str())
-                    .map(|t| t.to_string()),
-            });
+            msgs.push(parse_rich_message(m));
         }
     }
     if msgs.is_empty() {
-        return respond_error(sock, 400, "messages 为空").await;
+        return respond_error(sock, 400, "messages 为空", "invalid_request").await;
     }
     let opts = gateway_options(&v);
     bluelink_services::log_line(
@@ -403,7 +728,9 @@ async fn chat_completions(
                         respond_json(sock, 200, &completion_body(&model, created, &outcome))
                             .await
                     }
-                    Err(e) => respond_error(sock, 502, &e.to_string()).await,
+                    // QA 282（A3）：上游错误原样回（状态码+正文+
+                    // Retry-After），网关自身错误才用 502 信封
+                    Err(e) => map_gateway_error(e).respond(sock).await,
                 };
             }
             _ = wait_disconnect(sock) => {
@@ -425,19 +752,43 @@ async fn chat_completions(
     let cancel2 = cancel.clone();
     let mut producer = tokio::spawn(async move {
         let tx2 = tx.clone();
-        let mut cb = move |d: &str| {
-            let _ = tx2.send(StreamItem::Delta(d.to_string()));
+        // 事件版网关（QA 282）：正文/思考/工具分片/元信息随到随转，
+        // 出口逐片写出；工具分片已带 index（服务层拼装口径）
+        let mut cb = move |ev: bluelink_services::AiStreamEvent| {
+            let item = match ev {
+                bluelink_services::AiStreamEvent::Text(t) => StreamItem::Text(t),
+                bluelink_services::AiStreamEvent::Reasoning(r) => StreamItem::Reasoning(r),
+                bluelink_services::AiStreamEvent::ToolCallFragment(f) => {
+                    StreamItem::ToolFragment(f)
+                }
+                bluelink_services::AiStreamEvent::Meta {
+                    id,
+                    model,
+                    system_fingerprint,
+                } => StreamItem::Meta {
+                    id,
+                    model,
+                    system_fingerprint,
+                },
+            };
+            let _ = tx2.send(item);
         };
-        match n2.gateway_chat(&msgs2, &opts, &mut cb, Some(cancel2)).await {
+        match n2
+            .gateway_chat_events(&msgs2, &opts, &mut cb, Some(cancel2))
+            .await
+        {
             Ok(outcome) => {
                 let _ = tx.send(StreamItem::Done {
                     tool_calls: outcome.tool_calls,
                     finish_reason: outcome.finish_reason,
                     usage: outcome.usage,
+                    id: outcome.id,
+                    model: outcome.model,
+                    system_fingerprint: outcome.system_fingerprint,
                 });
             }
             Err(e) => {
-                let _ = tx.send(StreamItem::Failed(e.to_string()));
+                let _ = tx.send(StreamItem::Failed(map_gateway_error(e)));
             }
         }
     });
@@ -594,9 +945,13 @@ async fn recv_or_disconnect(
     }
 }
 
-/// 流式响应写出（从 chat_completions 拆出，QA 277）：探第一条 →
-/// 发响应头 → 逐条写 SSE → 收尾发出工具调用分片与真实结束原因。
-/// 任一写失败或客户端断开即返回，调用方据此中止生产任务。
+/// 流式响应写出（从 chat_completions 拆出，QA 277；QA 282 事件版）：
+/// 探第一条 → 发响应头 → 逐事件写 SSE（首片带 role、思考走
+/// reasoning_content、工具分片逐片、id/model 用上游真值）→ Done
+/// 后按 finish → usage → [DONE] 顺序收尾。中途失败（A4）：已发头
+/// 时发一条 error 事件后直接关流——不发 finish 分片、不发 [DONE]，
+/// 客户端能明确区分出错与说完。任一写失败或客户端断开即返回，
+/// 调用方据此中止生产任务。
 async fn write_stream_response(
     sock: &mut TcpStream,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<StreamItem>,
@@ -604,48 +959,138 @@ async fn write_stream_response(
     created: u64,
     want_usage: bool,
 ) -> std::io::Result<()> {
-    // 先探第一条：若立刻失败且还没发响应头，改回明确的 502 错误 JSON
+    // 先探第一条：若立刻失败且还没发响应头，按错误分型原样回
+    // （上游错误回状态码与正文、网关错误回 502 信封，A3）
     let mut 上次探测 = std::time::Instant::now();
     let mut item = match recv_or_disconnect(sock, rx, &mut 上次探测).await {
         RecvOutcome::Item(i) => i,
         RecvOutcome::Disconnected => return Ok(()),
     };
-    if let Some(StreamItem::Failed(e)) = &item {
-        let msg = e.clone();
-        return respond_error(sock, 502, &msg).await;
+    if let Some(StreamItem::Failed(ge)) = &item {
+        let ge = ge.clone();
+        return ge.respond(sock).await;
+    }
+    if item.is_none() {
+        // 生产方未发任何条目就关闭通道（异常退出）：还没发响应头，
+        // 按网关错误回 502，不许空流冒充 200（评审 QA 282）
+        return GatewayError::Message("本地网关内部错误：生成未产生任何输出".into())
+            .respond(sock)
+            .await;
     }
     sock.write_all(
         b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
     )
     .await?;
+    // 出口身份：Meta/Done 到达前用网关生成 id 与网关模型名占位，
+    // 真值到达即换上（同一响应的全部分片同 id 同 model）
+    let mut resp_id = "chatcmpl-bluelink".to_string();
+    let mut resp_model = model.to_string();
+    let mut resp_fp: Option<String> = None;
+    let mut started = false; // 首个内容分片是否已发（决定 delta 带不带 role）
     let mut done: Option<(
         Option<serde_json::Value>,
         Option<String>,
         Option<bluelink_ai::AiUsage>,
     )> = None;
+    let mut failed: Option<GatewayError> = None;
+    // 单个分片的组装：id/model/指纹取当前出口身份
+    macro_rules! chunk_json {
+        ($delta:expr, $finish:expr) => {{
+            let mut c = serde_json::json!({
+                "id": resp_id,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": resp_model,
+                "choices": [{"index": 0, "delta": $delta, "finish_reason": $finish}]
+            });
+            if let Some(fp) = &resp_fp {
+                c["system_fingerprint"] = serde_json::json!(fp);
+            }
+            c
+        }};
+    }
     loop {
         match item {
-            Some(StreamItem::Delta(delta)) => {
-                let chunk = serde_json::json!({
-                    "id": "chatcmpl-bluelink",
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": null}]
-                });
+            Some(StreamItem::Meta {
+                id,
+                model: m,
+                system_fingerprint,
+            }) => {
+                if let Some(i) = id {
+                    resp_id = i;
+                }
+                if let Some(m) = m {
+                    resp_model = m;
+                }
+                if system_fingerprint.is_some() {
+                    resp_fp = system_fingerprint;
+                }
+            }
+            Some(StreamItem::Text(delta)) => {
+                let delta_json = if started {
+                    serde_json::json!({"content": delta})
+                } else {
+                    started = true;
+                    serde_json::json!({"role": "assistant", "content": delta})
+                };
+                let chunk = chunk_json!(delta_json, serde_json::Value::Null);
+                write_sse(sock, &chunk.to_string()).await?;
+            }
+            Some(StreamItem::Reasoning(r)) => {
+                let delta_json = if started {
+                    serde_json::json!({"reasoning_content": r})
+                } else {
+                    started = true;
+                    serde_json::json!({"role": "assistant", "reasoning_content": r})
+                };
+                let chunk = chunk_json!(delta_json, serde_json::Value::Null);
+                write_sse(sock, &chunk.to_string()).await?;
+            }
+            Some(StreamItem::ToolFragment(frag)) => {
+                let delta_json = if started {
+                    serde_json::json!({"tool_calls": [frag]})
+                } else {
+                    started = true;
+                    serde_json::json!({"role": "assistant", "tool_calls": [frag]})
+                };
+                let chunk = chunk_json!(delta_json, serde_json::Value::Null);
                 write_sse(sock, &chunk.to_string()).await?;
             }
             Some(StreamItem::Done {
                 tool_calls,
                 finish_reason,
                 usage,
+                id,
+                model: m,
+                system_fingerprint,
             }) => {
+                if let Some(i) = id {
+                    resp_id = i;
+                }
+                if let Some(m) = m {
+                    resp_model = m;
+                }
+                if system_fingerprint.is_some() {
+                    resp_fp = system_fingerprint;
+                }
                 done = Some((tool_calls, finish_reason, usage));
                 break;
             }
-            // 中途失败：直接收尾断开，好过让客户端假死等超时
-            Some(StreamItem::Failed(_)) => break,
-            None => break,
+            Some(StreamItem::Failed(ge)) => {
+                failed = Some(ge);
+                break;
+            }
+            None => {
+                // 通道关闭却没等到 Done/Failed：生产方异常退出，
+                // 按流中失败发 error 事件，不许补 finish 分片冒充
+                // 正常完成（评审 QA 282）
+                if done.is_none() && failed.is_none() {
+                    failed = Some(GatewayError::Message(
+                        "上游流式响应中断：未收到结束标记".into(),
+                    ));
+                }
+                break;
+            }
         }
         item = match recv_or_disconnect(sock, rx, &mut 上次探测).await {
             RecvOutcome::Item(i) => i,
@@ -654,39 +1099,46 @@ async fn write_stream_response(
             RecvOutcome::Disconnected => return Ok(()),
         };
     }
-    // 工具调用整段随收尾发出（带 index 的 delta 分片），再发真实结束原因
-    let (tool_calls, upstream_finish, usage) = done.unwrap_or((None, None, None));
-    if let Some(tc) = &tool_calls {
-        let chunk = serde_json::json!({
-            "id": "chatcmpl-bluelink",
-            "object": "chat.completion.chunk",
-            "created": created,
-            "model": model,
-            "choices": [{"index": 0, "delta": {"tool_calls": tool_calls_stream_delta(tc)}, "finish_reason": null}]
-        });
-        write_sse(sock, &chunk.to_string()).await?;
+    if let Some(ge) = failed {
+        // A4：流中失败——发 error 事件后直接关流（终止分块），
+        // 绝不补 finish 分片与 [DONE] 冒充正常结束
+        let _ = write_sse(sock, &ge.sse_payload()).await;
+        let _ = sock.write_all(b"0\r\n\r\n").await;
+        let _ = sock.flush().await;
+        return Ok(());
     }
-    let fin = serde_json::json!({
-        "id": "chatcmpl-bluelink",
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": final_finish_reason(upstream_finish.as_deref(), tool_calls.as_ref())}]
-    });
+    let (tool_calls, upstream_finish, usage) = done.unwrap_or((None, None, None));
+    // 全程无内容分片（空流正常结束）时结束分片的 delta 也带
+    // role，与首片口径一致（评审 QA 282）
+    let fin_delta = if started {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({"role": "assistant"})
+    };
+    let fin = chunk_json!(
+        fin_delta,
+        serde_json::json!(final_finish_reason(
+            upstream_finish.as_deref(),
+            tool_calls.as_ref()
+        ))
+    );
     write_sse(sock, &fin.to_string()).await?;
     // 用量分片（QA 280）：客户端要求了 include_usage 且真值在手时，
     // 按 OpenAI 规范在结束分片之后、[DONE] 之前补一个 choices 为空、
     // 只带 usage 的分片；没要求或没真值都不发（不编数）。
     if want_usage {
         if let Some(u) = &usage {
-            let uchunk = serde_json::json!({
-                "id": "chatcmpl-bluelink",
+            let mut uchunk = serde_json::json!({
+                "id": resp_id,
                 "object": "chat.completion.chunk",
                 "created": created,
-                "model": model,
+                "model": resp_model,
                 "choices": [],
                 "usage": u.to_json()
             });
+            if let Some(fp) = &resp_fp {
+                uchunk["system_fingerprint"] = serde_json::json!(fp);
+            }
             write_sse(sock, &uchunk.to_string()).await?;
         }
     }
@@ -768,6 +1220,10 @@ mod tests {
             tool_calls,
             finish_reason: finish_reason.map(|s| s.to_string()),
             usage: None,
+            reasoning: String::new(),
+            id: None,
+            model: None,
+            system_fingerprint: None,
         }
     }
 
@@ -810,27 +1266,144 @@ mod tests {
             prompt_tokens: 123,
             completion_tokens: 45,
             total_tokens: 168,
+            cached_tokens: None,
+            raw: None,
         });
         let body = completion_body("m", 1, &out);
         assert_eq!(body["usage"]["prompt_tokens"], 123);
         assert_eq!(body["usage"]["completion_tokens"], 45);
         assert_eq!(body["usage"]["total_tokens"], 168);
+        assert!(body["usage"].get("prompt_tokens_details").is_none());
+    }
+
+    /// QA 281：非流式出口的 usage 带缓存命中时，必须以 OpenAI
+    /// 标准形态 prompt_tokens_details.cached_tokens 原样带出，
+    /// 调用方（harness 类）才算得出缓存命中率。
+    #[test]
+    fn 非流式出口回缓存命中() {
+        let mut out = 样本结果("你好世界", None, Some("stop"));
+        out.usage = Some(bluelink_ai::AiUsage {
+            prompt_tokens: 123,
+            completion_tokens: 45,
+            total_tokens: 168,
+            cached_tokens: Some(96),
+            raw: None,
+        });
+        let body = completion_body("m", 1, &out);
+        assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 96);
     }
 
     #[test]
-    fn 流式工具调用delta补序号() {
+    fn 结束原因透传与兜底口径() {
         let calls = serde_json::json!([
-            {"id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{}"}},
-            {"id": "call_2", "type": "function", "function": {"name": "read", "arguments": "{}"}}
+            {"id": "call_1", "type": "function", "function": {"name": "echo", "arguments": "{}"}}
         ]);
-        let delta = tool_calls_stream_delta(&calls);
-        assert_eq!(delta[0]["index"], 0);
-        assert_eq!(delta[1]["index"], 1);
-        assert_eq!(delta[0]["function"]["name"], "echo");
-        // 结束原因兜底口径与非流式一致
+        // 上游给了真值就透传真值（QA 282，A7）
+        assert_eq!(final_finish_reason(Some("length"), Some(&calls)), "length");
+        assert_eq!(
+            final_finish_reason(Some("content_filter"), None),
+            "content_filter"
+        );
+        // 上游没给时才按流结束实况映射：有工具调用 → tool_calls，
+        // 纯文本说完 → stop（依据见 final_finish_reason 注释）
         assert_eq!(final_finish_reason(None, Some(&calls)), "tool_calls");
         assert_eq!(final_finish_reason(None, None), "stop");
-        assert_eq!(final_finish_reason(Some("length"), Some(&calls)), "length");
+    }
+
+    /// QA 282（A1）：gateway_options 底稿口径——长尾参数全进
+    /// passthrough、托管键不进底稿、非法数值三项丢弃不留底稿。
+    #[test]
+    fn 网关参数底稿全透传() {
+        let v = serde_json::json!({
+            "messages": [], "model": "x", "stream": true,
+            "temperature": 0.5, "max_tokens": 256, "top_p": 0.9,
+            "stop": ["。"], "seed": 42, "response_format": {"type": "json_object"},
+            "max_completion_tokens": 777, "logprobs": true, "user": "u-1",
+            "stream_options": {"include_usage": true, "custom_flag": 1},
+            "thinking": {"type": "enabled", "budget_tokens": 1024}
+        });
+        let o = gateway_options(&v);
+        assert_eq!(o.temperature, Some(0.5));
+        assert_eq!(o.max_tokens, Some(256));
+        assert_eq!(o.top_p, Some(0.9));
+        // thinking 对象派生布尔供生效回报，对象本体留在底稿
+        assert_eq!(o.thinking, Some(true));
+        let p = o.passthrough.expect("应有底稿");
+        assert_eq!(p["stop"], serde_json::json!(["。"]));
+        assert_eq!(p["seed"], 42);
+        assert_eq!(p["response_format"]["type"], "json_object");
+        assert_eq!(p["max_completion_tokens"], 777);
+        assert_eq!(p["logprobs"], true);
+        assert_eq!(p["user"], "u-1");
+        assert_eq!(p["stream_options"]["custom_flag"], 1);
+        assert_eq!(p["thinking"]["budget_tokens"], 1024);
+        // 托管键不进底稿
+        for k in [
+            "messages",
+            "model",
+            "stream",
+            "temperature",
+            "max_tokens",
+            "top_p",
+        ] {
+            assert!(p.get(k).is_none(), "托管键 {k} 不许进底稿");
+        }
+        // 非法数值：结构化字段不收、底稿也不留（不许双写给上游）
+        let v = serde_json::json!({"temperature": 9.9, "max_tokens": 0, "top_p": "x"});
+        let o = gateway_options(&v);
+        assert_eq!(o.temperature, None);
+        assert_eq!(o.max_tokens, None);
+        assert_eq!(o.top_p, None);
+        assert!(o.passthrough.is_none());
+    }
+
+    /// QA 282（A8）：消息解析保留全部字段——name 经 extra 底稿、
+    /// 分段数组原样、未知 role 不压平；缺 role 才回退宽容形态。
+    #[test]
+    fn 消息解析保留全部字段() {
+        let m = serde_json::json!({
+            "role": "user", "name": "worker-1",
+            "content": [{"type": "text", "text": "前"}, {"type": "image_url", "image_url": {"url": "data:..."}}]
+        });
+        let r = parse_rich_message(&m);
+        assert_eq!(r.role, "user");
+        assert_eq!(r.extra.get("name"), Some(&serde_json::json!("worker-1")));
+        assert!(r.content.as_ref().unwrap().is_array());
+        let m = serde_json::json!({"role": "developer", "content": "内部指令"});
+        assert_eq!(parse_rich_message(&m).role, "developer");
+        // 缺 role：回退形态 role 缺省 user、content 保留
+        let m = serde_json::json!({"content": "无角色"});
+        let r = parse_rich_message(&m);
+        assert_eq!(r.role, "user");
+        assert_eq!(r.content, Some(serde_json::json!("无角色")));
+    }
+
+    /// QA 282（A2/A7/A9）：非流式出口带思考正文、上游 id/model/
+    /// 指纹真值；没给真值时退回网关占位（不冒充）。
+    #[test]
+    fn 非流式出口带思考与真值元信息() {
+        let mut out = 样本结果("答案", None, Some("stop"));
+        out.reasoning = "推导过程".to_string();
+        out.id = Some("chatcmpl-real".to_string());
+        out.model = Some("deepseek-reasoner".to_string());
+        out.system_fingerprint = Some("fp_9".to_string());
+        let body = completion_body("gateway-model", 1, &out);
+        assert_eq!(body["id"], "chatcmpl-real");
+        assert_eq!(body["model"], "deepseek-reasoner");
+        assert_eq!(body["system_fingerprint"], "fp_9");
+        assert_eq!(
+            body["choices"][0]["message"]["reasoning_content"],
+            "推导过程"
+        );
+        // 无真值：id 退回占位、model 用网关名、指纹不出现
+        let out = 样本结果("答案", None, Some("stop"));
+        let body = completion_body("gateway-model", 1, &out);
+        assert_eq!(body["id"], "chatcmpl-bluelink");
+        assert_eq!(body["model"], "gateway-model");
+        assert!(body.get("system_fingerprint").is_none());
+        assert!(body["choices"][0]["message"]
+            .get("reasoning_content")
+            .is_none());
     }
 
     // ---- QA 277：本地 API 客户端断开必须真中止上游生成 ----
@@ -1199,7 +1772,7 @@ mod tests {
         let (client, server) = 套接字对().await;
         let producer = tokio::spawn(async move {
             loop {
-                if tx.send(StreamItem::Delta("片".into())).is_err() {
+                if tx.send(StreamItem::Text("片".into())).is_err() {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -1233,7 +1806,7 @@ mod tests {
             // 取消后仍惯性产出一批才停（模拟令牌生效延迟）
             let mut sent = 0usize;
             loop {
-                if tx.send(StreamItem::Delta("x".into())).is_err() {
+                if tx.send(StreamItem::Text("x".into())).is_err() {
                     break;
                 }
                 sent += 1;
@@ -1372,5 +1945,358 @@ mod tests {
         .await;
         assert!(resp.contains("[DONE]"));
         assert!(!resp.contains("\"usage\""), "未要求时不应出现 usage");
+    }
+
+    /// QA 282（A10）：chunked 请求体必须被完整解出——分块大小行、
+    /// 块间 CRLF、0 块与尾部都按规范处理；Content-Length 口径
+    /// 不受影响。旧版只认 Content-Length，chunked 体被当空体。
+    #[tokio::test]
+    async fn chunked请求体完整解出() {
+        let (mut client, mut server) = 套接字对().await;
+        let writer = tokio::spawn(async move {
+            // 两块正文（第一块带 ; 扩展参数），拆两次写模拟分片到达
+            client
+                .write_all(b"5;ext=1\r\nhello\r\n6\r\n wor")
+                .await
+                .unwrap();
+            client.write_all(b"ld\r\n0\r\n\r\n").await.unwrap();
+            client.flush().await.unwrap();
+        });
+        let body = match read_request_body(&mut server, Vec::new(), 0, true).await {
+            BodyRead::Ok(b) => b,
+            _ => panic!("chunked 体应完整解出"),
+        };
+        assert_eq!(body, b"hello world");
+        let _ = writer.await;
+        // Content-Length 口径照旧（已缓冲字节 + 后续补读拼齐）
+        let (mut client, mut server) = 套接字对().await;
+        let writer = tokio::spawn(async move {
+            client.write_all(b" world").await.unwrap();
+            client.flush().await.unwrap();
+        });
+        let body = match read_request_body(&mut server, b"hello".to_vec(), 11, false).await {
+            BodyRead::Ok(b) => b,
+            _ => panic!("Content-Length 体应完整读出"),
+        };
+        assert_eq!(body, b"hello world");
+        let _ = writer.await;
+    }
+
+    /// QA 282（A10）端到端：经 handle() 发 chunked 编码的完整
+    /// 请求，必须正常走到上游并收齐流式响应（旧版在此 400）。
+    #[tokio::test]
+    async fn chunked请求端到端可用() {
+        let node = 桩节点(用量桩上游(), true, "chunked端到端").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        let payload = r#"{"stream":true,"messages":[{"role":"user","content":"在吗"}]}"#;
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            payload.len(),
+            payload
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.flush().await.unwrap();
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完响应"),
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("200 OK"), "chunked 请求应成功，实际：{resp}");
+        assert!(resp.contains("[DONE]"));
+    }
+
+    /// 中途断流桩上游（QA 282，A4）：声明一个大 content-length，
+    /// 只发一片 SSE 就关连接——客户端读流必然中途出错。
+    fn 断流桩上游() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut header_end: Option<usize> = None;
+            let mut content_length = 0usize;
+            loop {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        for line in head.lines() {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = header_end {
+                    if buf.len() >= he + content_length {
+                        break;
+                    }
+                }
+            }
+            let piece = "data: {\"choices\":[{\"delta\":{\"content\":\"第一片\"},\"finish_reason\":null}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 99999\r\n\r\n{piece}"
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.flush();
+            // 直接关连接：声明的长度永远到不齐，读流中途失败
+            drop(sock);
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// QA 282（A4）：流式中途上游断流——客户端必须收到 error
+    /// 事件并见流关闭，绝不许出现 finish_reason=stop 与 [DONE]
+    /// 冒充正常说完。
+    #[tokio::test]
+    async fn 流式中途断流发错误事件不冒充完成() {
+        let node = 桩节点(断流桩上游(), true, "断流").await;
+        let (mut client, mut server) = 套接字对().await;
+        let body: Vec<u8> = r#"{"stream":true,"messages":[{"role":"user","content":"在吗"}]}"#
+            .as_bytes()
+            .to_vec();
+        let task = tokio::spawn(async move { chat_completions(node, &mut server, &body).await });
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完（错误收尾也算收完）"),
+            }
+        }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("处理应收尾");
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("第一片"), "断流前的正文应已送达：{resp}");
+        assert!(resp.contains("\"error\""), "必须有 error 事件：{resp}");
+        assert!(!resp.contains("[DONE]"), "失败不许发 [DONE]：{resp}");
+        assert!(
+            !resp.contains("\"finish_reason\":\"stop\""),
+            "失败不许伪装 finish stop：{resp}"
+        );
+    }
+
+    /// QA 282（A2/A7/A9）流式出口形态：首片带 role、思考走
+    /// reasoning_content 分片、id/model 用上游真值、指纹透传。
+    #[tokio::test]
+    async fn 流式出口带思考与真值元信息() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let (mut client, mut server) = 套接字对().await;
+        let producer = tokio::spawn(async move {
+            let _ = tx.send(StreamItem::Meta {
+                id: Some("chatcmpl-s1".into()),
+                model: Some("deepseek-reasoner".into()),
+                system_fingerprint: Some("fp_s".into()),
+            });
+            let _ = tx.send(StreamItem::Reasoning("想一想".into()));
+            let _ = tx.send(StreamItem::Text("答案".into()));
+            let _ = tx.send(StreamItem::Done {
+                tool_calls: None,
+                finish_reason: Some("stop".into()),
+                usage: None,
+                id: Some("chatcmpl-s1".into()),
+                model: Some("deepseek-reasoner".into()),
+                system_fingerprint: Some("fp_s".into()),
+            });
+        });
+        let task = tokio::spawn(async move {
+            write_stream_response(&mut server, &mut rx, "gateway-model", 1, false).await
+        });
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完流式响应"),
+            }
+        }
+        let _ = producer.await;
+        let _ = task.await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(
+            resp.contains("\"id\":\"chatcmpl-s1\""),
+            "id 用上游真值：{resp}"
+        );
+        assert!(
+            resp.contains("\"model\":\"deepseek-reasoner\""),
+            "model 用实际执行模型：{resp}"
+        );
+        assert!(resp.contains("\"system_fingerprint\":\"fp_s\""));
+        assert!(
+            resp.contains("\"role\":\"assistant\""),
+            "首片应带 role：{resp}"
+        );
+        assert!(
+            resp.contains("\"reasoning_content\":\"想一想\""),
+            "思考应走 reasoning_content 分片：{resp}"
+        );
+        assert!(resp.contains("\"content\":\"答案\""));
+        assert!(resp.contains("[DONE]"));
+    }
+
+    /// 评审 QA 282 补强：工具分片逐片到达出口、首片带 role、
+    /// 结束原因按实况为 tool_calls、全分片 id 一致。
+    #[tokio::test]
+    async fn 流式工具分片逐片转发形态() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let (mut client, mut server) = 套接字对().await;
+        let producer = tokio::spawn(async move {
+            let _ = tx.send(StreamItem::Meta {
+                id: Some("chatcmpl-t1".into()),
+                model: Some("deepseek-chat".into()),
+                system_fingerprint: None,
+            });
+            let _ = tx.send(StreamItem::ToolFragment(serde_json::json!({
+                "index": 0,
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "bash", "arguments": ""}
+            })));
+            let _ = tx.send(StreamItem::ToolFragment(serde_json::json!({
+                "index": 0,
+                "function": {"arguments": "echo-hi"}
+            })));
+            let _ = tx.send(StreamItem::Done {
+                tool_calls: Some(serde_json::json!([{
+                    "index": 0,
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "echo-hi"}
+                }])),
+                finish_reason: None,
+                usage: None,
+                id: Some("chatcmpl-t1".into()),
+                model: Some("deepseek-chat".into()),
+                system_fingerprint: None,
+            });
+        });
+        let task = tokio::spawn(async move {
+            write_stream_response(&mut server, &mut rx, "gateway-model", 1, false).await
+        });
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完流式响应"),
+            }
+        }
+        let _ = producer.await;
+        let _ = task.await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("bash"), "工具名分片应到达");
+        assert!(resp.contains("echo-hi"), "工具参数分片应逐片到达");
+        assert!(resp.contains("assistant"), "首片应带 role");
+        assert!(
+            resp.contains("\"finish_reason\":\"tool_calls\""),
+            "结束原因应按实况为 tool_calls"
+        );
+        assert!(
+            resp.matches("chatcmpl-t1").count() >= 3,
+            "全分片 id 应一致用上游真值"
+        );
+        assert!(resp.contains("[DONE]"));
+    }
+
+    /// 评审 QA 282：生产方发了一片正文后异常退出（通道关闭、无
+    /// Done/Failed）——出口发 error 事件收尾，不许补 finish 冒充
+    /// 正常完成。
+    #[tokio::test]
+    async fn 流式无收尾关闭发错误不冒充完成() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        let (mut client, mut server) = 套接字对().await;
+        let producer = tokio::spawn(async move {
+            let _ = tx.send(StreamItem::Text("半截".into()));
+            // tx 随任务结束被 drop：无 Done 无 Failed
+        });
+        let task = tokio::spawn(async move {
+            write_stream_response(&mut server, &mut rx, "gateway-model", 1, false).await
+        });
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完流式响应"),
+            }
+        }
+        let _ = producer.await;
+        let _ = task.await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("半截"), "已发正文应送达");
+        assert!(resp.contains("error"), "必须有 error 事件");
+        assert!(!resp.contains("[DONE]"), "失败不许发 [DONE]");
+        assert!(
+            !resp.contains("\"finish_reason\":\"stop\""),
+            "失败不许伪装 finish stop"
+        );
+    }
+
+    /// 评审 QA 282：生产方未发任何条目就关闭通道——还没发响应头，
+    /// 直接回 502，不许空流冒充 200。
+    #[tokio::test]
+    async fn 流式空通道关闭回502() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<StreamItem>();
+        drop(tx);
+        let (mut client, mut server) = 套接字对().await;
+        let task = tokio::spawn(async move {
+            write_stream_response(&mut server, &mut rx, "gateway-model", 1, false).await
+        });
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), client.read(&mut buf))
+                .await
+            {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => got.extend_from_slice(&buf[..n]),
+                Ok(Err(_)) => break,
+                Err(_) => panic!("5 秒内应收完响应"),
+            }
+        }
+        let _ = task.await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(
+            resp.starts_with("HTTP/1.1 502"),
+            "空通道应回 502 而非 200 空流"
+        );
     }
 }
