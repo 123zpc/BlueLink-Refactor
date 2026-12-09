@@ -2478,6 +2478,16 @@ static CLIP_HOTKEY_ACTIVE: std::sync::Mutex<Option<String>> = std::sync::Mutex::
 /// 没信号、前端只剩不可靠的页面 focus 路径，托盘恢复后焦点仍丢。
 static WINDOW_WAS_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// QA 288：任务栏/托盘「请求注意」的待处理标记——true 表示已请求
+/// 注意且用户尚未回前台处理。连发多条只在 false→true 时真正请求
+/// 一次，不叠加不重置；窗口获焦时清除（见 clear_attention）。
+static ATTENTION_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// QA 288：托盘构建成功后登记的托盘 id 与原图标像素——tray-icon
+/// 的默认 id 是随机唯一值，只能靠构建回执捕获，不能按固定名反查；
+/// 闪烁线程据此在原图标与全透明图标间切换（QQ 式闪烁）。
+static ATTENTION_TRAY_ID: std::sync::OnceLock<tauri::tray::TrayIconId> = std::sync::OnceLock::new();
+static ATTENTION_TRAY_ICON: std::sync::OnceLock<(Vec<u8>, u32, u32)> = std::sync::OnceLock::new();
+
 /// 按当前设置刷新全局快捷键注册：仅在「同步开 + 手动方式」时注册
 /// 存储的组合键；切回自动/关同步/改组合键时先注销旧的。注册失败
 /// （多半被其他程序占用）不静默：打 essential 日志 + 发事件让界面
@@ -2940,32 +2950,71 @@ fn shell_execute_launch(verb: &str, file: &std::path::Path, params: &str) -> Res
     }
 }
 
-/// 启动更新安装器的统一入口：elevated 时经 runas 提权（NSIS 直接
-/// 提权安装包、MSI 提权 msiexec）；不提权时 NSIS 维持原有普通
-/// spawn（中继路径既有行为一字不变）、MSI 走 open 动词（与插件
-/// 的启动方式等价）。非 Windows 不支持（中继安装本就仅 Windows）。
+/// 安装器启动规格（QA 291）：「哪种包 × 是否提权 → 用什么程序、
+/// 带什么参数、走哪个动词」先算成纯数据，launch_update_installer
+/// 只照规格执行。QA 284 的 (Nsis, 非提权) 分支曾裸 spawn 漏带
+/// /P /UPDATE /R——安装包被当全新安装拉起、要求先卸载旧版再手动
+/// 点装（用户实报），而提权与联网插件两路都带参无恙；规格化并以
+/// 单测钉死四象限的参数集，防再漏接。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum LaunchSpec {
+    /// 直接 spawn 目标程序并带参数（NSIS 非提权）。
+    Spawn {
+        program: std::path::PathBuf,
+        args: Vec<String>,
+    },
+    /// 经 ShellExecuteExW 以动词启动（提权 runas / MSI 的 open）。
+    Shell {
+        verb: &'static str,
+        file: std::path::PathBuf,
+        params: String,
+    },
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn launch_spec(
+    path: &std::path::Path,
+    kind: InstallerKind,
+    elevated: bool,
+    extra_args: &[String],
+    msiexec: &std::path::Path,
+) -> LaunchSpec {
+    match (kind, elevated) {
+        (InstallerKind::Nsis, false) => LaunchSpec::Spawn {
+            program: path.to_path_buf(),
+            args: nsis_update_args(extra_args),
+        },
+        (InstallerKind::Nsis, true) => LaunchSpec::Shell {
+            verb: "runas",
+            file: path.to_path_buf(),
+            params: nsis_update_args(extra_args).join(" "),
+        },
+        (InstallerKind::Msi, _) => LaunchSpec::Shell {
+            verb: if elevated { "runas" } else { "open" },
+            file: msiexec.to_path_buf(),
+            params: msi_update_args(path, extra_args).join(" "),
+        },
+    }
+}
+
+/// 启动更新安装器的统一入口：规格见 launch_spec——提权经 runas
+/// （NSIS 直接提权安装包、MSI 提权 msiexec）；不提权时 NSIS 普通
+/// spawn（带更新口径参数）、MSI 走 open 动词（与插件等价）。非
+/// Windows 不支持（中继安装本就仅 Windows）。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn launch_update_installer(path: &std::path::Path, elevated: bool) -> Result<(), String> {
     let kind = installer_kind(path).ok_or_else(|| "更新包类型不受支持，已拒绝".to_string())?;
     #[cfg(target_os = "windows")]
     {
         let extra: Vec<String> = std::env::args().skip(1).collect();
-        match (kind, elevated) {
-            (InstallerKind::Nsis, false) => std::process::Command::new(path)
+        match launch_spec(path, kind, elevated, &extra, &msiexec_path()) {
+            LaunchSpec::Spawn { program, args } => std::process::Command::new(&program)
+                .args(&args)
                 .spawn()
                 .map(|_| ())
                 .map_err(|e| format!("启动安装包失败：{e}")),
-            (InstallerKind::Nsis, true) => {
-                shell_execute_launch("runas", path, &nsis_update_args(&extra).join(" "))
-            }
-            (InstallerKind::Msi, _) => {
-                let verb = if elevated { "runas" } else { "open" };
-                shell_execute_launch(
-                    verb,
-                    &msiexec_path(),
-                    &msi_update_args(path, &extra).join(" "),
-                )
-            }
+            LaunchSpec::Shell { verb, file, params } => shell_execute_launch(verb, &file, &params),
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -3221,6 +3270,9 @@ fn set_window_theme(window: tauri::Window, theme: String) {
 /// 打不了字」两轮只打窗口层都没根治，缺的就是这一层。
 pub(crate) fn show_main_window(app: &AppHandle) {
     use tauri::Manager as _;
+    // QA 288：经托盘/通知唤回即视为已处理，停掉任务栏与托盘闪烁
+    // （获焦事件也会清，这里是窗口本已聚焦时无获焦事件的兜底）。
+    clear_attention(app);
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.show();
         let _ = w.unminimize();
@@ -3349,6 +3401,131 @@ fn maybe_notify_new_message(app: &AppHandle, node: &Arc<Node>, m: &Message) {
     }
 }
 
+/// QA 288 判定（纯函数，单测钉死）：对端真人消息（非系统）且窗口
+/// 不在「可见且聚焦」时才请求注意。与系统通知的把关口径一致：
+/// 可见且聚焦 = 用户正看着应用（正看该会话必属此态），不打扰；
+/// 隐藏到托盘、最小化（失焦）、被其他窗口压住（失焦）都不在场。
+fn should_request_attention(
+    is_peer: bool,
+    is_system_kind: bool,
+    visible: bool,
+    focused: bool,
+) -> bool {
+    is_peer && !is_system_kind && !(visible && focused)
+}
+
+/// QA 288：收到对端新消息时闪任务栏按钮 + 托盘图标（聊天软件的
+/// 标准提醒；与系统通知并行，不受 sys_notify 开关管辖——那是
+/// 通知弹窗的开关）。连发多条只维持同一次请求：标记已置位时
+/// 不再重复调用，避免闪烁被反复重置。
+fn maybe_request_attention(app: &AppHandle, m: &Message) {
+    use bluelink_domain::{MessageKind, Sender};
+    let (visible, focused) = app
+        .get_webview_window("main")
+        .map(|w| {
+            (
+                w.is_visible().unwrap_or(false),
+                w.is_focused().unwrap_or(false),
+            )
+        })
+        .unwrap_or((false, false));
+    if !should_request_attention(
+        m.sender == Sender::Peer,
+        m.kind == MessageKind::System,
+        visible,
+        focused,
+    ) {
+        return;
+    }
+    if ATTENTION_ACTIVE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return; // 已在请求中，不叠加
+    }
+    // 请求与清除都派发到主线程串行执行、且执行时复查标记——避免
+    // 「刚置真、获焦清除先落地、Critical 随后才到」的竞态把已回
+    // 前台的窗口又闪起来（Flash 评审 F2）。
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if ATTENTION_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(w) = app2.get_webview_window("main") {
+                let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+            }
+        }
+    });
+}
+
+/// QA 288：用户回到前台（窗口获焦、托盘/通知唤回）时停闪。任务栏
+/// 闪烁经 request_user_attention(None) 清除；托盘图标由闪烁线程
+/// 在下一拍感知标记清除后恢复原图。
+pub(crate) fn clear_attention(app: &AppHandle) {
+    if !ATTENTION_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    // 与请求同一主线程队列串行（见 maybe_request_attention 注）：
+    // 执行时标记仍为假才发清除；期间又有新消息置真则跳过。
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !ATTENTION_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(w) = app2.get_webview_window("main") {
+                let _ = w.request_user_attention(None);
+            }
+        }
+    });
+}
+
+/// QA 288：把托盘图标切到全透明（blank=true）或恢复原图。实际
+/// 切换经 run_on_main_thread 回主线程执行——托盘句柄有线程亲和，
+/// 在主线程动最稳妥。
+fn set_tray_icon_blank(app: &AppHandle, blank: bool) {
+    let (Some(id), Some((rgba, w, h))) = (ATTENTION_TRAY_ID.get(), ATTENTION_TRAY_ICON.get())
+    else {
+        return;
+    };
+    let id = id.clone();
+    let bytes: Vec<u8> = if blank {
+        vec![0u8; rgba.len()]
+    } else {
+        rgba.clone()
+    };
+    let (w, h) = (*w, *h);
+    let app2 = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(tray) = app2.tray_by_id(&id) {
+            let img = tauri::image::Image::new_owned(bytes, w, h);
+            let _ = tray.set_icon(Some(img));
+        }
+    });
+}
+
+/// QA 288 托盘图标闪烁线程（QQ 式）：待注意期间每 550ms 在原图
+/// 与全透明图间交替；标记清除后下一拍恢复原图并停摆。托盘没建
+/// 成（id 未登记）时不启动。
+fn start_tray_blink(app: AppHandle) {
+    // 只起一条线程（Flash 评审 F4）；id 或原图快照缺失则无从闪烁、
+    // 不起空转线程（F3）。线程随应用终生、低频唤醒，是有意取舍。
+    static BLINK_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BLINK_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if ATTENTION_TRAY_ID.get().is_none() || ATTENTION_TRAY_ICON.get().is_none() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("tray-blink".to_string())
+        .spawn(move || {
+            let mut showing_blank = false;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(550));
+                if ATTENTION_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                    showing_blank = !showing_blank;
+                    set_tray_icon_blank(&app, showing_blank);
+                } else if showing_blank {
+                    showing_blank = false;
+                    set_tray_icon_blank(&app, false);
+                }
+            }
+        });
+}
+
 /// 把节点事件转发给前端（事件名与详细设计第三章一致）。
 fn forward_events(app: AppHandle, node: Arc<Node>) {
     let mut rx = node.subscribe();
@@ -3368,6 +3545,7 @@ fn forward_events(app: AppHandle, node: Arc<Node>) {
                 }
                 Ok(Event::MessageNew(m)) => {
                     maybe_notify_new_message(&app, &node, &m);
+                    maybe_request_attention(&app, &m);
                     let _ = app.emit("message_new", m);
                 }
                 Ok(Event::MessageUpdated(m)) => {
@@ -4064,6 +4242,9 @@ fn main() {
                         }
                     });
                 if let Some(icon) = app.default_window_icon() {
+                    // QA 288：登记原图标像素，托盘闪烁线程据此在原图
+                    // 与全透明图间切换（托盘 id 在构建成功后另行登记）。
+                    let _ = ATTENTION_TRAY_ICON.set((icon.rgba().to_vec(), icon.width(), icon.height()));
                     tray_builder = tray_builder.icon(icon.clone());
                 }
                 // Linux 上缺 appindicator 运行库时托盘构建会直接 panic（第三方库行为），
@@ -4096,7 +4277,12 @@ fn main() {
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         tray_builder.build(app)
                     })) {
-                        Ok(Ok(_tray)) => tray_ok = true,
+                        Ok(Ok(tray)) => {
+                            tray_ok = true;
+                            // QA 288：捕获托盘 id（默认随机唯一，只能
+                            // 靠构建回执），闪烁线程靠它取回句柄。
+                            let _ = ATTENTION_TRAY_ID.set(tray.id().clone());
+                        }
                         Ok(Err(e)) => bluelink_services::log_line(
                             "app",
                             &format!("系统托盘创建失败，已跳过：{e}"),
@@ -4148,6 +4334,20 @@ fn main() {
                             }
                         });
                     }
+                }
+                // QA 288：托盘建成才起图标闪烁线程；另注册获焦停闪
+                // （与 window-restored 的获焦处理器并行，互不影响；
+                // 任务栏停闪不依赖托盘，故获焦处理器无条件注册）。
+                if tray_ok {
+                    start_tray_blink(app.handle().clone());
+                }
+                if let Some(window) = app.get_webview_window("main") {
+                    let handle = app.handle().clone();
+                    window.on_window_event(move |event| {
+                        if let tauri::WindowEvent::Focused(true) = event {
+                            clear_attention(&handle);
+                        }
+                    });
                 }
             }
             Ok(())
@@ -4446,6 +4646,85 @@ mod tests {
             args.last().map(|s| s.as_str()),
             Some("LAUNCHAPPARGS=\"--flag\"")
         );
+    }
+
+    /// QA 288：请求注意判定真值表——对端真人消息且窗口不在
+    /// 「可见且聚焦」时才闪；正看着不闪，自己/AI/系统消息不闪。
+    #[test]
+    fn qa288_should_request_attention_truth_table() {
+        use super::should_request_attention;
+        // 不在场形态都闪：隐藏到托盘 / 最小化失焦 / 被其他窗口压住
+        assert!(should_request_attention(true, false, false, false));
+        assert!(should_request_attention(true, false, true, false));
+        assert!(should_request_attention(true, false, false, true));
+        // 可见且聚焦 = 正看着应用：不闪
+        assert!(!should_request_attention(true, false, true, true));
+        // 来源过滤：自己发的与 AI 消息（is_peer=false）、系统消息不闪
+        assert!(!should_request_attention(false, false, false, false));
+        assert!(!should_request_attention(true, true, false, false));
+    }
+
+    /// QA 291：四象限启动规格钉死——尤其 (Nsis, 非提权) 必须带
+    /// /P /UPDATE /R：QA 284 该分支曾裸 spawn 漏接，安装包按全新
+    /// 安装走、要求先卸载旧版（用户实报），此断言防再漏。
+    #[test]
+    fn qa291_launch_spec_all_quadrants() {
+        use super::{launch_spec, InstallerKind, LaunchSpec};
+        let nsis = std::path::Path::new("C:\\Temp\\BlueLink-setup.exe");
+        let msi = std::path::Path::new("C:\\Temp\\BlueLink.msi");
+        let msiexec = std::path::Path::new("C:\\Windows\\System32\\msiexec.exe");
+        // NSIS 非提权：spawn 本体 + 更新口径参数（本轮修复点）
+        assert_eq!(
+            launch_spec(nsis, InstallerKind::Nsis, false, &[], msiexec),
+            LaunchSpec::Spawn {
+                program: nsis.to_path_buf(),
+                args: vec!["/P".into(), "/UPDATE".into(), "/R".into()],
+            }
+        );
+        // NSIS 非提权 + 原启动参数：/ARGS 续传与提权分支同口径
+        assert_eq!(
+            launch_spec(
+                nsis,
+                InstallerKind::Nsis,
+                false,
+                &["--flag".to_string()],
+                msiexec
+            ),
+            LaunchSpec::Spawn {
+                program: nsis.to_path_buf(),
+                args: vec![
+                    "/P".into(),
+                    "/UPDATE".into(),
+                    "/R".into(),
+                    "/ARGS".into(),
+                    "--flag".into()
+                ],
+            }
+        );
+        // NSIS 提权：runas 动词、参数同口径拼接
+        assert_eq!(
+            launch_spec(nsis, InstallerKind::Nsis, true, &[], msiexec),
+            LaunchSpec::Shell {
+                verb: "runas",
+                file: nsis.to_path_buf(),
+                params: "/P /UPDATE /R".into(),
+            }
+        );
+        // MSI：非提权 open / 提权 runas，文件均为 msiexec、参数以 /i 起
+        for (elevated, verb) in [(false, "open"), (true, "runas")] {
+            match launch_spec(msi, InstallerKind::Msi, elevated, &[], msiexec) {
+                LaunchSpec::Shell {
+                    verb: v,
+                    file,
+                    params,
+                } => {
+                    assert_eq!(v, verb);
+                    assert_eq!(file, msiexec.to_path_buf());
+                    assert!(params.starts_with("/i "), "MSI 参数应以 /i 起：{params}");
+                }
+                other => panic!("MSI 应走 Shell 规格，实际 {other:?}"),
+            }
+        }
     }
 
     /// QA 284：UAC 取消（1223 与其 HRESULT 形态）必须归类为

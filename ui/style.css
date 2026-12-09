@@ -11,6 +11,10 @@
   --bubble-me: #2563EB; --bubble-peer: #FFFFFF;
   --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.13);
   --shadow-drawer: -8px 0 24px rgba(0, 0, 0, 0.07);
+  /* 滑出式面板动画口径（QA 287）：时长/曲线全应用统一，.slide-panel 共用 */
+  --slide-dur: 220ms; --slide-dur-out: 180ms;
+  --slide-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --slide-ease-in: cubic-bezier(0.55, 0, 1, 0.45);
 }
 :root[data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
@@ -66,6 +70,17 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .pop-panel { box-shadow: var(--shadow-pop); }
 /* 遮罩层：全屏压暗 + 居中（确认框/更新框/清空框共用；.top 为顶部对齐变体，命令面板用） */
 .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); display: flex; align-items: center; justify-content: center; }
+/* 浮层出现过渡（QA 290，与抽屉 QA 287 同曲线家族）：遮罩整体淡入、
+   盒体淡入外加微微升起；元素由 .hidden 切出（display 由 none 变为
+   可见）时 CSS 动画自动播放，无需改各开关点。消失方向仍为即时——
+   各浮层开关点分散（update-modal 一处达 7 个），统一迁共用 helper
+   做双向过渡列待裁（见 QA 290 报告）。 */
+@keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
+@keyframes pop-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+.overlay:not(.hidden) { animation: overlay-in var(--slide-dur-out) ease-out; }
+.overlay:not(.hidden) .modal-box, .overlay:not(.hidden) .palette-box { animation: pop-in var(--slide-dur-out) var(--slide-ease); }
+.pop-panel:not(.hidden), .menu-dropdown:not(.hidden) { animation: pop-in var(--slide-dur-out) var(--slide-ease); }
+#viewer:not(.hidden) { animation: overlay-in var(--slide-dur-out) ease-out; }
 .overlay.top { align-items: flex-start; }
 /* 文本输入框：描边 + 聚焦柔环（边框变 accent + 3px accent-soft 环）。
    默认档：bg 底、圆角 6、内边距 7/9（浮层与表单文本域）；
@@ -77,6 +92,14 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 .text-input.wide { border-radius: 8px; padding: 8px 12px; font-size: 14px; }
 .text-input.panel { background: var(--panel); border-radius: 8px; padding: 7px 10px; font-size: 13px; }
 .text-input.on-panel { background: var(--panel); }
+/* 控件高度档位（QA 290）：输入框高度只由组件类定档（常档 32 / 大档
+   36，与 .btn 同节同档），局部规则不许再用 padding 决定高度——此前
+   同类输入框在 31/32/34 间漂移、与同排按钮差几像素。仅限 input 元素：
+   textarea 版 .text-input（如 AI 提示词框）高度随内容，不入档。 */
+input.text-input { height: 32px; }
+input.text-input.wide { height: 36px; }
+input.text-input.panel { height: 32px; }
+input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，不入档（见其规则） */
 /* 图标徽章：强调色浅底 + accent 字 + flex 居中（设备/文件/空态图标的共同面，尺寸与圆角各自定） */
 .icon-tile { background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; }
 
@@ -180,7 +203,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .bt-device:hover { border-color: var(--border-strong); }
 .bt-device.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 /* 徽章面走 .icon-tile（见组件层），各处只留尺寸/圆角 */
-.bt-device-ico { width: 40px; height: 40px; border-radius: 9px; flex: none; }
+.bt-device-ico { width: 40px; height: 40px; border-radius: 10px; flex: none; } /* 圆角与同族 .file-ico 对齐 10（原 9 为孤点，QA 290） */
 .bt-device-main { flex: 1; display: flex; flex-direction: column; min-width: 0; gap: 1px; }
 .bt-device-name { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; min-width: 0; }
 .bt-device-name .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -257,7 +280,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .seg-btn, .seg button { border: none; background: none; color: var(--text-2); border-radius: 6px; font-size: 12.5px; cursor: pointer; }
 .seg-btn.active, .seg button.active { font-weight: 600; }
 .seg-group { display: flex; gap: 4px; background: var(--panel-2); padding: 3px; }
-.seg-btn { flex: 1; padding: 6px 0; }
+.seg-btn { flex: 1; height: 32px; padding: 6px 0; } /* 高度入常档 32（QA 290） */
 .seg-btn.active { background: var(--accent); color: #fff; }
 .seg-btn:disabled { opacity: 0.45; cursor: default; }
 #bt-transport-row .small { margin-top: 8px; line-height: 1.5; }
@@ -289,15 +312,18 @@ section { display: flex; flex-direction: column; height: 100%; }
 .switch input:focus-visible + .switch-track { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }
 
 /* 按钮与图标按钮 */
+/* 按钮高度档位（QA 290）：.btn 大档 36 / .small-btn 常档 32，高度只由
+   组件类定档（与 input.text-input 同节同档、同排必须等高）；此前靠
+   padding+行高凑出 38.9/31.4 等小数高且跨界面漂移。 */
 .btn { border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 8px;
-  padding: 8px 16px; font-size: 13.5px; font-weight: 500; cursor: pointer;
+  height: 36px; padding: 8px 16px; font-size: 13.5px; font-weight: 500; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   transition: background-color 0.12s, border-color 0.12s; }
 .btn:hover { border-color: var(--border-strong); background: var(--panel-2); }
 .btn:active { transform: translateY(0.5px); }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover { background: #1D4FD7; border-color: #1D4FD7; }
-.btn.small-btn { padding: 5px 11px; font-size: 12.5px; border-radius: 6px; }
+.btn.small-btn { height: 32px; padding: 5px 11px; font-size: 12.5px; border-radius: 6px; }
 .btn:disabled { opacity: 0.5; cursor: default; }
 .icon-btn { width: 36px; height: 36px; border: none; background: none; border-radius: 8px; cursor: pointer;
   color: var(--text-2); display: inline-flex; align-items: center; justify-content: center; flex: none;
@@ -312,7 +338,8 @@ section { display: flex; flex-direction: column; height: 100%; }
   background: var(--panel); border-bottom: 1px solid var(--border); flex: none; height: 50px; box-sizing: border-box; }
 .head-peer { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .head-actions { display: flex; gap: 8px; align-items: center; flex: none; }
-.chat-head .btn.small-btn { height: 32px; display: inline-flex; align-items: center; }
+/* 聊天顶栏小钮高度已由 .btn.small-btn 组件档（32）保证，局部规则删除
+   （QA 290）；图标钮在此用 32 紧凑变体（与同排小钮等高），属有意设计 */
 .chat-head .icon-btn { width: 32px; height: 32px; }
 /* 标题的实际渲染值：历史上另有一份 .chat-title（15.5px/行高 1.3）在后面
    覆盖了字号与行高，实渲恒为 15.5px——QA 272 按计算值合并为此一份，
@@ -491,7 +518,7 @@ section { display: flex; flex-direction: column; height: 100%; }
   display: flex; justify-content: space-between; align-items: center; }
 #ai-pick { margin-bottom: 8px; padding: 4px; }
 .ai-pick-item { display: flex; justify-content: space-between; align-items: center; gap: 10px;
-  padding: 7px 10px; border-radius: 7px; cursor: pointer; }
+  padding: 7px 10px; border-radius: 8px; cursor: pointer; } /* 圆角入卡面档 8（原 7 为孤点，QA 290） */
 .ai-pick-item:hover { background: var(--hover); }
 .ai-pick-title { font-size: 13px; color: var(--accent); }
 /* 聊天里 AI 回答气泡上方的标记 */
@@ -514,9 +541,28 @@ section { display: flex; flex-direction: column; height: 100%; }
 #typing-hint { padding: 3px 24px; }
 
 /* 抽屉与浮层 */
+/* 滑出式面板共用动画（QA 287）：只动 transform——GPU 合成、不触发重排，
+   面板内文字全程不抖不折行；关闭态滑出到自身宽度之外、阴影随之淡出、
+   visibility 延迟到滑出结束才收尾。打开 220ms 减速滑入、收起 180ms
+   加速滑出，参数走 :root 变量；动画中途反向切换由 CSS 过渡从当前位
+   平滑反向（JS 只切 .open 与最终 hidden，不插值）。 */
+.slide-panel { transform: translateX(105%); visibility: hidden; pointer-events: none;
+  transition: transform var(--slide-dur-out) var(--slide-ease-in),
+    box-shadow var(--slide-dur-out) var(--slide-ease-in),
+    visibility 0s linear var(--slide-dur-out); }
+.slide-panel.open { transform: translateX(0); visibility: visible; pointer-events: auto;
+  transition: transform var(--slide-dur) var(--slide-ease),
+    box-shadow var(--slide-dur) var(--slide-ease),
+    visibility 0s; }
+/* 程序性显隐（切页跟随等）不播动画：类在位期间过渡全关，立即到位 */
+.anim-off { transition: none !important; }
 #drawer { position: absolute; top: 0; right: 0; width: 380px; max-width: 92%; height: 100%; background: var(--panel);
   border-left: 1px solid var(--border); box-shadow: var(--shadow-drawer); display: flex; flex-direction: column; z-index: 20; }
+/* 关闭态阴影淡出（与 .slide-panel 的 box-shadow 过渡配套，几何不变只动透明度） */
+#drawer:not(.open) { box-shadow: -8px 0 24px rgba(0, 0, 0, 0); }
 .drawer-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
+/* 头部右侧操作簇（QA 289）：重命名与关闭钮并列固定在最右，落点不随标题长短漂移 */
+.drawer-actions { display: flex; align-items: center; gap: 8px; flex: none; }
 .drawer-title-area { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
 /* 满格长名时标题只许单行省略、不许把行高撑碎；重命名钮与编辑组不许被
    挤到竖排（QA 285 收尾：16 字名常态下按钮文字曾竖排、标题折两行） */
@@ -542,7 +588,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .setting-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13.5px; }
 /* .seg 的容器/钮共同面已并入连接页的分段选择器家族（见 .seg-group 一节），此处只留浮起型变体的自有量 */
 .seg { display: inline-flex; background: var(--bg); padding: 2px; gap: 2px; }
-.seg button { padding: 5px 12px; display: inline-flex; align-items: center; gap: 5px; }
+.seg button { height: 28px; padding: 5px 12px; display: inline-flex; align-items: center; gap: 5px; } /* 内钮 28 + 容器 padding 2×2 + 边框 = 与 .seg-btn 同为 34 总高（QA 290） */
 .seg button.active { background: var(--panel); color: var(--accent); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.10); }
 .field { display: block; margin-bottom: 12px; font-size: 13px; color: var(--text-2); }
 /* 输入框面走 .text-input.wide.on-panel（见组件层；横向内边距原为 11px，
@@ -1085,7 +1131,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .md-code-head { display: flex; align-items: center; justify-content: space-between;
   background: var(--panel-2); padding: 3px 6px 3px 10px; font-size: 11.5px; color: var(--text-2); }
 .md-copy { border: 1px solid var(--border); background: var(--panel); color: var(--text-2);
-  border-radius: 5px; font-size: 11.5px; padding: 2px 8px; cursor: pointer; }
+  border-radius: 6px; font-size: 11.5px; padding: 2px 8px; cursor: pointer; } /* 圆角入小钮档 6（原 5 为孤点，QA 290） */
 .md-copy:hover { color: var(--accent); border-color: var(--accent); }
 .md-code pre { margin: 0; padding: 8px 10px; overflow-x: auto; background: var(--panel); }
 .md-code pre code { background: none; border: none; padding: 0; font-size: 12.5px; white-space: pre; }

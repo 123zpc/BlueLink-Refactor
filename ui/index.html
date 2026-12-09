@@ -559,18 +559,21 @@
   </div>
 
   <!-- 标签消息抽屉 -->
-  <div id="drawer" class="hidden">
+  <div id="drawer" class="hidden slide-panel">
     <div class="drawer-head">
       <div class="drawer-title-area">
         <b id="drawer-title">标签</b>
-        <button id="btn-cat-rename" class="btn small-btn">重命名</button>
         <span id="cat-rename-edit" class="hidden">
           <input id="cat-rename-input" class="text-input" autocomplete="off" type="text" maxlength="16" placeholder="分类名称">
           <button id="cat-rename-save" class="btn primary small-btn" title="保存（Enter）"><svg class="ico ico-14"><use href="#i-check"/></svg></button>
           <button id="cat-rename-cancel" class="btn small-btn" title="取消（Esc）"><svg class="ico ico-14"><use href="#i-x"/></svg></button>
         </span>
       </div>
-      <button id="drawer-close" class="icon-btn" title="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
+      <!-- QA 289：重命名收进右侧操作簇与关闭钮并列固定，落点不再随标题长短漂移 -->
+      <div class="drawer-actions">
+        <button id="btn-cat-rename" class="btn small-btn">重命名</button>
+        <button id="drawer-close" class="icon-btn" title="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
+      </div>
     </div>
     <div id="drawer-list"></div>
   </div>

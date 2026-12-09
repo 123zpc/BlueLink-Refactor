@@ -1104,7 +1104,7 @@ function switchView(view) {
   $("settings-view").classList.toggle("hidden", view !== "settings");
   closePinList();
   applyAside();
-  syncDrawer();
+  syncDrawer(true); // 切页是程序性跟随：立即到位，不播滑入滑出（QA 287）
   if (view === "chat") {
     syncOfflineUI();
     // 首次进聊天页且尚未渲染任何消息时才加载历史；已渲染过则保持
@@ -2660,8 +2660,49 @@ async function loadCategoryList() {
 // 跟随当前页——离开彩签页随页隐藏、切回时原样恢复，绝不漏到其他页面（v2.4.1 修：
 // 此前抽屉挂在顶层且切页不处理，开着切到 AI/设置页会一直盖在那些页面上）。
 let drawerOpen = false;
-function syncDrawer() {
-  $("drawer").classList.toggle("hidden", !(drawerOpen && state.view === "tags"));
+let drawerHideTimer = null;
+// 抽屉显隐（QA 287）：用户主动开/关走 .slide-panel 滑入滑出；动画可打断
+// ——反向切换先清待藏定时器，再切 .open，CSS 过渡自当前位平滑反向。
+// 切页等程序性跟随传 immediate：.anim-off 关过渡立即到位、不播动画，
+// 保持「跨页保持、切回原样恢复」的既有语义。关闭动画结束（190ms，略
+// 长于收起 180ms）才落 hidden 做 display:none 收尾。
+function syncDrawer(immediate = false) {
+  const el = $("drawer");
+  const want = drawerOpen && state.view === "tags";
+  if (want) {
+    if (drawerHideTimer) { clearTimeout(drawerHideTimer); drawerHideTimer = null; }
+    if (el.classList.contains("hidden")) {
+      el.classList.remove("hidden");
+      if (immediate) el.classList.add("anim-off");
+      void el.offsetWidth; // 先提交关闭态位移，随后加 .open 才有过渡
+      el.classList.add("open");
+      if (immediate) { void el.offsetWidth; el.classList.remove("anim-off"); }
+    } else if (!el.classList.contains("open")) {
+      // 收起途中反向打开：immediate 瞬时归位，否则从当前位平滑滑回
+      // （Flash 评审 F7：原 else 无条件加 open、immediate 被忽略）
+      if (immediate) el.classList.add("anim-off");
+      el.classList.add("open");
+      if (immediate) { void el.offsetWidth; el.classList.remove("anim-off"); }
+    }
+  } else if (!el.classList.contains("hidden")) {
+    if (immediate) {
+      if (drawerHideTimer) { clearTimeout(drawerHideTimer); drawerHideTimer = null; }
+      el.classList.add("anim-off");
+      el.classList.remove("open");
+      el.classList.add("hidden");
+      void el.offsetWidth;
+      el.classList.remove("anim-off");
+    } else if (el.classList.contains("open")) {
+      el.classList.remove("open");
+      if (drawerHideTimer) clearTimeout(drawerHideTimer);
+      drawerHideTimer = setTimeout(() => {
+        drawerHideTimer = null;
+        el.classList.add("hidden");
+      }, 190);
+    }
+    // 已在收起途中（无 .open、未 hidden）再收到关闭：交给在途定时器
+    // 收尾，不直接落 hidden 掐断动画（Flash 评审 F6）
+  }
 }
 async function openCategoryDrawer(color) {
   const items = await invoke("list_messages_by_category", { color });
