@@ -524,7 +524,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* 聊天里 AI 回答气泡上方的标记 */
 .ai-badge { font-size: 11px; color: var(--accent); font-weight: 600; margin: 0 0 3px 2px; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; }
-.composer-card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+.composer-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; /* 圆角收口至规范上限 10（原 14，QA 290 待裁收尾） */
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16); padding: 7px; }
 .composer-card:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 8px 28px rgba(0, 0, 0, 0.16); }
 .composer-card textarea { flex: 1; min-width: 0; border: none; background: transparent; padding: 7px 6px;
@@ -840,7 +840,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 #update-notes p:last-child, #update-notes ul:last-child { margin-bottom: 0; }
 #update-notes code { padding: 1px 5px; font-family: ui-monospace, Consolas, monospace; }
 #update-progress-wrap { margin-bottom: 16px; }
-.modal-box { background: var(--panel); border-radius: 12px; padding: 20px; width: 340px; max-width: 90vw; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3); }
+.modal-box { background: var(--panel); border-radius: 10px; padding: 20px; width: 340px; max-width: 90vw; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.3); } /* 圆角收口至规范上限 10（原 12，QA 290 待裁收尾；三弹窗共用此类） */
 .modal-box p { margin: 0 0 16px; font-size: 14px; line-height: 1.55; }
 .modal-btns { justify-content: flex-end; }
 .danger-btn { color: #E11D48; border-color: #E11D48; }
