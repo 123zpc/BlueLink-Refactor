@@ -517,8 +517,12 @@ section { display: flex; flex-direction: column; height: 100%; }
 #drawer { position: absolute; top: 0; right: 0; width: 380px; max-width: 92%; height: 100%; background: var(--panel);
   border-left: 1px solid var(--border); box-shadow: var(--shadow-drawer); display: flex; flex-direction: column; z-index: 20; }
 .drawer-head { display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--border); font-size: 14px; }
-.drawer-title-area { display: flex; align-items: center; gap: 8px; min-width: 0; }
-#cat-rename-edit { display: inline-flex; align-items: center; gap: 6px; }
+.drawer-title-area { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+/* 满格长名时标题只许单行省略、不许把行高撑碎；重命名钮与编辑组不许被
+   挤到竖排（QA 285 收尾：16 字名常态下按钮文字曾竖排、标题折两行） */
+#drawer-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#btn-cat-rename { white-space: nowrap; flex: none; }
+#cat-rename-edit { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 /* 输入框面走 .text-input（见组件层），此处只留宽度与行内小框度量；
    聚焦原走全局 outline，QA 273 归一 #10 改随组件层柔环（与 #rename-input 及
    v2.6.6 #15 行内改名框口径对齐） */
@@ -1296,11 +1300,16 @@ section { display: flex; flex-direction: column; height: 100%; }
 
 /* #16 可选性（v2.6.5）：桌面应用不是网页——框架文字（导航/标题/按钮/
    设置项/卡片说明）一律不可选，Ctrl+A 不许再把整个界面选蓝；只有
-   内容区可选：消息正文、输入框、内置查看器文本、代码块。 */
+   内容区可选：消息正文、输入框、内置查看器文本、代码块。
+   QA 286 细化：设置页的「信息值」用 .sel-val 离散标注放开（连接码、
+   地址、路径、状态/结果值等用户要复制走的文本）——可选性只落在单个
+   值元素上，双击最多选中该值内的一个词，不成片；标签/说明/控件文字
+   仍一律不可选。 */
 body { user-select: none; -webkit-user-select: none; }
 .bubble, .bubble *, #viewer-lines, #viewer-lines *,
 .msg-text, .ai-collapsed-text, .file-name, pre, code,
-#update-notes, #modal-text, .gstack-ph-name, #author-email
+#update-notes, #modal-text, .gstack-ph-name, #author-email,
+.sel-val
   { user-select: text; -webkit-user-select: text; }
 input, textarea { user-select: text; -webkit-user-select: text; }
 
@@ -1313,8 +1322,12 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .clear-range-list .btn { width: 100%; }
 /* v1.0.2 ④：删文件独立勾选（默认不勾）+ 会话模式的单按钮 */
 .clear-files-opt { display: flex; gap: 8px; align-items: flex-start; font-size: 13px;
-  margin: 4px 0 16px; cursor: pointer; line-height: 1.5; }
+  margin: 4px 0 16px; cursor: pointer; }
 .clear-files-opt input { margin-top: 2px; flex: none; accent-color: var(--accent); }
+/* 主标签一行不折行，说明作第二行小字、左缘与主标签对齐（QA 285） */
+.clear-files-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.clear-files-main { line-height: 1.5; white-space: nowrap; }
+.clear-files-note { line-height: 1.5; }
 #clear-conv-go { width: 100%; margin-bottom: 12px; }
 
 /* v2.6.6 #12 续：数字输入框去掉原生步进钮（暗色下是白色小盒、浅色下是系统箭头，

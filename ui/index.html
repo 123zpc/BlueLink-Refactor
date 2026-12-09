@@ -186,7 +186,7 @@
             <div id="my-card" class="side-card panel-card">
               <div class="side-card-title">本机设备</div>
               <div id="my-name" class="side-name">-</div>
-              <div id="my-code" class="my-code-big">--- ---</div>
+              <div id="my-code" class="my-code-big sel-val">--- ---</div>
               <p class="muted small">对方连接本机时需要输入这个连接码</p>
             </div>
 
@@ -368,9 +368,9 @@
         </div>
         <p class="muted small">在聊天和 AI 输入框里生效。只能设回车键的组合（如 Enter、Shift+Enter、Ctrl+Enter），发送键和换行键不能相同。</p>
         <h3>本机</h3>
-        <div class="setting-row"><span>设备名称</span><b id="set-name">-</b></div>
-        <div class="setting-row"><span>连接码</span><b id="set-code">-</b></div>
-        <div class="setting-row"><span>下载目录</span><span id="set-dl" class="muted small">-</span></div>
+        <div class="setting-row"><span>设备名称</span><b id="set-name" class="sel-val">-</b></div>
+        <div class="setting-row"><span>连接码</span><b id="set-code" class="sel-val">-</b></div>
+        <div class="setting-row"><span>下载目录</span><span id="set-dl" class="muted small sel-val">-</span></div>
         <div class="setting-row">
           <span>系统通知</span>
           <label class="switch"><input type="checkbox" id="notify-toggle" checked><span class="switch-track"></span></label>
@@ -393,7 +393,7 @@
         <div class="row-gap">
           <button id="btn-ai-save" class="btn primary">保存</button>
           <button id="btn-ai-test" class="btn">测试连接</button>
-          <span id="ai-test-result" class="muted small"></span>
+          <span id="ai-test-result" class="muted small sel-val"></span>
         </div>
         <h3 id="local-api-section">本地 API 服务</h3>
         <p class="muted small">在本机开放 OpenAI 兼容接口，供本机其他软件调用；请求经蓝牙由已连接设备转发到它的 AI（对方需开启「AI 转发」），或用本机配置直连。只监听本机回环地址，不对外。</p>
@@ -406,13 +406,13 @@
           <span><code id="local-api-addr">http://127.0.0.1:8321/v1</code>
           <button id="btn-copy-api-addr" class="btn small-btn">复制</button></span>
         </div>
-        <div class="setting-row"><span>服务状态</span><span id="local-api-status" class="muted small">未开启</span></div>
-        <div class="setting-row"><span>可用模型</span><span id="local-api-model" class="muted small">开启后显示</span></div>
+        <div class="setting-row"><span>服务状态</span><span id="local-api-status" class="muted small sel-val">未开启</span></div>
+        <div class="setting-row"><span>可用模型</span><span id="local-api-model" class="muted small sel-val">开启后显示</span></div>
         <label class="field">本机访问密钥（可空，设置后调用需带此密钥）<input class="text-input wide on-panel" id="local-api-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
         <div class="row-gap">
           <button id="btn-local-api-save" class="btn">保存密钥</button>
           <button id="btn-local-api-clear" class="btn hidden">清除密钥</button>
-          <span id="local-api-result" class="muted small"></span>
+          <span id="local-api-result" class="muted small sel-val"></span>
         </div>
         <h3>AI 转发</h3>
         <p class="muted small">允许已连接的设备借用本机配置的 AI 接口（花的是本机密钥额度，默认关闭）。</p>
@@ -420,14 +420,14 @@
           <span>允许已连接设备借用本机 AI</span>
           <label class="switch"><input type="checkbox" id="proxy-allow-toggle"><span class="switch-track"></span></label>
         </div>
-        <div class="setting-row"><span>今日已转发</span><span id="proxy-stats" class="muted small">0 次 · 约 0 tokens</span></div>
+        <div class="setting-row"><span>今日已转发</span><span id="proxy-stats" class="muted small sel-val">0 次 · 约 0 tokens</span></div>
         <h3>剪贴板同步</h3>
         <p class="muted small">开启后与已连接的设备双向同步剪贴板（文字与图片）：在一台上复制，另一台就能直接粘贴。必须双方都开启才生效；自动与手动的同步上限可调，默认均为 64KB。默认关闭，关闭时不会读取你的剪贴板。</p>
         <div class="setting-row">
           <span>剪贴板同步</span>
           <label class="switch"><input type="checkbox" id="clip-sync-toggle"><span class="switch-track"></span></label>
         </div>
-        <div class="setting-row"><span>同步状态</span><span id="clip-sync-status" class="muted small">未开启</span></div>
+        <div class="setting-row"><span>同步状态</span><span id="clip-sync-status" class="muted small sel-val">未开启</span></div>
         <div class="setting-row">
           <span>同步方式</span>
           <span id="clip-mode-wrap">
@@ -484,29 +484,29 @@
             <button id="clip-hotkey-reset" class="btn small-btn" type="button">恢复默认</button>
           </span>
         </div>
-        <p class="muted small hidden" id="clip-hotkey-warn">快捷键没注册上，可能被其他程序占用了。换一个组合键，或者用下面的「立即同步一次」。</p>
+        <p class="muted small hidden sel-val" id="clip-hotkey-warn">快捷键没注册上，可能被其他程序占用了。换一个组合键，或者用下面的「立即同步一次」。</p>
         <div class="setting-row">
           <span>手动同步一次</span>
           <button id="btn-clip-sync-now" class="btn small-btn" type="button">立即同步一次</button>
         </div>
         <h3>存储</h3>
-        <div class="setting-row"><span>聊天记录</span><span id="store-chat" class="muted small">-</span></div>
-        <div class="setting-row"><span>接收文件</span><span id="store-files" class="muted small">-</span></div>
-        <div class="setting-row"><span>缓存（未完成的传输）</span><span id="store-cache" class="muted small">-</span></div>
-        <div class="setting-row"><span>接收文件保存目录</span><span class="row-gap"><span id="store-dir" class="muted small path-text">-</span><button id="store-dir-change" class="btn small-btn">更改…</button><button id="store-dir-reset" class="btn small-btn">恢复默认</button></span></div>
-        <div class="setting-row"><span>运行日志</span><span class="row-gap"><span id="store-log" class="muted small path-text">-</span><button id="store-log-change" class="btn small-btn">更改…</button><button id="store-log-reset" class="btn small-btn">恢复默认</button><button id="store-log-open" class="btn small-btn">打开日志目录</button></span></div>
+        <div class="setting-row"><span>聊天记录</span><span id="store-chat" class="muted small sel-val">-</span></div>
+        <div class="setting-row"><span>接收文件</span><span id="store-files" class="muted small sel-val">-</span></div>
+        <div class="setting-row"><span>缓存（未完成的传输）</span><span id="store-cache" class="muted small sel-val">-</span></div>
+        <div class="setting-row"><span>接收文件保存目录</span><span class="row-gap"><span id="store-dir" class="muted small path-text sel-val">-</span><button id="store-dir-change" class="btn small-btn">更改…</button><button id="store-dir-reset" class="btn small-btn">恢复默认</button></span></div>
+        <div class="setting-row"><span>运行日志</span><span class="row-gap"><span id="store-log" class="muted small path-text sel-val">-</span><button id="store-log-change" class="btn small-btn">更改…</button><button id="store-log-reset" class="btn small-btn">恢复默认</button><button id="store-log-open" class="btn small-btn">打开日志目录</button></span></div>
         <div class="row-gap">
           <button id="btn-clean-cache" class="btn">清理缓存</button>
           <button id="btn-clear-history" class="btn danger-btn">清空聊天记录</button>
-          <span id="store-result" class="muted small"></span>
+          <span id="store-result" class="muted small sel-val"></span>
         </div>
         <h3>开发者</h3>
         <div class="setting-row hidden" id="dev-mode-row">
           <span>开发者模式</span>
-          <span class="muted small">已开启</span>
+          <span class="muted small sel-val">已开启</span>
         </div>
         <div id="dev-slice-block" class="hidden">
-          <div class="setting-row"><span>当前连接协商 MTU</span><b id="dev-mtu">—</b></div>
+          <div class="setting-row"><span>当前连接协商 MTU</span><b id="dev-mtu" class="sel-val">—</b></div>
           <div class="setting-row">
             <span>经典蓝牙发送切片</span>
             <span id="slice-mode-wrap">
@@ -527,10 +527,10 @@
         <p class="muted small">BLE / SimpleBLE 组件只在开发者模式开启时随应用启动（普通模式不启动），开关后重启应用才生效。</p>
         <h3>关于</h3>
         <p class="muted small version-line">BlueLink <span id="set-version"></span>（Rust 重构版）</p>
-        <div class="setting-row"><span>软件更新</span><span class="row-gap"><span id="update-status" class="muted small">仅手动检查，不会自动联网</span><button id="btn-check-update" class="btn small-btn">检查更新</button></span></div>
+        <div class="setting-row"><span>软件更新</span><span class="row-gap"><span id="update-status" class="muted small sel-val">仅手动检查，不会自动联网</span><button id="btn-check-update" class="btn small-btn">检查更新</button></span></div>
         <div class="setting-row"><span>作者</span><b>ZPC</b></div>
         <div class="setting-row"><span>邮箱</span><span id="author-email" class="muted small" title="双击复制">privacyporton@proton.me</span></div>
-        <div class="setting-row"><span>项目</span><a id="project-link" class="small" href="https://github.com/123zpc/BlueLink-Refactor">https://github.com/123zpc/BlueLink-Refactor</a></div>
+        <div class="setting-row"><span>项目</span><a id="project-link" class="small sel-val" href="https://github.com/123zpc/BlueLink-Refactor">https://github.com/123zpc/BlueLink-Refactor</a></div>
        </div>
       </div>
     </section>
@@ -612,7 +612,7 @@
         <button class="btn clear-range danger-btn" data-range="all">全部记录</button>
       </div>
       <button id="clear-conv-go" class="btn danger-btn hidden">清空本会话记录</button>
-      <label class="clear-files-opt"><input type="checkbox" id="clear-delete-files"> 同时删除相关文件<span class="muted small">（只删消息关联的、应用下载目录里的文件）</span></label>
+      <label class="clear-files-opt"><input type="checkbox" id="clear-delete-files"><span class="clear-files-text"><span class="clear-files-main">同时删除相关文件</span><span class="clear-files-note muted small">只删消息关联的、应用下载目录里的文件</span></span></label>
       <div class="row-gap modal-btns">
         <button id="clear-cancel" class="btn">取消</button>
       </div>
