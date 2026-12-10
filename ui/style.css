@@ -112,7 +112,13 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
 .ico-20 { width: 20px; height: 20px; }
 .ico-28 { width: 28px; height: 28px; }
 
-#app { display: flex; height: 100vh; position: relative; }
+/* overflow:clip（QA 295）：#app 是抽屉的 offset parent，抽屉关闭态/动画中
+   translateX(105%) 平移出右界，其溢出原本一路传到文档根、动画期间闪现
+   横+竖滚动条。在此裁剪即断在最小一层；用 clip 不用 hidden——不生成滚动
+   容器、不影响内部各滚动区。同层 fixed 浮层（.overlay/#viewer/#toast 等）
+   定位基准是视口、不受祖先 overflow 裁剪；absolute 浮层（#cat-pop 等）
+   均由 JS 摆在窗口内，详见 QA 295 审计。 */
+#app { display: flex; height: 100vh; position: relative; overflow: clip; }
 
 /* 一级导航 */
 #nav { width: 64px; background: var(--panel); border-right: 1px solid var(--border);
