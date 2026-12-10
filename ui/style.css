@@ -313,6 +313,12 @@ section { display: flex; flex-direction: column; height: 100%; }
   border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); transition: left 0.15s; }
 .switch input:checked + .switch-track { background: var(--accent); }
 .switch input:checked + .switch-track::after { left: 19px; }
+/* 程序回填开关状态期间不播过渡（QA 296）：loadSettings 分批 await 后逐个
+   赋 checked、批次时刻还不一致，不过渡抑制就会当着用户面逐个滑到位——
+   即用户实报的「打开设置页开关闪一下」。JS 在回填期给 #settings-view 挂
+   .syncing、全完后摘除；用户手动点击的滑动动画不受影响。 */
+#settings-view.syncing .switch-track,
+#settings-view.syncing .switch-track::after { transition: none; }
 /* v1.0.1：开关轨道是圆角胶囊，焦点环改走 box-shadow 柔环跟随圆角
    （原 2px outline 在按矩形绘制 outline 的引擎下是方框，同 #10 族）。 */
 .switch input:focus-visible + .switch-track { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); }

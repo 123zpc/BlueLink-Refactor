@@ -4413,29 +4413,54 @@ function syncSettingsLiveTimer() {
   }
 }
 
+// QA 296：程序回填设置开关期间抑制其过渡动画（计数防并发回填互相摘牌）。
+// 回填赋 checked 时若不抑制，开关会逐个当着用户面滑到位（开页闪烁）；
+// 用户手动点击不走回填、动画照常。
+let switchSyncDepth = 0;
+function beginSwitchSync() {
+  switchSyncDepth++;
+  $("settings-view").classList.add("syncing");
+}
+function endSwitchSync() {
+  // 等两帧再摘牌：确保最后一批赋值已按无过渡样式绘制完
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (--switchSyncDepth <= 0) {
+      switchSyncDepth = 0;
+      $("settings-view").classList.remove("syncing");
+    }
+  }));
+}
+
 async function loadSettings() {
-  // 身份信息每次进设置页都刷新：下载目录等字段可能已被改动，缓存会显示旧值
-  try { state.identity = await invoke("get_identity"); } catch (_) { /* 保留缓存兜底 */ }
-  const id = state.identity;
-  $("set-name").textContent = id.name;
-  $("set-code").textContent = id.code_display;
-  $("set-dl").textContent = id.download_dir;
-  const cfg = await invoke("get_ai_config");
-  $("ai-base").value = cfg.base_url || "";
-  $("ai-model").value = cfg.model || "";
-  $("ai-key").placeholder = cfg.has_key ? "已配置（留空不修改）" : "sk-…";
-  $("ai-temp").value = cfg.temperature ?? 0.7;
-  $("ai-temp-val").textContent = Number($("ai-temp").value).toFixed(1);
-  $("ai-max-tokens").value = cfg.max_tokens ?? "";
-  $("ai-prompt").value = cfg.system_prompt || "";
-  $("ai-stream").checked = cfg.stream !== false;
-  await loadGatewaySettings();
-  await loadClipboardSync();
-  loadNotifySetting();
-  // 存储统计不在开页主链上等：先画缓存值/占位，统计回来再回填（v2.5.1 修
-  // 设置页开页卡顿——后端统计已挪阻塞线程，前端也不再串行 await 它）
-  loadStorageStats();
-  updateAiState();
+  beginSwitchSync();
+  try {
+    // 身份信息每次进设置页都刷新：下载目录等字段可能已被改动，缓存会显示旧值
+    try { state.identity = await invoke("get_identity"); } catch (_) { /* 保留缓存兜底 */ }
+    const id = state.identity;
+    $("set-name").textContent = id.name;
+    $("set-code").textContent = id.code_display;
+    $("set-dl").textContent = id.download_dir;
+    const cfg = await invoke("get_ai_config");
+    $("ai-base").value = cfg.base_url || "";
+    $("ai-model").value = cfg.model || "";
+    $("ai-key").placeholder = cfg.has_key ? "已配置（留空不修改）" : "sk-…";
+    $("ai-temp").value = cfg.temperature ?? 0.7;
+    $("ai-temp-val").textContent = Number($("ai-temp").value).toFixed(1);
+    $("ai-max-tokens").value = cfg.max_tokens ?? "";
+    $("ai-prompt").value = cfg.system_prompt || "";
+    $("ai-stream").checked = cfg.stream !== false;
+    await loadGatewaySettings();
+    await loadClipboardSync();
+    // QA 296：notify 也纳入 await——它是最迟到的一批，漏在同步窗口外就会
+    // 单独再闪一下；其余批次本就都在窗口内
+    await loadNotifySetting();
+    // 存储统计不在开页主链上等：先画缓存值/占位，统计回来再回填（v2.5.1 修
+    // 设置页开页卡顿——后端统计已挪阻塞线程，前端也不再串行 await 它）
+    loadStorageStats();
+    updateAiState();
+    } finally {
+      endSwitchSync();
+  }
 }
 async function loadNotifySetting() {
   try { $("notify-toggle").checked = await invoke("get_sys_notify"); } catch (_) { /* 忽略 */ }
@@ -5397,7 +5422,10 @@ async function wireEvents() {
   });
   await listen("clipboard_state", (e) => {
     const v = e.payload || {};
+    // QA 296：后端推送的程序赋值同口径抑制过渡，不让开关自己滑
+    beginSwitchSync();
     $("clip-sync-toggle").checked = !!v.local;
+    endSwitchSync();
     $("clip-sync-status").textContent = clipStatusText(v);
     // v1.0.7：设置页在看时全量刷一遍剪贴板区（模式/条数/快捷键
     // 未生效标记都随连接与对端状态变）
