@@ -568,11 +568,13 @@ section { display: flex; flex-direction: column; height: 100%; }
    挤到竖排（QA 285 收尾：16 字名常态下按钮文字曾竖排、标题折两行） */
 #drawer-title { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #btn-cat-rename { white-space: nowrap; flex: none; }
-#cat-rename-edit { display: inline-flex; align-items: center; gap: 6px; flex: none; }
-/* 输入框面走 .text-input（见组件层），此处只留宽度与行内小框度量；
+#cat-rename-edit { display: inline-flex; align-items: center; gap: 6px; flex: 1; min-width: 0; }
+/* 输入框面走 .text-input（见组件层），此处只留行内小框度量；
    聚焦原走全局 outline，QA 273 归一 #10 改随组件层柔环（与 #rename-input 及
-   v2.6.6 #15 行内改名框口径对齐） */
-#cat-rename-input { width: 128px; padding: 5px 9px; font-size: 12.5px; }
+   v2.6.6 #15 行内改名框口径对齐）。
+   QA 294：编辑组占满标题区、输入框 flex 撑满，与「取消/确定」文字钮同为
+   32 档（.btn.small-btn 组件档），三控件同高成行 */
+#cat-rename-input { flex: 1; min-width: 0; height: 32px; padding: 5px 9px; font-size: 12.5px; }
 #drawer-list { overflow-y: auto; flex: 1; }
 /* 旧 #tag-pop/#tag-chips 的规则已删：对应元素早已不存在（改名/选分类
    浮层现为 #rename-pop/#cat-pop），全仓无引用，属死规则。 */
