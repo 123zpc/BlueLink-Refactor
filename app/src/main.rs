@@ -2522,8 +2522,10 @@ static WINDOW_WAS_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// 一次，不叠加不重置；窗口获焦时清除（见 clear_attention）。
 static ATTENTION_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// QA 288：托盘构建成功后登记的托盘 id 与原图标像素——tray-icon
-/// 的默认 id 是随机唯一值，只能靠构建回执捕获，不能按固定名反查；
-/// 闪烁线程据此在原图标与全透明图标间切换（QQ 式闪烁）。
+/// 的默认 id 是随机唯一值，只能靠构建回执捕获，不能按固定名反查。
+/// QA 297 后闪烁不再换图标像素（转换路径有缺陷、空白帧渲染成黑
+/// 块），改走可见性开关；原图标快照保留作「托盘带图标建成」的
+/// 闪烁启动门信号（见 start_tray_blink）。
 static ATTENTION_TRAY_ID: std::sync::OnceLock<tauri::tray::TrayIconId> = std::sync::OnceLock::new();
 static ATTENTION_TRAY_ICON: std::sync::OnceLock<(Vec<u8>, u32, u32)> = std::sync::OnceLock::new();
 
@@ -3494,7 +3496,7 @@ fn maybe_request_attention(app: &AppHandle, m: &Message) {
 
 /// QA 288：用户回到前台（窗口获焦、托盘/通知唤回）时停闪。任务栏
 /// 闪烁经 request_user_attention(None) 清除；托盘图标由闪烁线程
-/// 在下一拍感知标记清除后恢复原图。
+/// 在下一拍感知标记清除后恢复显示。
 pub(crate) fn clear_attention(app: &AppHandle) {
     if !ATTENTION_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -3511,33 +3513,37 @@ pub(crate) fn clear_attention(app: &AppHandle) {
     });
 }
 
-/// QA 288：把托盘图标切到全透明（blank=true）或恢复原图。实际
-/// 切换经 run_on_main_thread 回主线程执行——托盘句柄有线程亲和，
-/// 在主线程动最稳妥。
+/// QA 288/297：把托盘切到空白相（blank=true）或恢复显示。实际切换
+/// 经 run_on_main_thread 回主线程执行——托盘句柄有线程亲和，在主
+/// 线程动最稳妥。
+///
+/// QA 297 定因：原先空白相是运行时拼一帧全零 RGBA 再 set_icon，
+/// 用户真机渲染成黑色竖条块。应用侧像素无误（alpha 全 0、有导出
+/// 证据），坏在 tray-icon 0.25.1 的 RGBA→HICON 转换：其
+/// into_windows_icon 给 CreateIcon 喂的是「逐像素一字节」的反转
+/// alpha 缓冲，而 CreateIcon 的 AND 掩码是 1bpp 打包位图——掩码
+/// 位被错位解读，全透明帧 7/8 的像素走了 XOR 黑色（按此语义模拟
+/// 的渲染图与用户截图指纹一致，见 hidden_files/qa297）。换任何
+/// RGBA 空白图（包括解码出厂图标资源）喂进去都是同一批字节、
+/// 同一结果，故空白相改走可见性开关：set_visible 经
+/// Shell_NotifyIcon 增删图标、完全不经图标转换。代价是空白期
+/// 托盘槽位不保留（邻位图标补位），换来真正的「图标↔空白」。
 fn set_tray_icon_blank(app: &AppHandle, blank: bool) {
-    let (Some(id), Some((rgba, w, h))) = (ATTENTION_TRAY_ID.get(), ATTENTION_TRAY_ICON.get())
-    else {
+    let Some(id) = ATTENTION_TRAY_ID.get() else {
         return;
     };
     let id = id.clone();
-    let bytes: Vec<u8> = if blank {
-        vec![0u8; rgba.len()]
-    } else {
-        rgba.clone()
-    };
-    let (w, h) = (*w, *h);
     let app2 = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(tray) = app2.tray_by_id(&id) {
-            let img = tauri::image::Image::new_owned(bytes, w, h);
-            let _ = tray.set_icon(Some(img));
+            let _ = tray.set_visible(!blank);
         }
     });
 }
 
-/// QA 288 托盘图标闪烁线程（QQ 式）：待注意期间每 550ms 在原图
-/// 与全透明图间交替；标记清除后下一拍恢复原图并停摆。托盘没建
-/// 成（id 未登记）时不启动。
+/// QA 288 托盘图标闪烁线程（QQ 式）：待注意期间每 550ms 在显示
+/// 与隐藏（可见性开关，QA 297）间交替；标记清除后下一拍恢复显
+/// 示并停摆。托盘没建成（id 未登记）时不启动。
 fn start_tray_blink(app: AppHandle) {
     // 只起一条线程（Flash 评审 F4）；id 或原图快照缺失则无从闪烁、
     // 不起空转线程（F3）。线程随应用终生、低频唤醒，是有意取舍。
@@ -4281,8 +4287,9 @@ fn main() {
                         }
                     });
                 if let Some(icon) = app.default_window_icon() {
-                    // QA 288：登记原图标像素，托盘闪烁线程据此在原图
-                    // 与全透明图间切换（托盘 id 在构建成功后另行登记）。
+                    // QA 288：登记原图标像素（QA 297 后仅作闪烁启动门
+                    // 信号，闪烁本体走可见性开关；托盘 id 在构建成功后
+                    // 另行登记）。
                     let _ = ATTENTION_TRAY_ICON.set((icon.rgba().to_vec(), icon.width(), icon.height()));
                     tray_builder = tray_builder.icon(icon.clone());
                 }
