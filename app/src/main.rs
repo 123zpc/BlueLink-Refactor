@@ -742,13 +742,19 @@ async fn bt_connect(
 /// QA 293：手动连接失败的用户文案分层——经典蓝牙失败且此刻本机适配器
 /// 明确不在场时，优先给「本机蓝牙不可用」（原始码再准也不如直接说适
 /// 配器没了，处置办法与连接页状态文案同口径）；其余走共用 WSA 人话
-/// 映射（errtext），无码的既有人话原样返回。
+/// 映射（errtext），无码的既有人话原样返回。追加口径：本优先文案若
+/// 原始串带码，同样在整句最后标「（错误码 N）」（与 errtext 共用收尾
+/// 函数）；原始串无码可标时不编造，保持原文案。
 fn user_facing_connect_error(resolved: &str, raw: &str) -> String {
     if resolved == "classic"
         && bluelink_transport::classic::classic_supported()
         && !bluelink_transport::classic::radio_present()
     {
-        return "连接失败：本机蓝牙不可用（未检测到蓝牙适配器）。若设备管理器里也看不到蓝牙，多半是适配器掉线——请关机、断电放电后再开机（只重启往往不行）".to_string();
+        let base = "连接失败：本机蓝牙不可用（未检测到蓝牙适配器）。若设备管理器里也看不到蓝牙，多半是适配器掉线——请关机、断电放电后再开机（只重启往往不行）";
+        return match bluelink_transport::errtext::extract_wsa_code(raw) {
+            Some(code) => bluelink_transport::errtext::with_error_code(base, code),
+            None => base.to_string(),
+        };
     }
     bluelink_transport::errtext::humanize_error(raw)
 }

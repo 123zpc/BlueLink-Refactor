@@ -101,17 +101,28 @@ pub fn extract_wsa_code(text: &str) -> Option<i32> {
     None
 }
 
+/// QA 293 追加口径：带码文案一律在整句最后标注「（错误码 N）」，
+/// 不许把码夹在句中。正文（不带句末句号）后接「。（错误码 N）」；
+/// 兜底文案与 app 侧「本机蓝牙不可用」优先文案共用本函数收尾，
+/// 保证全仓标注形态一致。
+pub fn with_error_code(text: &str, code: i32) -> String {
+    format!("{text}。（错误码 {code}）")
+}
+
 /// 把一条原始错误串翻译成给用户看的文案：
-/// - 含已映射的 WSA 码 → 「发生了什么。怎么办（错误 N）」；
-/// - 含未映射的 WSA 码 → 通用兜底文案（保留码数字，方便报障）；
+/// - 含已映射的 WSA 码 → 「发生了什么。怎么办（错误码 N）」；
+/// - 含未映射的 WSA 码 → 通用兜底文案（码在句末，方便报障）；
 /// - 不含 WSA 码 → 原样返回（既有人话文案不受影响）。
 pub fn humanize_error(text: &str) -> String {
     let Some(code) = extract_wsa_code(text) else {
         return text.to_string();
     };
     match wsa_text(code) {
-        Some((what, advice)) => format!("{what}。{advice}（错误 {code}）"),
-        None => format!("操作失败（错误 {code}）：请稍后重试；若反复出现，请把应用日志发给开发者"),
+        Some((what, advice)) => format!("{what}。{advice}（错误码 {code}）"),
+        None => with_error_code(
+            "操作失败：请稍后重试；若反复出现，请把应用日志发给开发者",
+            code,
+        ),
     }
 }
 
@@ -130,12 +141,13 @@ mod tests {
         for code in CODES {
             let (what, advice) = wsa_text(code).unwrap_or_else(|| panic!("码 {code} 未映射"));
             assert!(!what.is_empty() && !advice.is_empty(), "码 {code} 文案为空");
-            // 人话输出形态：两句 + 保留码数字，且不再出现原始「WSA 错误」字样
+            // 人话输出形态：两句 + 码以「（错误码 N）」标注在整句最后，
+            // 且不再出现原始「WSA 错误」字样
             let raw = format!("蓝牙错误：经典蓝牙连接失败（WSA 错误 {code}）");
             let out = humanize_error(&raw);
             assert!(
-                out.contains(&format!("（错误 {code}）")),
-                "码 {code} 输出未保留码：{out}"
+                out.ends_with(&format!("（错误码 {code}）")),
+                "码 {code} 输出未以（错误码 N）结尾：{out}"
             );
             assert!(!out.contains("WSA"), "码 {code} 输出仍带原始字样：{out}");
         }
@@ -160,11 +172,28 @@ mod tests {
     fn qa293_未映射码走兜底() {
         assert!(wsa_text(10099).is_none());
         let out = humanize_error("经典蓝牙连接失败（WSA 错误 10099）");
+        // 兜底文案全文钉死：码不许再夹在句中，一律在句末标注
+        assert_eq!(
+            out,
+            "操作失败：请稍后重试；若反复出现，请把应用日志发给开发者。（错误码 10099）"
+        );
         assert!(
-            out.contains("操作失败（错误 10099）"),
-            "兜底文案不对：{out}"
+            out.ends_with("（错误码 10099）"),
+            "兜底未以错误码结尾：{out}"
         );
         assert!(out.contains("应用日志"), "兜底须给报障路径：{out}");
+    }
+
+    #[test]
+    fn qa293_句末标注共用形态() {
+        // app 侧「本机蓝牙不可用」优先文案与兜底共用 with_error_code 收尾，
+        // 标注形态必须一致：正文 +「。（错误码 N）」、码在整句最后。
+        let out = with_error_code("连接失败：本机蓝牙不可用（未检测到蓝牙适配器）", 10050);
+        assert_eq!(
+            out,
+            "连接失败：本机蓝牙不可用（未检测到蓝牙适配器）。（错误码 10050）"
+        );
+        assert!(out.ends_with("（错误码 10050）"));
     }
 
     #[test]
