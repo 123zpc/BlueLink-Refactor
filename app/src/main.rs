@@ -127,7 +127,11 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
     } else if advertising {
         "蓝牙已开启，本机可被附近设备发现".to_string()
     } else if let Some(err) = &state.server_error {
-        format!("蓝牙已开启，但本机广播启动失败：{err}")
+        // QA 293：原始错误已在启动日志里完整记录，状态文案过人话映射
+        format!(
+            "蓝牙已开启，但本机广播启动失败：{}",
+            bluelink_transport::errtext::humanize_error(err)
+        )
     } else if let Some(note) = &state.server_note {
         note.clone()
     } else {
@@ -158,13 +162,17 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
             "经典蓝牙服务已启动，但 SDP 注册失败，对方可能找不到本机".to_string()
         }
     } else if let Some(err) = &state.classic_server_error {
-        if err.contains("10048") {
+        if bluelink_transport::errtext::extract_wsa_code(err) == Some(10048) {
             // 端口 7 已被占用（多半是另一个 BlueLink 或老版本在运行）：给人话说明，
             // 原始错误已在启动日志里完整记录（setup 里的「经典蓝牙服务端启动失败」一行）。
+            // QA 293：码提取改走 errtext 共用口径（原 contains("10048") 散点收编）。
             "经典蓝牙服务未能启动：端口被其他程序占用（多半是另一个 BlueLink 或老版本正在运行），关掉它再重启本应用；你主动连接别人不受影响"
                 .to_string()
         } else {
-            format!("经典蓝牙已开启，但服务启动失败：{err}")
+            format!(
+                "经典蓝牙已开启，但服务启动失败：{}",
+                bluelink_transport::errtext::humanize_error(err)
+            )
         }
     } else {
         "经典蓝牙已开启，但服务未启动".to_string()
@@ -180,13 +188,19 @@ async fn bt_state(state: State<'_, AppState>) -> Result<BtState, String> {
         "SimpleBLE 未启动（普通模式）：开启开发者模式并重启应用后可用".to_string()
     } else if let Some(err) = &state.sble_central_error {
         // 已编译但初始化失败：与「未检测到蓝牙」严格区分，带原始错误 + 回落去向
-        format!("SimpleBLE 启动失败：{err}，已回落经典蓝牙")
+        format!(
+            "SimpleBLE 启动失败：{}，已回落经典蓝牙",
+            bluelink_transport::errtext::humanize_error(err)
+        )
     } else if !simpleble_available {
         "未检测到蓝牙适配器或蓝牙未开启".to_string()
     } else if simpleble_serving {
         "SimpleBLE 已开启，本机可被附近设备发现".to_string()
     } else if let Some(err) = &state.sble_server_error {
-        format!("SimpleBLE 已开启，但广播启动失败：{err}")
+        format!(
+            "SimpleBLE 已开启，但广播启动失败：{}",
+            bluelink_transport::errtext::humanize_error(err)
+        )
     } else {
         "SimpleBLE 可用，但本机广播未启动（切换到 SimpleBLE 后重启应用才会被对方发现；主动扫描连接不受影响）"
             .to_string()
@@ -324,7 +338,8 @@ async fn bt_start_scan(
     if let Err(e) = central.start_scan().await {
         // 启动失败必须留痕（旧版静默返回，前端只剩一句无头绪的错误）
         bluelink_services::log_line(tag, &format!("扫描启动失败：{e}"));
-        return Err(e);
+        // QA 293：日志留原始串，界面文案过人话映射
+        return Err(bluelink_transport::errtext::humanize_error(&e));
     }
     if is_classic {
         // 经典扫描顺带跑一次 AEP 探针（仅日志：DeviceWatcher 枚举经典设备
@@ -569,7 +584,8 @@ async fn connect_to(
     .map_err(|e| {
         let m = format!("连接失败：{e}");
         bluelink_services::log_line("app", &format!("局域网{m}"));
-        m
+        // QA 293：日志留原始串，界面文案过人话映射（io 错误含 os error 码时生效）
+        bluelink_transport::errtext::humanize_error(&m)
     })?;
     // 取消核对（一）：TCP 已连上但尝试已被取消——直接丢弃，不进握手
     if !state.connect_current(gen) {
@@ -588,7 +604,7 @@ async fn connect_to(
         .map_err(|e| {
             let m = e.to_string();
             bluelink_services::log_line("app", &format!("局域网连接失败（握手阶段）：{m}"));
-            m
+            bluelink_transport::errtext::humanize_error(&m)
         })?;
     // 取消核对（二）：握手期间被取消——立即断开，不进会话
     if !state.connect_current(gen) {
@@ -717,7 +733,24 @@ async fn bt_connect(
             return Ok(name);
         }
     }
-    result
+    // QA 293：最终错误在出口处人话化。重试判定（bad exception / 缓存旧
+    // 端点）用的是原始串、已在上面跑完；日志在 bt_connect_once 内已按
+    // 原始串落盘——这里只换给用户看的文案，原始码不进界面。
+    result.map_err(|e| user_facing_connect_error(resolved, &e))
+}
+
+/// QA 293：手动连接失败的用户文案分层——经典蓝牙失败且此刻本机适配器
+/// 明确不在场时，优先给「本机蓝牙不可用」（原始码再准也不如直接说适
+/// 配器没了，处置办法与连接页状态文案同口径）；其余走共用 WSA 人话
+/// 映射（errtext），无码的既有人话原样返回。
+fn user_facing_connect_error(resolved: &str, raw: &str) -> String {
+    if resolved == "classic"
+        && bluelink_transport::classic::classic_supported()
+        && !bluelink_transport::classic::radio_present()
+    {
+        return "连接失败：本机蓝牙不可用（未检测到蓝牙适配器）。若设备管理器里也看不到蓝牙，多半是适配器掉线——请关机、断电放电后再开机（只重启往往不行）".to_string();
+    }
+    bluelink_transport::errtext::humanize_error(raw)
 }
 
 /// 是否为「缓存旧端点」家族的失败：握手超时（连到不应答的旧端点）、

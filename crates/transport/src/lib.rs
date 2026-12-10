@@ -7,6 +7,7 @@
 
 pub mod ble;
 pub mod classic;
+pub mod errtext;
 mod probe;
 pub mod simpleble;
 
