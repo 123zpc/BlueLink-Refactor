@@ -145,17 +145,31 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
 .nav-spacer { flex: 1; }
 
 /* 列表区 */
-#aside { width: 288px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; flex: none; }
+/* 展开/收起动画（QA 298）：外壳宽度 288↔0 滑动（参数与抽屉 .slide-panel
+   同代：展开 220ms --slide-ease、收起 180ms --slide-ease-in，方向由
+   after-change 样式决定——带 .aside-collapsed 时用收起参数、摘除后用
+   展开参数）；内层 .aside-inner 定宽 288 被外壳 overflow:clip 裁剪，
+   动画期间列表文字不挤压不重排。宽窗（flex 占位）与窄窗（absolute
+   浮层）共用此宽度动画、形态各自成立。 */
+#aside { width: 288px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex: none;
+  overflow: clip; transition: width var(--slide-dur-out) var(--slide-ease-in); }
+#aside:not(.aside-collapsed) { transition: width var(--slide-dur) var(--slide-ease); }
+#aside.aside-collapsed { width: 0; }
+.aside-inner { width: 288px; flex: none; display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .aside-head { padding: 12px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
 .aside-head .search-box { flex: 1; }
-/* 会话列表悬浮开关：圆形浮钮骑在分界线上（left 由 applyAside 按导航宽+列表宽实测设置），
-   不占布局宽度；垂直居中于分界线中段。令牌配色 + 轻阴影，明暗双主题随令牌走。 */
+/* 会话列表悬浮开关：圆形浮钮骑在分界线上（left 由 applyAside 按导航宽+列表
+   目标宽设置，动画期间与侧栏同参数跟随），不占布局宽度；垂直居中于分界线
+   中段。令牌配色 + 轻阴影，明暗双主题随令牌走。 */
 #btn-aside-float { position: absolute; top: 50%; transform: translate(-50%, -50%); z-index: 25;
   width: 28px; height: 28px; border-radius: 50%; padding: 0; cursor: pointer;
   background: var(--panel); border: 1px solid var(--border); color: var(--text-2);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
   display: flex; align-items: center; justify-content: center;
-  transition: left 0.18s ease, background-color 0.12s, border-color 0.12s, color 0.12s; }
+  /* QA 298：left 与侧栏宽度同参数同曲线跟随（方向经 .aside-open 区分，
+     同 #aside 的 after-change 口径），不再自成一套 0.18s ease */
+  transition: left var(--slide-dur-out) var(--slide-ease-in), background-color 0.12s, border-color 0.12s, color 0.12s; }
+#btn-aside-float.aside-open { transition: left var(--slide-dur) var(--slide-ease), background-color 0.12s, border-color 0.12s, color 0.12s; }
 #btn-aside-float:hover { background: var(--panel-2); border-color: var(--border-strong); color: var(--text); }
 /* v1.0.1：圆形钮的焦点环改走 box-shadow 柔环（原 outline 在按矩形
    绘制的引擎下会给圆钮套方框，同 #10 族）；原有投影保留在环之后。 */

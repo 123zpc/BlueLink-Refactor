@@ -1103,7 +1103,7 @@ function switchView(view) {
   $("fav-view").classList.toggle("hidden", view !== "favorites");
   $("settings-view").classList.toggle("hidden", view !== "settings");
   closePinList();
-  applyAside();
+  applyAside(true); // 切页是程序性跟随：立即到位，不播展开/收起动画（QA 298，同 QA 287 口径）
   syncDrawer(true); // 切页是程序性跟随：立即到位，不播滑入滑出（QA 287）
   if (view === "chat") {
     syncOfflineUI();
@@ -1184,7 +1184,14 @@ async function goChat() {
 // 聊天页与连接页出现（v2.6.4 入口模型定版：身处连接页也要能展开列表、
 // 点会话进详情——未连接时进详情的手动路径唯一就是列表点选）。
 let asideBootDone = false;
-function applyAside() {
+let asideHideTimer = null;
+// 侧栏显隐（QA 298）：用户点悬浮开关走宽度滑动（外壳 288↔0、内层定
+// 宽裁剪，参数与抽屉同代，见 style.css #aside）；动画可打断——反向
+// 切换先清待藏定时器再切状态类，CSS 过渡自当前宽平滑反向。切页与
+// 启动等程序性跟随传 immediate：.anim-off 关过渡立即到位、不播动画
+// （同 QA 287 口径，状态语义不变）。关闭动画结束（190ms，略长于
+// 收起 180ms）才落 hidden 做 display:none 收尾。
+function applyAside(immediate = false) {
   if (!asideBootDone) {
     asideBootDone = true;
     localStorage.setItem("bl-aside", "collapsed");
@@ -1192,13 +1199,52 @@ function applyAside() {
   const collapsed = localStorage.getItem("bl-aside") === "collapsed";
   // 列表可用页：聊天页与连接页（v2.6.4 起连接页同列）；其余页整列隐藏。
   const onListView = state.view === "chat" || state.view === "connect";
-  $("aside").classList.toggle("hidden", !onListView || collapsed);
-  // 悬浮开关定位：收起时贴导航右缘、展开时贴列表右缘（按实测宽：导航宽 + 列表实宽，
-  // 列表隐藏时实宽为 0，自然落在导航右缘）；图标随状态翻转。
+  const want = onListView && !collapsed;
+  const el = $("aside");
+  if (want) {
+    if (asideHideTimer) { clearTimeout(asideHideTimer); asideHideTimer = null; }
+    if (el.classList.contains("hidden")) {
+      el.classList.remove("hidden");
+      if (immediate) el.classList.add("anim-off");
+      el.classList.add("aside-collapsed");
+      void el.offsetWidth; // 先提交收起态宽度，随后摘类才有过渡
+      el.classList.remove("aside-collapsed");
+      if (immediate) { void el.offsetWidth; el.classList.remove("anim-off"); }
+    } else if (el.classList.contains("aside-collapsed")) {
+      // 收起途中反向展开：immediate 瞬时归位，否则自当前宽平滑展开
+      if (immediate) el.classList.add("anim-off");
+      el.classList.remove("aside-collapsed");
+      if (immediate) { void el.offsetWidth; el.classList.remove("anim-off"); }
+    }
+  } else if (!el.classList.contains("hidden")) {
+    if (immediate) {
+      if (asideHideTimer) { clearTimeout(asideHideTimer); asideHideTimer = null; }
+      el.classList.add("anim-off");
+      el.classList.add("aside-collapsed");
+      el.classList.add("hidden");
+      void el.offsetWidth;
+      el.classList.remove("anim-off");
+    } else if (!el.classList.contains("aside-collapsed")) {
+      el.classList.add("aside-collapsed");
+      if (asideHideTimer) clearTimeout(asideHideTimer);
+      asideHideTimer = setTimeout(() => {
+        asideHideTimer = null;
+        el.classList.add("hidden");
+      }, 190);
+    }
+    // 已在收起途中（有 .aside-collapsed、未 hidden）再收到关闭：交给
+    // 在途定时器收尾，不直接落 hidden 掐断动画
+  }
+  // 悬浮开关定位：收起时贴导航右缘、展开时贴列表右缘（导航实测宽 +
+  // 展开目标宽 288，与 style.css #aside 宽度同值）；left 与侧栏宽度
+  // 同参数过渡、动画期间贴着分界线跟随；图标随状态翻转。
   const fb = $("btn-aside-float");
   fb.classList.toggle("hidden", !onListView);
+  fb.classList.toggle("aside-open", want);
   if (onListView) {
-    fb.style.left = ($("nav").offsetWidth + $("aside").offsetWidth) + "px";
+    if (immediate) fb.classList.add("anim-off");
+    fb.style.left = ($("nav").offsetWidth + (want ? 288 : 0)) + "px";
+    if (immediate) { void fb.offsetWidth; fb.classList.remove("anim-off"); }
     fb.querySelector(".float-ico-open").classList.toggle("hidden", !collapsed);
     fb.querySelector(".float-ico-close").classList.toggle("hidden", collapsed);
     fb.title = collapsed ? "展开会话列表" : "收起会话列表";
