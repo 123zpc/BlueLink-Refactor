@@ -76,19 +76,16 @@
     <button class="nav-item" data-view="settings" title="设置"><svg class="ico"><use href="#i-sliders"/></svg><span>设置</span></button>
   </nav>
 
-  <!-- 列表区 -->
+  <!-- 列表区（QA 300：transform 平移抽屉，窄窗覆盖、宽窗推动聊天区） -->
   <aside id="aside">
-    <!-- QA 298：内层定宽 288 被外壳裁剪——外壳宽度滑动时列表内容不重排 -->
-    <div class="aside-inner">
-      <div class="aside-head">
-        <div class="search-box">
-          <svg class="ico ico-16"><use href="#i-search"/></svg>
-          <input id="search-input" autocomplete="off" type="text" placeholder="搜索消息">
-        </div>
+    <div class="aside-head">
+      <div class="search-box">
+        <svg class="ico ico-16"><use href="#i-search"/></svg>
+        <input id="search-input" autocomplete="off" type="text" placeholder="搜索消息">
       </div>
-      <div id="search-results" class="hidden"></div>
-      <div id="conv-list"></div>
     </div>
+    <div id="search-results" class="hidden"></div>
+    <div id="conv-list"></div>
   </aside>
 
   <!-- 会话列表悬浮开关：浮在左导航/列表与内容区的分界线上（不占布局），唯一的展开/收起入口，聊天页与连接页出现（v2.6.4 入口模型定版） -->

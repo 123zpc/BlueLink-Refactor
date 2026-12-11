@@ -11,6 +11,7 @@
   --bubble-me: #2563EB; --bubble-peer: #FFFFFF;
   --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.13);
   --shadow-drawer: -8px 0 24px rgba(0, 0, 0, 0.07);
+  --shadow-drawer-r: 8px 0 24px rgba(0, 0, 0, 0.07);
   /* 滑出式面板动画口径（QA 287）：时长/曲线全应用统一，.slide-panel 共用 */
   --slide-dur: 220ms; --slide-dur-out: 180ms;
   --slide-ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -26,6 +27,7 @@
   --bubble-peer: #26272B;
   --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.45);
   --shadow-drawer: -8px 0 24px rgba(0, 0, 0, 0.35);
+  --shadow-drawer-r: 8px 0 24px rgba(0, 0, 0, 0.35);
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -38,6 +40,7 @@
     --bubble-peer: #26272B;
     --shadow-pop: 0 8px 28px rgba(0, 0, 0, 0.45);
     --shadow-drawer: -8px 0 24px rgba(0, 0, 0, 0.35);
+  --shadow-drawer-r: 8px 0 24px rgba(0, 0, 0, 0.35);
   }
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -120,9 +123,10 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
    均由 JS 摆在窗口内，详见 QA 295 审计。 */
 #app { display: flex; height: 100vh; position: relative; overflow: clip; }
 
-/* 一级导航 */
+/* 一级导航（z 高于会话列表抽屉：列表收起时滑到导航下方藏匿，QA 300） */
 #nav { width: 64px; background: var(--panel); border-right: 1px solid var(--border);
-  display: flex; flex-direction: column; align-items: stretch; padding: 10px 0; flex: none; }
+  display: flex; flex-direction: column; align-items: stretch; padding: 10px 0; flex: none;
+  position: relative; z-index: 26; }
 .nav-logo { width: 38px; height: 38px; margin: 0 auto 12px; background: none;
   display: flex; align-items: center; justify-content: center; }
 .logo-mark { width: 27px; height: 27px; fill: none; stroke: var(--accent); stroke-width: 4.2; }
@@ -145,31 +149,39 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
 .nav-spacer { flex: 1; }
 
 /* 列表区 */
-/* 展开/收起动画（QA 298）：外壳宽度 288↔0 滑动（参数与抽屉 .slide-panel
-   同代：展开 220ms --slide-ease、收起 180ms --slide-ease-in，方向由
-   after-change 样式决定——带 .aside-collapsed 时用收起参数、摘除后用
-   展开参数）；内层 .aside-inner 定宽 288 被外壳 overflow:clip 裁剪，
-   动画期间列表文字不挤压不重排。宽窗（flex 占位）与窄窗（absolute
-   浮层）共用此宽度动画、形态各自成立。 */
-#aside { width: 288px; background: var(--panel); border-right: 1px solid var(--border); display: flex; flex: none;
-  overflow: clip; transition: width var(--slide-dur-out) var(--slide-ease-in); }
-#aside:not(.aside-collapsed) { transition: width var(--slide-dur) var(--slide-ease); }
-#aside.aside-collapsed { width: 0; }
-.aside-inner { width: 288px; flex: none; display: flex; flex-direction: column; height: 100%; min-height: 0; }
+/* 会话列表抽屉（QA 300 定版）：按断点双形态、两边都走 transform——
+   侧栏本体全宽度同一构造：absolute 贴导航右缘、只动 transform 平移
+   （合成器驱动、逐帧零布局零重排），参数走 --slide-*（展开 220ms
+   --slide-ease、收起 180ms --slide-ease-in，方向由 after-change 样式
+   决定）；收起滑到导航下方（导航 z 26 > 本层 25），阴影随收起淡出
+   防漏光。窄窗（≤1100px）覆盖式：聊天区不动（用户日常窗口现况）；
+   宽窗并排占位改平移推动（见下方媒体查询：聊天区同步 transform
+   让位、落位切 margin，静止态与旧 in-flow 一致、静止无阴影）。
+   QA 298 的宽度动画 + 内层定宽裁剪已废除（逐帧逼聊天区重排掉帧）。 */
+#aside { position: absolute; left: 64px; top: 0; bottom: 0; width: 288px; z-index: 25;
+  background: var(--panel); border-right: 1px solid var(--border);
+  display: flex; flex-direction: column; min-height: 0;
+  box-shadow: var(--shadow-drawer-r);
+  transition: transform var(--slide-dur) var(--slide-ease),
+    box-shadow var(--slide-dur) var(--slide-ease); }
+#aside.aside-collapsed { transform: translateX(-100%); pointer-events: none;
+  box-shadow: 8px 0 24px rgba(0, 0, 0, 0);
+  transition: transform var(--slide-dur-out) var(--slide-ease-in),
+    box-shadow var(--slide-dur-out) var(--slide-ease-in); }
 .aside-head { padding: 12px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; align-items: center; }
 .aside-head .search-box { flex: 1; }
-/* 会话列表悬浮开关：圆形浮钮骑在分界线上（left 由 applyAside 按导航宽+列表
-   目标宽设置，动画期间与侧栏同参数跟随），不占布局宽度；垂直居中于分界线
-   中段。令牌配色 + 轻阴影，明暗双主题随令牌走。 */
-#btn-aside-float { position: absolute; top: 50%; transform: translate(-50%, -50%); z-index: 25;
+/* 会话列表悬浮开关：圆形浮钮骑在分界线上，不占布局宽度；垂直居中于
+   分界线中段。left 固定导航右缘，展开时靠 transform 平移 288px 跟到
+   列表右缘（QA 300：与侧栏同参数同曲线、逐帧只动 transform；z 27
+   高于侧栏 25 与导航 26，开/收两态与动画全程完整可见可点）。 */
+#btn-aside-float { position: absolute; left: 64px; top: 50%; transform: translate(-50%, -50%); z-index: 27;
   width: 28px; height: 28px; border-radius: 50%; padding: 0; cursor: pointer;
   background: var(--panel); border: 1px solid var(--border); color: var(--text-2);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
   display: flex; align-items: center; justify-content: center;
-  /* QA 298：left 与侧栏宽度同参数同曲线跟随（方向经 .aside-open 区分，
-     同 #aside 的 after-change 口径），不再自成一套 0.18s ease */
-  transition: left var(--slide-dur-out) var(--slide-ease-in), background-color 0.12s, border-color 0.12s, color 0.12s; }
-#btn-aside-float.aside-open { transition: left var(--slide-dur) var(--slide-ease), background-color 0.12s, border-color 0.12s, color 0.12s; }
+  transition: transform var(--slide-dur-out) var(--slide-ease-in), background-color 0.12s, border-color 0.12s, color 0.12s; }
+#btn-aside-float.aside-open { transform: translate(calc(-50% + 288px), -50%);
+  transition: transform var(--slide-dur) var(--slide-ease), background-color 0.12s, border-color 0.12s, color 0.12s; }
 #btn-aside-float:hover { background: var(--panel-2); border-color: var(--border-strong); color: var(--text); }
 /* v1.0.1：圆形钮的焦点环改走 box-shadow 柔环（原 outline 在按矩形
    绘制的引擎下会给圆钮套方框，同 #10 族）；原有投影保留在环之后。 */
@@ -940,13 +952,19 @@ section { display: flex; flex-direction: column; height: 100%; }
 #btn-scan, .card-btns .btn, .device-panel-head b, #device-count { white-space: nowrap; }
 #btn-scan { flex: none; }
 
-/* 窄窗布局（≤1100px，用户 2026-11-19 真机截图裁定）：会话列表改浮层
-   抽屉：absolute 盖在内容上（带阴影），不再占布局宽度；悬浮开关的
-   位置由 applyAside 按实测宽计算（收起 64 / 展开 64+288），浮层模式
-   下数值不变、行为不变。 */
-@media (max-width: 1100px) {
-  #aside { position: absolute; left: 64px; top: 0; bottom: 0; z-index: 30;
-    box-shadow: 10px 0 28px rgba(0, 0, 0, 0.20); }
+/* 宽窗（>1100px）平移推动（QA 300）：展开动画期间聊天区 transform
+   同步右移 288px 让位（与侧栏同参数同曲线，逐帧只动 transform），
+   落位后 JS 切 .main-aside-open 以 margin 占位、摘 transform——宽度
+   切换只此一次、落在落位瞬间；收起反之先换回 transform 再滑回。
+   窄窗两类均不生效（覆盖式，聊天区不动）。跨断点缩放时形态由媒体
+   查询即时切换、侧栏与悬浮开关位置连续。宽窗静止展开无阴影
+   （.aside-static，落位后 JS 挂上、阴影随之淡出）。 */
+@media (min-width: 1101px) {
+  #main { transition: transform var(--slide-dur-out) var(--slide-ease-in); }
+  #main.main-push { transform: translateX(288px);
+    transition: transform var(--slide-dur) var(--slide-ease); }
+  #main.main-aside-open { margin-left: 288px; }
+  #aside.aside-static { box-shadow: 8px 0 24px rgba(0, 0, 0, 0); }
 }
 
 /* 连接页单栏堆叠只在 760px 以下启用（2026-11-20 窗口纠正）：出厂最小
