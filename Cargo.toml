@@ -14,8 +14,12 @@ members = [
 # ble-peripheral-rust 用仓库内 vendored 副本：原版 0.2.0 的 WinRT 事件回调里
 # 大量 unwrap，回调 panic 穿越 FFI 会让进程 abort（真机实证对端被连入时闪退）。
 # 补丁内容与原因见 third-party/ble-peripheral-rust/README.bluelink.md。
+# tray-icon 同理：原版 0.25.1 的 Windows RGBA→HICON 转换把 AND 掩码写成
+# 逐像素一字节、而 CreateIcon 要 1bpp 打包位图，全透明帧渲染成黑竖条
+# （QA 297/299）。补丁见 third-party/tray-icon/README.bluelink.md。
 [patch.crates-io]
 ble-peripheral-rust = { path = "third-party/ble-peripheral-rust" }
+tray-icon = { path = "third-party/tray-icon" }
 
 [workspace.package]
 version = "1.2.3"
