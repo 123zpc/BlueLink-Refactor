@@ -935,8 +935,7 @@ async function refreshMessageCategory(mid, span) {
     const chip = document.createElement("span");
     chip.className = "tag-chip";
     chip.textContent = catName(mc.color);
-    chip.style.borderColor = hex;
-    chip.style.color = hex;
+    chip.style.setProperty("--chip-c", hex); // QA 308：描边/文字/底色浅染同源，样式在 .tag-chip
     chip.title = mc.note
       ? `备注：${mc.note}（点击修改分类，右键给分类改名）`
       : `分类：${catName(mc.color)}（点击修改，右键改名）`;
