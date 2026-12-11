@@ -1125,6 +1125,11 @@ function switchView(view) {
   if (view === "settings") refreshDevMtu();
   // #21：切页后可见中的 toast 按新页面的输入框重新锚定
   if (typeof toastVisible === "function" && toastVisible()) positionToast();
+  // QA 307：非聊天/AI 页期间收到的消息，追加时的贴底落在隐藏容器
+  // 上是空操作（display:none 无布局、scrollHeight 为 0），跟随开关
+  // 本身没丢、落点丢了——切回时按 resnapIfFollowing 三拍重贴底；
+  // follow 为 false（上滑钉住）时它内部跳过，位置分毫不动。
+  if (view === "chat" || view === "ai") resnapIfFollowing();
 }
 
 document.querySelectorAll(".nav-item").forEach((b) =>
@@ -1185,19 +1190,17 @@ async function goChat() {
 // 点会话进详情——未连接时进详情的手动路径唯一就是列表点选）。
 let asideBootDone = false;
 let asideHideTimer = null;
-let asideLandTimer = null;
-// 侧栏显隐（QA 300 定版）：按断点双形态、两边都走 transform——
-// 窄窗（≤1100px）覆盖式抽屉，聊天区不动；宽窗保留并排占位但改平移
-// 推动：侧栏滑入的同时聊天区同步 transform 右移让位，落位瞬间一次
-// 性切 margin 占位（宽度切换只此一次、落在落位瞬间），静止态与旧
-// in-flow 像素一致。收起反之：先把 margin 换回 transform（重排的
-// 右侧内容在窗外）、再同步滑回。形态由 CSS 媒体查询门控，JS 只切
-// 状态类、与窗口宽度无关，跨断点缩放不跳变。动画可打断——反向切换
-// 先清在途定时器再切状态类，CSS 过渡自当前位置平滑反向。切页与启动
-// 等程序性跟随传 immediate：.anim-off 关过渡立即到位、不播动画（同
-// QA 287 口径，状态语义不变）。关闭动画结束（190ms，略长于收起
-// 180ms）才落 hidden 做 display:none 收尾；展开落位（230ms，略长于
-// 展开 220ms）才切 margin 并收阴影（宽窗静止态无阴影）。
+// 侧栏显隐（QA 300 双形态，QA 304 修订宽窗）：窄窗（≤1100px）覆盖
+// 式抽屉，侧栏 transform 平移、聊天区不动；宽窗保留并排占位走连续
+// 宽度推动——侧栏滑入的同时聊天区 margin 同步连续让位、内容随之
+// 连续重排（QA 300 的 transform 让位 + 落位切 margin 已被真机否决：
+// 落位单帧重构顿挫，用户 2026-12-11 实测裁定）。形态由 CSS 媒体
+// 查询门控，JS 只切状态类、与窗口宽度无关。动画可打断——反向切换
+// 先清在途定时器再切状态类，CSS 过渡自当前位置平滑反向（侧栏与
+// margin 同参数，贴合不破）。切页与启动等程序性跟随传 immediate：
+// .anim-off 关过渡立即到位、不播动画（同 QA 287 口径，状态语义
+// 不变）。关闭动画结束（190ms，略长于收起 180ms）才落 hidden 做
+// display:none 收尾。
 function applyAside(immediate = false) {
   if (!asideBootDone) {
     asideBootDone = true;
@@ -1212,55 +1215,30 @@ function applyAside(immediate = false) {
   const fb = $("btn-aside-float");
   if (immediate) {
     if (asideHideTimer) { clearTimeout(asideHideTimer); asideHideTimer = null; }
-    if (asideLandTimer) { clearTimeout(asideLandTimer); asideLandTimer = null; }
     for (const n of [el, main, fb]) n.classList.add("anim-off");
     el.classList.toggle("hidden", !want);
     el.classList.toggle("aside-collapsed", !want);
-    el.classList.toggle("aside-static", want);
     main.classList.toggle("main-aside-open", want);
-    main.classList.remove("main-push");
     fb.classList.toggle("aside-open", want);
     void el.offsetWidth;
     for (const n of [el, main, fb]) n.classList.remove("anim-off");
   } else if (want) {
     if (asideHideTimer) { clearTimeout(asideHideTimer); asideHideTimer = null; }
-    el.classList.remove("aside-static");
     if (el.classList.contains("hidden")) {
       el.classList.remove("hidden");
       el.classList.add("aside-collapsed");
       void el.offsetWidth; // 先提交收起态位置，随后摘类才有过渡
       el.classList.remove("aside-collapsed");
-      main.classList.add("main-push");
     } else if (el.classList.contains("aside-collapsed")) {
       // 收起途中反向展开：自当前位置平滑展开，聊天区同步反向推动
       el.classList.remove("aside-collapsed");
-      main.classList.add("main-push");
     }
-    if (asideLandTimer) clearTimeout(asideLandTimer);
-    asideLandTimer = setTimeout(() => {
-      asideLandTimer = null;
-      // 落位：transform 让位换 margin 占位（宽窗），阴影收起
-      main.classList.add("anim-off");
-      main.classList.add("main-aside-open");
-      main.classList.remove("main-push");
-      void main.offsetWidth;
-      main.classList.remove("anim-off");
-      el.classList.add("aside-static");
-    }, 230);
+    // QA 304：宽窗 margin 与侧栏同步连续让位（窄窗此类无样式、无效）
+    main.classList.add("main-aside-open");
   } else if (!el.classList.contains("hidden") && !el.classList.contains("aside-collapsed")) {
-    if (asideLandTimer) { clearTimeout(asideLandTimer); asideLandTimer = null; }
-    el.classList.remove("aside-static");
     el.classList.add("aside-collapsed");
-    if (main.classList.contains("main-aside-open")) {
-      // 静止展开态收起：先把 margin 占位换回 transform（视觉不动），
-      // 再摘 push 让聊天区随侧栏同步滑回
-      main.classList.add("anim-off");
-      main.classList.remove("main-aside-open");
-      main.classList.add("main-push");
-      void main.offsetWidth;
-      main.classList.remove("anim-off");
-    }
-    main.classList.remove("main-push");
+    // QA 304：宽窗 margin 同步连续收回，聊天区随侧栏滑回连续重排
+    main.classList.remove("main-aside-open");
     if (asideHideTimer) clearTimeout(asideHideTimer);
     asideHideTimer = setTimeout(() => {
       asideHideTimer = null;
@@ -1358,6 +1336,8 @@ async function loadChatMessages() {
   if (conv && conv.draft) { $("input").value = conv.draft; autoGrow($("input")); }
   refreshPinBar();
   rebuildDateRail();
+  // QA 307：同 loadAiMessages——异步整表渲染落定后补重贴底
+  resnapIfFollowing();
 }
 
 /** 向上翻页：取当前最旧一条之前的一页，拼到顶部并保持阅读位置不动。 */
@@ -3556,6 +3536,9 @@ async function loadAiMessages() {
   state.renderedAi.clear();
   for (const m of msgs) appendMessage(container, m, state.renderedAi, { ai: true });
   updateAiState();
+  // QA 307：整表重渲染是异步完成的，switchView 的重贴底可能赶在
+  // 渲染前；渲染落定后再补一轮（follow 关时内部跳过、不抢位置）。
+  resnapIfFollowing();
 }
 
 // ---- AI 等待态 / 跟随滚动 / 思考开关（④⑤⑥，v2.6.1）----
@@ -5823,7 +5806,7 @@ async function relayUpdateAction() {
     $("update-cancel").textContent = "取消";
     $("update-cancel").disabled = false;
     $("update-progress-wrap").classList.remove("hidden");
-    $("update-progress-bar").style.width = "0%";
+    $("update-progress-bar").style.transform = "scaleX(0)";
     $("update-progress-text").textContent = "正在通过蓝牙通道中继更新…";
     updSetStatus("正在通过蓝牙通道中继更新");
     try {
@@ -5889,7 +5872,7 @@ function relayOnProgress(transferId, msgId, received, total) {
   if (updPhase !== "downloading") return;
   if (total > 0) {
     const pct = Math.min(100, Math.round((received / total) * 100));
-    $("update-progress-bar").style.width = pct + "%";
+    $("update-progress-bar").style.transform = `scaleX(${pct / 100})`;
     $("update-progress-text").textContent = `正在通过蓝牙通道中继更新… ${pct}%`;
   }
 }
@@ -5976,7 +5959,7 @@ async function directUpdateAction() {
     $("update-cancel").textContent = "取消";
     $("update-cancel").disabled = false;
     $("update-progress-wrap").classList.remove("hidden");
-    $("update-progress-bar").style.width = "0%";
+    $("update-progress-bar").style.transform = "scaleX(0)";
     $("update-progress-text").textContent = "正在下载…";
     updSetStatus("正在下载新版本");
     let res;
@@ -6058,7 +6041,7 @@ if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen)
     const got = p.received || 0;
     if (total > 0) {
       const pct = Math.min(100, Math.round((got / total) * 100));
-      $("update-progress-bar").style.width = pct + "%";
+      $("update-progress-bar").style.transform = `scaleX(${pct / 100})`;
       $("update-progress-text").textContent = `正在下载… ${pct}%`;
     } else {
       $("update-progress-text").textContent = `正在下载… ${Math.round(got / 1024)} KB`;
@@ -6162,7 +6145,7 @@ $("update-action").addEventListener("click", async () => {
     $("update-progress-wrap").classList.remove("hidden");
     const bar = $("update-progress-bar");
     const text = $("update-progress-text");
-    bar.style.width = "0%";
+    bar.style.transform = "scaleX(0)";
     text.textContent = "正在下载…";
     let total = 0;
     let got = 0;
@@ -6173,7 +6156,7 @@ $("update-action").addEventListener("click", async () => {
           got += ev.data.chunkLength || 0;
           if (total > 0) {
             const pct = Math.min(100, Math.round((got / total) * 100));
-            bar.style.width = pct + "%";
+            bar.style.transform = `scaleX(${pct / 100})`;
             text.textContent = `正在下载… ${pct}%`;
           } else {
             text.textContent = `正在下载… ${Math.round(got / 1024)} KB`;

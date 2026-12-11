@@ -149,15 +149,15 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
 .nav-spacer { flex: 1; }
 
 /* 列表区 */
-/* 会话列表抽屉（QA 300 定版）：按断点双形态、两边都走 transform——
-   侧栏本体全宽度同一构造：absolute 贴导航右缘、只动 transform 平移
-   （合成器驱动、逐帧零布局零重排），参数走 --slide-*（展开 220ms
-   --slide-ease、收起 180ms --slide-ease-in，方向由 after-change 样式
-   决定）；收起滑到导航下方（导航 z 26 > 本层 25），阴影随收起淡出
-   防漏光。窄窗（≤1100px）覆盖式：聊天区不动（用户日常窗口现况）；
-   宽窗并排占位改平移推动（见下方媒体查询：聊天区同步 transform
-   让位、落位切 margin，静止态与旧 in-flow 一致、静止无阴影）。
-   QA 298 的宽度动画 + 内层定宽裁剪已废除（逐帧逼聊天区重排掉帧）。 */
+/* 会话列表抽屉（QA 300 双形态，QA 304 修订宽窗）：侧栏本体全宽度
+   同一构造：absolute 贴导航右缘、只动 transform 平移，参数走
+   --slide-*（展开 220ms --slide-ease、收起 180ms --slide-ease-in，
+   方向由 after-change 样式决定）；收起滑到导航下方（导航 z 26 >
+   本层 25），阴影随收起淡出防漏光。窄窗（≤1100px）覆盖式：聊天区
+   不动。宽窗（>1100px）连续宽度推动（见下方媒体查询）：聊天区
+   margin 与侧栏同参数同步连续让位、内容随之连续重排——QA 300 的
+   transform 让位 + 落位切 margin 已被真机否决（落位单帧重构顿挫，
+   用户 2026-12-11 实测裁定，DeepSeek 评审警告成立）。 */
 #aside { position: absolute; left: 64px; top: 0; bottom: 0; width: 288px; z-index: 25;
   background: var(--panel); border-right: 1px solid var(--border);
   display: flex; flex-direction: column; min-height: 0;
@@ -191,7 +191,9 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
 .search-box:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); color: var(--accent); }
 .search-box input { flex: 1; border: none; background: none; color: var(--text); font-size: 13px; padding: 7px 0; outline: none; }
 #conv-list, #tag-list, #fav-list, #search-results { overflow-y: auto; flex: 1; }
-.list-item { padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background-color 0.12s; }
+/* QA 305：会话/彩签/收藏长列表同口径行级隔离（离屏行免重排） */
+.list-item { padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background-color 0.12s;
+  content-visibility: auto; contain-intrinsic-size: auto 57px; }
 .list-item:hover { background: var(--hover); }
 .conv-item { display: flex; gap: 10px; align-items: center; }
 .li-main { display: flex; flex-direction: column; min-width: 0; }
@@ -228,12 +230,20 @@ section { display: flex; flex-direction: column; height: 100%; }
 .device-panel { padding: 16px 20px; display: flex; flex-direction: column; min-height: 0; }
 .device-panel-head { display: flex; align-items: center; gap: 8px; font-size: 14.5px; margin-bottom: 12px; flex: none; }
 .flex-spacer { flex: 1; }
-#bt-device-list { overflow-y: auto; min-height: 0; padding-right: 2px; }
+/* QA 301：列表是面板内唯一可伸缩吸收者（flex:1），提示行一律 flex:none。
+   旧版列表与提示行同为 flex:0 1 auto，12 台设备时负空间按基准高比例
+   分摊，错误提示盒被压扁（实测高 31/内容 60），红字溢出叠印到列表与
+   底部说明上。空列表时不长高，把空间让给空状态。 */
+#bt-device-list { flex: 1 1 auto; overflow-y: auto; min-height: 0; padding-right: 2px; }
+#bt-device-list:empty { flex: none; }
 .bt-device { display: flex; gap: 12px; align-items: center; padding: 12px 14px;
   border: 1px solid var(--border); border-radius: 10px; margin-bottom: 10px; background: var(--panel-2);
   transition: border-color 0.12s, background-color 0.12s; }
 .bt-device:hover { border-color: var(--border-strong); }
-.bt-device.selected { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+/* QA 302：选中态单框——只换边框色 + 极浅强调底，与未选中行同几何同
+   对齐。旧版外加 0 0 0 1px 外圈阴影，探出对齐线 1px 且与边框叠成
+   双框（用户实报光圈毛糙）。行本身不可聚焦，无焦点环与选中态混用。 */
+.bt-device.selected { border-color: var(--accent); background: var(--accent-soft); }
 /* 徽章面走 .icon-tile（见组件层），各处只留尺寸/圆角 */
 .bt-device-ico { width: 40px; height: 40px; border-radius: 10px; flex: none; } /* 圆角与同族 .file-ico 对齐 10（原 9 为孤点，QA 290） */
 .bt-device-main { flex: 1; display: flex; flex-direction: column; min-width: 0; gap: 1px; }
@@ -261,6 +271,8 @@ section { display: flex; flex-direction: column; height: 100%; }
 .empty-title { font-size: 15.5px; font-weight: 600; }
 #bt-empty-state .btn { margin-top: 10px; }
 #bt-empty:empty, #connect-status:empty, #connect-error:empty { display: none; }
+/* QA 301：三行提示在正常文档流占自身高度，绝不被 flex 压缩（见列表注释） */
+#bt-empty, #connect-status, #connect-error { flex: none; }
 .device-panel .error-text { min-height: 0; }
 .panel-foot { margin-top: auto; padding-top: 12px; flex: none; }
 
@@ -336,9 +348,11 @@ section { display: flex; flex-direction: column; height: 100%; }
 .switch-track { display: block; width: 38px; height: 22px; border-radius: 10px; background: var(--border-strong);
   transition: background-color 0.15s; cursor: pointer; position: relative; }
 .switch-track::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px;
-  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25); transition: left 0.15s; }
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 0.15s; }
 .switch input:checked + .switch-track { background: var(--accent); }
-.switch input:checked + .switch-track::after { left: 19px; }
+/* QA 305：旋钮滑动改 transform（合成器），不再动 left 触发布局 */
+.switch input:checked + .switch-track::after { transform: translateX(16px); }
 /* 程序回填开关状态期间不播过渡（QA 296）：loadSettings 分批 await 后逐个
    赋 checked、批次时刻还不一致，不过渡抑制就会当着用户面逐个滑到位——
    即用户实报的「打开设置页开关闪一下」。JS 在回填期给 #settings-view 挂
@@ -439,7 +453,14 @@ section { display: flex; flex-direction: column; height: 100%; }
 #pin-bar .ico, #ai-pin-bar .ico { color: var(--accent); }
 #pin-bar:hover, #ai-pin-bar:hover { color: var(--accent); }
 #messages, #ai-messages { flex: 1; overflow-y: auto; padding: 20px 24px; }
-.msg-row { display: flex; gap: 8px; margin-bottom: 16px; align-items: flex-start; }
+/* QA 304/305 性能红线：长消息列表行级隔离——离屏行不参与逐帧重排
+   （宽窗侧栏连续宽度推动时聊天区逐帧变宽，300 长气泡+CPU 节流 4x
+   量测：无隔离 p95 33–50ms/超 25ms 帧 23，加隔离后 p95 16.7–33.4ms/
+   超 25ms 帧 5–7；contain:layout paint 单加无收益已否决）。
+   contain-intrinsic-size 的 auto 让浏览器记住每行真实高，72px 仅为
+   首次渲染前的估值。 */
+.msg-row { display: flex; gap: 8px; margin-bottom: 16px; align-items: flex-start;
+  content-visibility: auto; contain-intrinsic-size: auto 72px; }
 .msg-row.me { flex-direction: row-reverse; }
 .msg-row.grouped { margin-bottom: 4px; }
 .msg-row.grouped .avatar { visibility: hidden; }
@@ -520,13 +541,18 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* 小片悬浮不做染色等视觉变化：悬浮时只以提示（title）显示备注——用户 2026-11-18 21:34 澄清。
    （曾误读其问话加过分类色染色，已按澄清撤回。） */
 .progress { height: 4px; background: var(--border); border-radius: 2px; margin-top: 8px; overflow: hidden; }
-.progress > div { height: 100%; background: var(--ok); width: 0; transition: width 0.2s; }
+/* QA 305：进度条改 scaleX 合成器动画（JS 写 transform，不再写 width） */
+.progress > div { height: 100%; background: var(--ok); width: 100%;
+  transform: scaleX(0); transform-origin: left; transition: transform 0.2s; }
 .msg-row.me .progress { background: rgba(255, 255, 255, 0.3); }
 .msg-row.me .progress > div { background: #fff; }
 /* 定位脉冲只圈气泡本身（描边光环），不再给整行刷色块——整行刷色会把气泡下方的
    小片/时间行也罩进去，色块下重上轻、不对称（用户 2026-11-18 指出）。 */
 @keyframes flashRing { 0%, 100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0); } 50% { box-shadow: 0 0 0 3px var(--flash-ring, rgba(37, 99, 235, 0.55)); } }
 .msg-row.flash .bubble { animation: flashRing 0.6s ease-in-out 2; }
+/* QA 304：定位脉冲期间临时解除行级隔离——content-visibility 的 paint
+   containment 会裁掉气泡外 3px 光环的顶边（同 QA 302 裁剪类） */
+.msg-row.flash { content-visibility: visible; }
 .date-sep { text-align: center; margin: 14px 0; }
 .date-sep span { background: var(--panel); border: 1px solid var(--border); border-radius: 6px;
   color: var(--muted); font-size: 11px; padding: 2px 10px; }
@@ -952,19 +978,18 @@ section { display: flex; flex-direction: column; height: 100%; }
 #btn-scan, .card-btns .btn, .device-panel-head b, #device-count { white-space: nowrap; }
 #btn-scan { flex: none; }
 
-/* 宽窗（>1100px）平移推动（QA 300）：展开动画期间聊天区 transform
-   同步右移 288px 让位（与侧栏同参数同曲线，逐帧只动 transform），
-   落位后 JS 切 .main-aside-open 以 margin 占位、摘 transform——宽度
-   切换只此一次、落在落位瞬间；收起反之先换回 transform 再滑回。
-   窄窗两类均不生效（覆盖式，聊天区不动）。跨断点缩放时形态由媒体
-   查询即时切换、侧栏与悬浮开关位置连续。宽窗静止展开无阴影
-   （.aside-static，落位后 JS 挂上、阴影随之淡出）。 */
+/* 宽窗（>1100px）连续宽度推动（QA 304）：聊天区 margin-left 与侧栏
+   transform 同参数同曲线同步过渡（展开 220ms/收起 180ms，方向由
+   after-change 样式决定），内容随让位连续重排、无落位单帧重构；
+   侧栏右缘与聊天区左缘全程贴合。宽窗侧栏无阴影（并排占位非覆盖，
+   阴影只属窄窗覆盖式）。窄窗 margin 规则不生效（覆盖式，聊天区
+   不动）。跨断点缩放由 JS matchMedia 取消动画立即到位。 */
 @media (min-width: 1101px) {
-  #main { transition: transform var(--slide-dur-out) var(--slide-ease-in); }
-  #main.main-push { transform: translateX(288px);
-    transition: transform var(--slide-dur) var(--slide-ease); }
-  #main.main-aside-open { margin-left: 288px; }
-  #aside.aside-static { box-shadow: 8px 0 24px rgba(0, 0, 0, 0); }
+  #main { transition: margin-left var(--slide-dur-out) var(--slide-ease-in); }
+  #main.main-aside-open { margin-left: 288px;
+    transition: margin-left var(--slide-dur) var(--slide-ease); }
+  #aside { box-shadow: none; }
+  #aside.aside-collapsed { box-shadow: none; }
 }
 
 /* 连接页单栏堆叠只在 760px 以下启用（2026-11-20 窗口纠正）：出厂最小
