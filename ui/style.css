@@ -4,7 +4,6 @@
   --bg: #F5F5F4; --panel: #FFFFFF; --panel-2: #FAFAF9;
   --text: #1A1A1A; --text-2: #52525B; --muted: #6B7280;
   --accent: #2563EB; --accent-soft: rgba(37, 99, 235, 0.08);
-  --chip-tint: 10%; /* 彩签小片底色浅染浓度（QA 308），深色加深见下 */
   --ok: #16A34A; --warn: #D97706; --err: #DC2626;
   --tx-wait: #A8A29E;
   --border: #E7E5E0; --border-strong: #D8D5CF;
@@ -23,7 +22,6 @@
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
   --tx-wait: #6E747B;
   --accent-soft: rgba(37, 99, 235, 0.20);
-  --chip-tint: 18%;
   --border: #333438; --border-strong: #45464B;
   --hover: rgba(255, 255, 255, 0.055);
   --bubble-peer: #26272B;
@@ -37,7 +35,6 @@
     --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
     --tx-wait: #6E747B;
     --accent-soft: rgba(37, 99, 235, 0.20);
-  --chip-tint: 18%;
     --border: #333438; --border-strong: #45464B;
     --hover: rgba(255, 255, 255, 0.055);
     --bubble-peer: #26272B;
@@ -539,14 +536,8 @@ section { display: flex; flex-direction: column; height: 100%; }
 .msg-actions button:hover { color: var(--accent); background: var(--hover); }
 /* 已收藏态：收藏钮当场变样（v2.5.1 补反馈——旧版点了毫无反应像没生效） */
 .msg-actions button.marked { color: var(--accent); font-weight: 600; }
-/* QA 308：小片描边/文字/底色同源于分类色 --chip-c（JS 注入），底色为
-   分类色自身浅染。旧版底色恒为强调蓝浅染，红/橙/绿等分类小片是
-   「彩色描边+蓝底」，混在灰字操作行里像错误徽章（用户截图实报）。
-   color-mix 不支持的旧引擎回退上一行蓝浅染，不破版。 */
-.tag-chip { display: inline-block; background: var(--accent-soft);
-  background: color-mix(in srgb, var(--chip-c, var(--accent)) var(--chip-tint), transparent);
-  border: 1px solid var(--chip-c, var(--accent)); border-radius: 6px;
-  font-size: 11px; padding: 0 7px; margin-right: 4px; color: var(--chip-c, var(--accent)); cursor: pointer; line-height: 1.7; }
+.tag-chip { display: inline-block; background: var(--accent-soft); border: 1px solid transparent; border-radius: 6px;
+  font-size: 11px; padding: 0 7px; margin-right: 4px; color: var(--accent); cursor: pointer; line-height: 1.7; }
 /* 小片悬浮不做染色等视觉变化：悬浮时只以提示（title）显示备注——用户 2026-11-18 21:34 澄清。
    （曾误读其问话加过分类色染色，已按澄清撤回。） */
 .progress { height: 4px; background: var(--border); border-radius: 2px; margin-top: 8px; overflow: hidden; }
