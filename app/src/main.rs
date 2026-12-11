@@ -3,6 +3,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod local_api;
+#[cfg(windows)]
+mod power_wake;
 mod win_clipboard;
 #[cfg(windows)]
 mod win_notify;
@@ -665,6 +667,44 @@ async fn bt_connect(
     // 流程（含可能的重试）结束才注销。
     let out_gen = state.node.begin_outbound_attempt(&name).await;
     let result = bt_connect_once(&state, gen, resolved, &device_id, &code_clean).await;
+    // 经典蓝牙 10049 自愈（QA 306）：适配器在场却被本机栈秒拒 =
+    // 睡眠唤醒后进程内经典栈状态失效（双机日志：恒 10049、扫描
+    // 正常、开关蓝牙无效、重启应用必好）。进程内刷新栈视图 +
+    // 重建服务端监听/SDP 后自动重试一次，用户无须重启应用；
+    // 单次连接只自愈一次（本 match 臂只跑一遍），失败照常人话提示。
+    let result = match result {
+        Err(e)
+            if resolved == "classic"
+                && state.connect_current(gen)
+                && bluelink_transport::classic::should_self_heal_classic(
+                    bluelink_transport::errtext::extract_wsa_code(&e),
+                    bluelink_transport::classic::radio_present(),
+                    false,
+                ) =>
+        {
+            bluelink_services::log_line(
+                resolved,
+                &format!(
+                    "essential: 经典连接撞 10049 且适配器在场（疑似睡眠唤醒后栈状态失效：{e}），进程内重建经典栈后自动重试一次"
+                ),
+            );
+            heal_classic_stack(&state.classic_server);
+            // 唤醒后栈可能未就绪：重建后短延迟再重试，不一击定生死
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let retried = bt_connect_once(&state, gen, resolved, &device_id, &code_clean).await;
+            match &retried {
+                Ok(_) => {
+                    bluelink_services::log_line(resolved, "essential: 经典栈自愈后重试连接成功")
+                }
+                Err(e2) => bluelink_services::log_line(
+                    resolved,
+                    &format!("essential: 经典栈自愈后重试仍失败：{e2}"),
+                ),
+            }
+            retried
+        }
+        other => other,
+    };
     // SimpleBLE「bad exception」= 适配器状态损坏（v2.6.5，#18 日志定案）：
     // 用同一坏句柄重试只会连环失败——先重初始化适配器、重新扫描捕获
     // 目标，再重试一次。
@@ -757,6 +797,70 @@ fn user_facing_connect_error(resolved: &str, raw: &str) -> String {
         };
     }
     bluelink_transport::errtext::humanize_error(raw)
+}
+
+/// 经典栈自愈动作（QA 306 第三层防线）：刷新进程内栈视图 + 重建
+/// 服务端监听/SDP。唤醒后蓝牙栈可能未就绪，重建带退避重试
+/// （共 3 次、间隔 2/5 秒），不许一击失败就放弃；全程 essential
+/// 日志留痕。同步阻塞（bind/listen 都是快调用），调用方在连接
+/// 路径上直接 await 前执行即可。
+fn heal_classic_stack(server: &Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>) {
+    let present = bluelink_transport::classic::refresh_classic_stack();
+    bluelink_services::log_line(
+        "classic",
+        &format!(
+            "essential: 经典栈自愈：刷新栈视图（适配器{}）",
+            if present { "在场" } else { "不在场" }
+        ),
+    );
+    if let Some(srv) = server {
+        for attempt in 1..=3u32 {
+            match srv.restart() {
+                Ok(()) => break,
+                Err(e) => {
+                    bluelink_services::log_line(
+                        "classic",
+                        &format!("essential: 经典服务端重建第 {attempt} 次失败：{e}"),
+                    );
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_secs(if attempt == 1 {
+                            2
+                        } else {
+                            5
+                        }));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 睡眠唤醒统一处理（QA 306 三层防线共用）：30 秒内去重（电源
+/// 广播双消息与墙钟看门狗同轮只处理一次）；唤醒后蓝牙栈可能未
+/// 就绪，先等 2 秒再重建经典监听/SDP（重建带退避重试，见
+/// heal_classic_stack），最后通知服务层重启自动重连窗口。
+async fn handle_system_wake(
+    source: &'static str,
+    node: Arc<Node>,
+    classic_server: Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>,
+) {
+    static LAST_WAKE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    {
+        let mut last = LAST_WAKE.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)) {
+            return; // 同一次唤醒的重复信号
+        }
+        *last = Some(std::time::Instant::now());
+    }
+    bluelink_services::log_line(
+        "app",
+        &format!(
+            "essential: 系统睡眠唤醒（来源：{source}），2 秒后重建经典蓝牙监听并重启自动重连窗口"
+        ),
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    heal_classic_stack(&classic_server);
+    node.on_system_wake().await;
 }
 
 /// 是否为「缓存旧端点」家族的失败：握手超时（连到不应答的旧端点）、
@@ -894,11 +998,42 @@ fn make_reconnect_dialer(
     central: Option<std::sync::Arc<bluelink_transport::ble::BleCentral>>,
     classic: Option<std::sync::Arc<bluelink_transport::classic::ClassicCentral>>,
     sble: Option<std::sync::Arc<bluelink_transport::simpleble::SbleCentral>>,
+    classic_server: Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>,
 ) -> bluelink_services::ReconnectDialer {
     std::sync::Arc::new(move |node, target, gen| {
-        let (central, classic, sble) = (central.clone(), classic.clone(), sble.clone());
+        let (central, classic, sble, classic_server) = (
+            central.clone(),
+            classic.clone(),
+            sble.clone(),
+            classic_server.clone(),
+        );
         Box::pin(async move {
-            let conn = dial_reconnect_route(&central, &classic, &sble, &target).await?;
+            let conn = match dial_reconnect_route(&central, &classic, &sble, &target).await {
+                Ok(c) => c,
+                // QA 306 第三层防线：自动重连撞经典 10049 且适配器
+                // 在场（睡眠唤醒后栈状态失效）时，进程内重建经典栈
+                // 后重试一次——单次拨号至多自愈一次，重连循环的退避
+                // 是外层节奏，不在此死循环。
+                Err(e)
+                    if target.route.starts_with("bt:classic:")
+                        && bluelink_transport::classic::should_self_heal_classic(
+                            bluelink_transport::errtext::extract_wsa_code(&e),
+                            bluelink_transport::classic::radio_present(),
+                            false,
+                        ) =>
+                {
+                    bluelink_services::log_line(
+                        "classic",
+                        &format!(
+                            "essential: 自动重连撞经典 10049 且适配器在场（疑似睡眠唤醒后栈状态失效：{e}），进程内重建经典栈后重试一次"
+                        ),
+                    );
+                    heal_classic_stack(&classic_server);
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    dial_reconnect_route(&central, &classic, &sble, &target).await?
+                }
+                Err(e) => return Err(e),
+            };
             if !node.reconnect_should_continue(gen) {
                 drop(conn);
                 return Err("重连已被取消".to_string());
@@ -2517,6 +2652,19 @@ static CLIP_HOTKEY_ACTIVE: std::sync::Mutex<Option<String>> = std::sync::Mutex::
 /// 没信号、前端只剩不可靠的页面 focus 路径，托盘恢复后焦点仍丢。
 static WINDOW_WAS_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 前端主界面已就绪（QA 303）：ui_ready 到达时置位。setup 的 8 秒兜底
+/// 只在它从未置位（前端异常没调 ui_ready）时才亮窗——旧版兜底不查此
+/// 标志，用户启动后 8 秒内关到托盘，8 秒一到窗口被兜底擅自亮出来
+/// （用户实报「最小化到托盘，过一会自己弹出来一次」）。
+static UI_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 8 秒兜底是否该亮窗（QA 303 纯函数，单测钉死）：仅当前端从未就绪、
+/// 用户没有主动藏窗、且窗口确实不可见时才亮。任一不满足都不许复活
+/// 窗口——用户主动藏的窗，任何定时路径不得擅自打开。
+fn fallback_should_show(ui_ready: bool, user_hidden: bool, visible: bool) -> bool {
+    !ui_ready && !user_hidden && !visible
+}
+
 /// QA 288：任务栏/托盘「请求注意」的待处理标记——true 表示已请求
 /// 注意且用户尚未回前台处理。连发多条只在 false→true 时真正请求
 /// 一次，不叠加不重置；窗口获焦时清除（见 clear_attention）。
@@ -3722,11 +3870,19 @@ fn center_window_clamped(win: &tauri::WebviewWindow, logical_w: f64, logical_h: 
 /// 更不会重新居中。
 #[tauri::command]
 fn ui_ready(app: AppHandle) -> Result<(), String> {
+    // QA 303：先置就绪标志，8 秒兜底见此标志即不再亮窗。
+    UI_READY.store(true, std::sync::atomic::Ordering::SeqCst);
     if let Some(win) = app.get_webview_window("main") {
-        if !win.is_visible().unwrap_or(false) {
-            win.show().map_err(|e| e.to_string())?;
+        // QA 303 同类守卫：用户已在前端就绪前主动关到托盘时，就绪
+        // 回调不许把窗口复活（与 8 秒兜底同一病根）；只在窗口本就
+        // 可见、或从未被用户藏过时才 show + 聚焦确认。
+        let user_hidden = WINDOW_WAS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst);
+        if !user_hidden {
+            if !win.is_visible().unwrap_or(false) {
+                win.show().map_err(|e| e.to_string())?;
+            }
+            let _ = win.set_focus();
         }
-        let _ = win.set_focus();
     }
     Ok(())
 }
@@ -4122,13 +4278,24 @@ fn main() {
                     (None, None, None, None)
                 };
             // ㉘ 兜底：前端若因异常没调 ui_ready，8 秒后也把窗口亮出来，
-            // 绝不让用户对着一个看不见的进程干等。
+            // 绝不让用户对着一个看不见的进程干等。QA 303：只在 ui_ready
+            // 从未到达且用户没主动藏窗时才亮（fallback_should_show）——
+            // 用户启动后关到托盘的窗，兜底不许擅自复活。
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(8)).await;
                     if let Some(win) = handle.get_webview_window("main") {
-                        if !win.is_visible().unwrap_or(true) {
+                        let should_show = fallback_should_show(
+                            UI_READY.load(std::sync::atomic::Ordering::SeqCst),
+                            WINDOW_WAS_HIDDEN.load(std::sync::atomic::Ordering::SeqCst),
+                            win.is_visible().unwrap_or(true),
+                        );
+                        if should_show {
+                            bluelink_services::log_line(
+                                "app",
+                                "前端 8 秒内未就绪，兜底亮出主窗口",
+                            );
                             let _ = win.show();
                         }
                     }
@@ -4141,10 +4308,61 @@ fn main() {
                     central.clone(),
                     classic_central.clone(),
                     sble_central.clone(),
+                    classic_server.clone(),
                 );
                 let node_reg = node.clone();
                 tauri::async_runtime::spawn(async move {
                     node_reg.set_reconnect_dialer(dialer).await;
+                });
+            }
+            // 睡眠唤醒三层防线（QA 306）：
+            // ① WM_POWERBROADCAST 主信号（仅 Windows，隐藏消息窗，
+            //    主窗口藏托盘也照常收到）：PBT_APMRESUMEAUTOMATIC /
+            //    PBT_APMRESUMESUSPEND 到达即处理，覆盖 S3/S4 睡眠唤醒。
+            // ② 墙钟跳变看门狗兜底（5 秒一拍，墙钟比单调钟多走
+            //    ≥60 秒判定睡眠）：覆盖广播漏报/非 Windows；阈值 60 秒
+            //    避开时钟微调误报，用户手动改时钟前跳误触发也只是
+            //    多重建一次监听，无害。
+            // ③ 10049 自愈最终防线（bt_connect/重连拨号器内）：覆盖
+            //    仅熄屏、现代待机 S0、蓝牙开关重置等不发唤醒广播、
+            //    墙钟也不跳变的失效路径。
+            // 三层共用 handle_system_wake：30 秒内去重（广播双消息+
+            // 看门狗同轮只处理一次），唤醒后先等 2 秒让蓝牙栈就绪
+            // 再重建（重建本身带退避重试），最后重启自动重连窗口。
+            {
+                let node_wake = node.clone();
+                let classic_wake = classic_server.clone();
+                let wake_handler: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> =
+                    std::sync::Arc::new(move |source: &'static str| {
+                        let node_wake = node_wake.clone();
+                        let classic_wake = classic_wake.clone();
+                        tauri::async_runtime::spawn(async move {
+                            handle_system_wake(source, node_wake, classic_wake).await;
+                        });
+                    });
+                #[cfg(windows)]
+                power_wake::start(wake_handler.clone());
+                let handler_wd = wake_handler.clone();
+                tauri::async_runtime::spawn(async move {
+                    let mut watch = bluelink_transport::classic::WakeWatch::new();
+                    let mono0 = std::time::Instant::now();
+                    loop {
+                        let wall = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let mono = mono0.elapsed().as_secs() as i64;
+                        if let Some(gap) = watch.observe(wall, mono) {
+                            bluelink_services::log_line(
+                                "app",
+                                &format!(
+                                    "essential: 墙钟看门狗检测到睡眠唤醒（墙钟跳变约 {gap} 秒）"
+                                ),
+                            );
+                            handler_wd("墙钟看门狗");
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
                 });
             }
             // 适配器看门狗（QA 269，纯观察，绝不触发任何动作）：
@@ -4524,7 +4742,23 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::notify_body;
+    use super::{fallback_should_show, notify_body};
+
+    /// QA 303 回归：8 秒兜底只在前端从未就绪时亮窗；用户主动藏窗后
+    /// 任何定时路径不得复活窗口（实报「关到托盘过一会自己弹出来」）。
+    #[test]
+    fn fallback_show_only_when_ui_never_ready() {
+        // 前端异常从未就绪、用户没藏窗、窗口不可见 → 兜底亮窗
+        assert!(fallback_should_show(false, false, false));
+        // ui_ready 已调 + 用户藏到托盘 → 8 秒后仍须保持隐藏
+        assert!(!fallback_should_show(true, true, false));
+        // ui_ready 已调（哪怕没记藏窗标记）→ 不亮
+        assert!(!fallback_should_show(true, false, false));
+        // 前端未就绪但用户已主动藏窗 → 不复活（托盘点击仍可打开）
+        assert!(!fallback_should_show(false, true, false));
+        // 窗口本就可见 → 无事可做
+        assert!(!fallback_should_show(false, false, true));
+    }
     use bluelink_domain::{GroupItem, Message, MessageKind, MessageStatus, Sender};
 
     fn msg(kind: MessageKind, body: String) -> Message {

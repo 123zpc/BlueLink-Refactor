@@ -207,6 +207,20 @@ impl FetchGate {
     }
 }
 
+/// 睡眠时长估计（QA 306，纯逻辑）：同一时段墙钟走的时长减单调钟
+/// 走的时长，差 ≥60 秒判定为系统睡眠并返回差值（重连限时顺延量）；
+/// 差不足阈值（正常运行/时钟微调）返回零。墙钟往回跳时 elapsed
+/// 报错由调用方以零兜底，这里只处理非负差。
+fn sleep_gap(
+    wall_elapsed: std::time::Duration,
+    mono_elapsed: std::time::Duration,
+) -> std::time::Duration {
+    wall_elapsed
+        .checked_sub(mono_elapsed)
+        .filter(|gap| *gap >= std::time::Duration::from_secs(60))
+        .unwrap_or_default()
+}
+
 /// 自动重连目标：一次成功出站连接留下的回拨信息（route 是应用层
 /// 的拨号路线，如 "bt:ble:<扫描id>" 或 "tcp:<addr>"，服务层不解读、
 /// 只原样交给注册进来的拨号器；code 为对端连接码，由设备 ID 派生）。
@@ -2923,9 +2937,33 @@ impl Node {
         tokio::spawn(async move { node.reconnect_loop(target, gen, extra_first_delay).await });
     }
 
+    /// 系统睡眠唤醒后调用（QA 306，应用层墙钟看门狗触发）：有待
+    /// 恢复目标、未连接、且无重连循环在跑时，重新起算一个 180 秒
+    /// 重连窗口——睡眠前启动的循环若已在睡眠中把限时吃光放弃，
+    /// 唤醒后不许就此躺平。目标在用户主动断开/Goodbye 时已被
+    /// 清除、抑制窗在 maybe_start_reconnect 内复核，故此处不会
+    /// 违背用户意图连回。循环还在跑时它自己会按睡眠时长顺延
+    /// 限时（见 reconnect_loop），此处不重复拉起。
+    pub async fn on_system_wake(self: &Arc<Self>) {
+        if self.is_connected().await || self.reconnect_active.load(Ordering::Relaxed) {
+            return;
+        }
+        if self.reconnect_target.lock().await.is_some() {
+            log::log_line(
+                "conn",
+                "essential: 睡眠唤醒后重启自动重连窗口（限时重新起算）",
+            );
+            self.maybe_start_reconnect().await;
+        }
+    }
+
     /// 重连循环：退避 2→5→10→30 秒封顶，总限时 180 秒；代号失效
     /// （用户主动断开/新连接建立）立即停手；成功后发 connected 事件，
     /// 界面据 ConnectionChanged 落回该对端会话（㉛ 落点规则）。
+    /// QA 306：限时只计清醒时间——等待与拨号期间若经历系统睡眠
+    /// （墙钟比单调钟多走 ≥60 秒），deadline 按睡眠时长顺延，
+    /// 不许醒来即放弃（2026-12-11 日志：12:11 启动重连、进程随
+    /// 睡眠冻结、12:41 醒来直接报「180 秒内未能恢复」）。
     async fn reconnect_loop(
         self: Arc<Self>,
         target: ReconnectTarget,
@@ -2934,21 +2972,39 @@ impl Node {
     ) {
         const DELAYS: [u64; 4] = [2, 5, 10, 30];
         // 冷静期加时不吃 180 秒重连预算（评审补强）
-        let deadline =
+        let mut deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(180 + extra_first_delay);
+        // QA 306 睡眠检测双采样（墙钟/单调钟），每次核对后更新基线
+        let mut last_wall = std::time::SystemTime::now();
+        let mut last_mono = std::time::Instant::now();
         let mut attempt: u32 = 0;
         let gave_up = loop {
             attempt += 1;
             // #17 冷静期只加在首次等待上，后续退避照旧
             let delay = DELAYS[((attempt - 1) as usize).min(3)]
                 + if attempt == 1 { extra_first_delay } else { 0 };
-            // 可中断等待：每 200ms 核对一次代号，失效立刻停手
-            let until = tokio::time::Instant::now() + std::time::Duration::from_secs(delay);
+            // 可中断等待：每 200ms 核对一次代号，失效立刻停手；
+            // 同时核对睡眠跳变，睡了多久就把等待终点与总限时顺延多久
+            let mut until = tokio::time::Instant::now() + std::time::Duration::from_secs(delay);
             while tokio::time::Instant::now() < until {
                 if !self.reconnect_should_continue(gen) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let gap = sleep_gap(last_wall.elapsed().unwrap_or_default(), last_mono.elapsed());
+                last_wall = std::time::SystemTime::now();
+                last_mono = std::time::Instant::now();
+                if !gap.is_zero() {
+                    log::log_line(
+                        "conn",
+                        &format!(
+                            "essential: 自动重连期间经历系统睡眠约 {} 秒，限时顺延（不计睡眠时间）",
+                            gap.as_secs()
+                        ),
+                    );
+                    deadline += gap;
+                    until += gap;
+                }
             }
             if !self.reconnect_should_continue(gen) {
                 break false; // 被取消（用户主动停手），不算放弃
@@ -3005,6 +3061,23 @@ impl Node {
             // 里只有「第 N 次尝试」没有失败原因——适配器消失时每
             // 次撞到的错误码正是定案证据，必须逐次记下。
             let dial_result = dialer(self.clone(), target.clone(), gen).await;
+            // QA 306：拨号本身可能横跨睡眠（进程冻结、connect 迟到
+            // 返回），返回后先顺延限时再判放弃，不许醒来即停手
+            {
+                let gap = sleep_gap(last_wall.elapsed().unwrap_or_default(), last_mono.elapsed());
+                last_wall = std::time::SystemTime::now();
+                last_mono = std::time::Instant::now();
+                if !gap.is_zero() {
+                    log::log_line(
+                        "conn",
+                        &format!(
+                            "essential: 自动重连拨号期间经历系统睡眠约 {} 秒，限时顺延（不计睡眠时间）",
+                            gap.as_secs()
+                        ),
+                    );
+                    deadline += gap;
+                }
+            }
             if let Err(e) = &dial_result {
                 if !self.is_connected().await {
                     log::log_line("conn", &format!("自动重连：第 {attempt} 次尝试失败：{e}"));
@@ -9816,6 +9889,42 @@ mod clear_files_tests {
 mod reconnect_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn 睡眠时长估计只认六十秒以上墙钟跳变() {
+        // QA 306：正常运行墙钟≈单调钟，顺延量为零
+        assert_eq!(
+            sleep_gap(
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(200)
+            ),
+            std::time::Duration::ZERO
+        );
+        // 时钟微调/采样抖动（差 59 秒）不误判睡眠
+        assert_eq!(
+            sleep_gap(
+                std::time::Duration::from_secs(64),
+                std::time::Duration::from_secs(5)
+            ),
+            std::time::Duration::ZERO
+        );
+        // 睡眠 30 分钟：墙钟多走 1800 秒，限时顺延全额
+        assert_eq!(
+            sleep_gap(
+                std::time::Duration::from_secs(1805),
+                std::time::Duration::from_secs(5)
+            ),
+            std::time::Duration::from_secs(1800)
+        );
+        // 墙钟往回跳（差为负）不顺延
+        assert_eq!(
+            sleep_gap(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(65)
+            ),
+            std::time::Duration::ZERO
+        );
+    }
 
     fn temp_node(name: &str) -> Arc<Node> {
         let dir =

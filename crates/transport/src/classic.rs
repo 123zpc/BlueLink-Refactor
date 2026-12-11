@@ -144,6 +144,65 @@ impl RadioWatch {
     }
 }
 
+/// 睡眠唤醒看门狗（QA 306）：墙钟与单调钟双采样，墙钟比单调钟
+/// 多走 ≥60 秒即判定进程刚经历系统睡眠（睡眠期间进程冻结、单调
+/// 钟不走或少走，墙钟照常推进）。选墙钟跳变而非 WM_POWERBROADCAST：
+/// 跨平台同一套逻辑、纯函数可单测、不必子类化窗口过程；代价是
+/// 唤醒后最多迟 5 秒（采样间隔）才察觉，对重建监听/重启重连窗口
+/// 无影响。用户手动改系统时钟往前跳也会误触发一次——动作只是
+/// 重建监听与重开重连窗口，无害。
+pub struct WakeWatch {
+    last_wall_secs: Option<i64>,
+    last_mono_secs: Option<i64>,
+}
+
+/// 判定睡眠的墙钟-单调钟差阈值（秒）：正常运行两者差在 1 秒内，
+/// 60 秒足够避开时钟微调与采样抖动，又远小于真实睡眠时长。
+pub const WAKE_GAP_THRESHOLD_SECS: i64 = 60;
+
+impl Default for WakeWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WakeWatch {
+    pub fn new() -> Self {
+        Self {
+            last_wall_secs: None,
+            last_mono_secs: None,
+        }
+    }
+
+    /// 喂入一对（墙钟秒， 单调钟秒）采样；判定刚经历睡眠时返回
+    /// 睡眠时长估计（墙钟多走的秒数），否则 None。首次采样只建基线。
+    pub fn observe(&mut self, wall_secs: i64, mono_secs: i64) -> Option<i64> {
+        let prev = (self.last_wall_secs, self.last_mono_secs);
+        self.last_wall_secs = Some(wall_secs);
+        self.last_mono_secs = Some(mono_secs);
+        let (Some(pw), Some(pm)) = prev else {
+            return None;
+        };
+        let gap = (wall_secs - pw) - (mono_secs - pm);
+        (gap >= WAKE_GAP_THRESHOLD_SECS).then_some(gap)
+    }
+}
+
+/// 经典连接 10049 自愈闸（QA 306，纯逻辑）：WSAEADDRNOTAVAIL
+/// （10049）在适配器探活在场时出现，说明拒绝来自本机栈的失效
+/// 状态而非对端（2026-12-11 双机日志：睡眠唤醒后恒 10049 秒拒、
+/// 扫描正常、开关蓝牙无效、重启应用必好）；此时值得进程内重建
+/// 经典服务端监听/SDP 并自动重试一次。单次连接至多自愈一次
+/// （already_healed 闸），防死循环；适配器不在场时 10049 是真
+/// 无适配器，不自愈、走既有人话提示。
+pub fn should_self_heal_classic(
+    wsa_code: Option<i32>,
+    radio_present: bool,
+    already_healed: bool,
+) -> bool {
+    wsa_code == Some(10049) && radio_present && !already_healed
+}
+
 /// 经典设备 ID 前缀：扫描结果与 BLE 的平台 ID 区分，连接时据此解析 MAC。
 #[cfg_attr(not(windows), allow(dead_code))] // 非 Windows 平台仅测试引用
 const ID_PREFIX: &str = "classic:";
@@ -964,9 +1023,16 @@ mod imp {
 
     struct ServerShared {
         listen_sock: Mutex<Option<SOCKET>>,
-        /// getsockname 取回的实际绑定地址，注销 SDP 时重建查询集用。
-        local_sa: SOCKADDR_BTH,
+        /// getsockname 取回的实际绑定地址，注销 SDP 时重建查询集用；
+        /// QA 306 重建监听后更新为新绑定地址。
+        local_sa: Mutex<SOCKADDR_BTH>,
         registered: AtomicBool,
+        /// 入站连接发送端：重建监听（QA 306）时新 accept 线程复用
+        /// 同一通道，应用层入站接收任务无感知。
+        inbound_tx: mpsc::Sender<Conn>,
+        /// 监听代际：重建/stop 时递增，旧 accept 线程据此静默退出
+        /// （不误报 accept 出错、不与新线程抢同一 socket）。
+        gen: AtomicU64,
     }
 
     /// 经典蓝牙服务端句柄：RFCOMM 监听中，SPP 服务已（尝试）注册到系统 SDP。
@@ -983,8 +1049,11 @@ mod imp {
 
         /// 停止服务：注销 SDP 记录并关闭监听 socket（accept 线程随之退出）。
         pub fn stop(&self) {
+            self.shared.gen.fetch_add(1, Ordering::SeqCst);
             if self.shared.registered.swap(false, Ordering::SeqCst) {
-                let _ = set_service(&self.shared.local_sa, RNRSERVICE_DELETE);
+                if let Ok(sa) = self.shared.local_sa.lock() {
+                    let _ = set_service(&sa, RNRSERVICE_DELETE);
+                }
             }
             if let Ok(mut slot) = self.shared.listen_sock.lock() {
                 if let Some(sock) = slot.take() {
@@ -995,6 +1064,72 @@ mod imp {
                 }
             }
         }
+
+        /// 重建监听与 SDP 注册（QA 306）：睡眠唤醒/10049 自愈时调用。
+        /// 旧监听 socket 与 SDP 记录是睡眠前建立的，唤醒后无线电
+        /// 重新枚举，旧状态失效（双机日志：唤醒后 connect 恒 10049、
+        /// 重启应用必好）；进程内整套重建等价于新进程的初始化，
+        /// 用户无须重启应用。入站通道不变，应用层无感知。
+        pub fn restart(&self) -> Result<(), TransportError> {
+            crate::probe::log(
+                "classic",
+                "essential: 经典服务端重建监听与 SDP 注册（QA 306 睡眠唤醒/自愈）",
+            );
+            self.stop();
+            wsa_startup()?;
+            unsafe {
+                let sock = socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32);
+                if sock == INVALID_SOCKET {
+                    let e = wsa_err("重建服务端 socket");
+                    crate::probe::log("classic", &format!("essential: 经典服务端重建失败：{e}"));
+                    return Err(e);
+                }
+                let bound = match bind_listen_getname(sock) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        closesocket(sock);
+                        crate::probe::log(
+                            "classic",
+                            &format!("essential: 经典服务端重建失败：{e}"),
+                        );
+                        return Err(e);
+                    }
+                };
+                let registered = set_service(&bound, RNRSERVICE_REGISTER).is_ok();
+                if let Ok(mut sa) = self.shared.local_sa.lock() {
+                    *sa = bound;
+                }
+                self.shared.registered.store(registered, Ordering::SeqCst);
+                if let Ok(mut slot) = self.shared.listen_sock.lock() {
+                    *slot = Some(sock);
+                }
+                let gen = self.shared.gen.load(Ordering::SeqCst);
+                let accept_shared = self.shared.clone();
+                let tx = self.shared.inbound_tx.clone();
+                std::thread::spawn(move || accept_loop(accept_shared, tx, gen));
+                crate::probe::log(
+                    "classic",
+                    &format!(
+                        "essential: 经典服务端重建完成（SDP 注册{}）",
+                        if registered {
+                            "成功"
+                        } else {
+                            "失败，监听保留"
+                        }
+                    ),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// 刷新进程内经典栈视图（QA 306 自愈前置）：重新 WSAStartup
+    /// （引用计数 +1，与既有口径一致从不 Cleanup）并重新枚举一遍
+    /// 无线电后立即释放，逼栈按唤醒后的无线电状态重建进程级视图。
+    /// 返回适配器此刻是否在场。
+    pub fn refresh_classic_stack() -> bool {
+        let _ = wsa_startup();
+        radio_present()
     }
 
     /// 启动经典蓝牙服务端：同步完成 bind / listen / SDP 注册，失败如实返回错误。
@@ -1017,14 +1152,16 @@ mod imp {
             // 向系统 SDP 注册标准 SPP 服务，客户端才能按 UUID 找到本机（老版本关键一步）。
             // 注册失败不致命：状态经 ClassicServer::is_registered 如实上报，监听继续。
             let registered = set_service(&bound, RNRSERVICE_REGISTER).is_ok();
+            let (inbound_tx, inbound_rx) = mpsc::channel::<Conn>(4);
             let shared = Arc::new(ServerShared {
                 listen_sock: Mutex::new(Some(sock)),
-                local_sa: bound,
+                local_sa: Mutex::new(bound),
                 registered: AtomicBool::new(registered),
+                inbound_tx: inbound_tx.clone(),
+                gen: AtomicU64::new(0),
             });
-            let (inbound_tx, inbound_rx) = mpsc::channel::<Conn>(4);
             let accept_shared = shared.clone();
-            std::thread::spawn(move || accept_loop(accept_shared, inbound_tx));
+            std::thread::spawn(move || accept_loop(accept_shared, inbound_tx, 0));
             Ok((ClassicServer { shared }, inbound_rx))
         }
     }
@@ -1061,8 +1198,12 @@ mod imp {
         Ok(bound)
     }
 
-    fn accept_loop(shared: Arc<ServerShared>, inbound_tx: mpsc::Sender<Conn>) {
+    fn accept_loop(shared: Arc<ServerShared>, inbound_tx: mpsc::Sender<Conn>, gen: u64) {
         loop {
+            // QA 306：监听已重建/stop（代际变化）时旧线程静默退出
+            if shared.gen.load(Ordering::SeqCst) != gen {
+                break;
+            }
             let listen_sock = match shared.listen_sock.lock() {
                 Ok(slot) => match *slot {
                     Some(s) => s,
@@ -1084,11 +1225,12 @@ mod imp {
                 // 收尾、不记；监听 socket 还在册却是 accept 失败（适
                 // 配器消失等）必须留痕（QA 269）：服务端在出事时是
                 // 死是活，过去完全看不出来。
-                let stopped = shared
-                    .listen_sock
-                    .lock()
-                    .map(|slot| slot.is_none())
-                    .unwrap_or(false);
+                let stopped = shared.gen.load(Ordering::SeqCst) != gen
+                    || shared
+                        .listen_sock
+                        .lock()
+                        .map(|slot| slot.is_none())
+                        .unwrap_or(false);
                 if !stopped {
                     let code = unsafe { WSAGetLastError() };
                     crate::probe::log(
@@ -1641,6 +1783,16 @@ mod imp {
         }
 
         pub fn stop(&self) {}
+
+        /// 非 Windows 无经典服务端可重建（QA 306 空壳）。
+        pub fn restart(&self) -> Result<(), TransportError> {
+            Err(unsupported())
+        }
+    }
+
+    /// 非 Windows 无经典栈可刷新（QA 306 空壳）。
+    pub fn refresh_classic_stack() -> bool {
+        false
     }
 
     /// 非 Windows 上经典蓝牙不可用，返回明确错误。
@@ -1658,13 +1810,45 @@ fn unsupported() -> TransportError {
 }
 
 pub use imp::{
-    classic_central, radio_present, radio_probe, spawn_aep_probe, start_classic_server,
-    ClassicCentral, ClassicServer,
+    classic_central, radio_present, radio_probe, refresh_classic_stack, spawn_aep_probe,
+    start_classic_server, ClassicCentral, ClassicServer,
 };
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 睡眠唤醒墙钟跳变判定() {
+        // QA 306：正常采样墙钟与单调钟同步推进，不误报
+        let mut w = WakeWatch::new();
+        assert_eq!(w.observe(1_000, 500), None, "首次采样只建基线");
+        assert_eq!(w.observe(1_005, 505), None);
+        assert_eq!(w.observe(1_010, 510), None);
+        // 睡眠 30 分钟：墙钟 +1805、单调钟只 +5（冻结）
+        assert_eq!(w.observe(2_815, 515), Some(1_800));
+        // 唤醒后恢复同步，不再报
+        assert_eq!(w.observe(2_820, 520), None);
+        // 阈值边界：差 59 不报、60 报
+        let mut w2 = WakeWatch::new();
+        assert_eq!(w2.observe(0, 0), None);
+        assert_eq!(w2.observe(64, 5), None);
+        assert_eq!(w2.observe(129, 10), Some(60));
+        // 墙钟往回跳（改时钟）不报
+        let mut w3 = WakeWatch::new();
+        assert_eq!(w3.observe(10_000, 0), None);
+        assert_eq!(w3.observe(5_000, 5), None);
+    }
+
+    #[test]
+    fn 自愈闸只认10049且适配器在场且未自愈过() {
+        // QA 306：三条件全满足才自愈，任一不满足不自愈（防死循环）
+        assert!(should_self_heal_classic(Some(10049), true, false));
+        assert!(!should_self_heal_classic(Some(10049), true, true));
+        assert!(!should_self_heal_classic(Some(10049), false, false));
+        assert!(!should_self_heal_classic(Some(10022), true, false));
+        assert!(!should_self_heal_classic(None, true, false));
+    }
 
     #[test]
     fn 切片偏好默认与自定义钳制() {
