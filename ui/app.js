@@ -834,7 +834,11 @@ function applyStatus(el, mid, status, mine) {
   const asFail = status === "failed" && mine !== false;
   // 「已取消」只在发送侧的状态位显示（QA 242）：接收侧保持空白
   // ——取消的具体说法在传输小字行（对方已取消发送/已取消接收）
-  el.textContent = asFail ? STATUS_CN.failed : (status === "failed" || (status === "cancelled" && mine === false) ? "" : (STATUS_CN[status] || ""));
+  // QA 310：sent/delivered 同样是发送侧确认——接收侧消息入库时即
+  // 存为 delivered，前端原样渲染会让接收方看到「已送达/已发送」，
+  // 语义错误；接收侧与 failed/cancelled 同按 received（空白）处理
+  const receiverBlank = mine === false && ["failed", "cancelled", "sent", "delivered"].includes(status);
+  el.textContent = asFail ? STATUS_CN.failed : (receiverBlank ? "" : (STATUS_CN[status] || ""));
   el.classList.toggle("failed", asFail);
   el.title = asFail ? "发送失败，点击重试" : "";
   el.onclick = asFail ? async () => {
