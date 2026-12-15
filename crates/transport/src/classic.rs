@@ -828,7 +828,7 @@ mod imp {
         wsa_startup()?;
         // 快速路径：UUID 直连（port = 0，系统经 SDP 解析对方通道）。
         match connect_uuid(mac) {
-            Ok(conn) => return Ok(conn),
+            Ok(conn) => Ok(conn),
             Err(e) => {
                 // 仅 10049 且适配器在场才进阶梯：SDP 解析失败是栈内
                 // 陈旧状态（12-15 日志：熄屏后恒 10049 秒拒，扫描正常、
