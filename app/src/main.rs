@@ -667,44 +667,10 @@ async fn bt_connect(
     // 流程（含可能的重试）结束才注销。
     let out_gen = state.node.begin_outbound_attempt(&name).await;
     let result = bt_connect_once(&state, gen, resolved, &device_id, &code_clean).await;
-    // 经典蓝牙 10049 自愈（QA 306）：适配器在场却被本机栈秒拒 =
-    // 睡眠唤醒后进程内经典栈状态失效（双机日志：恒 10049、扫描
-    // 正常、开关蓝牙无效、重启应用必好）。进程内刷新栈视图 +
-    // 重建服务端监听/SDP 后自动重试一次，用户无须重启应用；
-    // 单次连接只自愈一次（本 match 臂只跑一遍），失败照常人话提示。
-    let result = match result {
-        Err(e)
-            if resolved == "classic"
-                && state.connect_current(gen)
-                && bluelink_transport::classic::should_self_heal_classic(
-                    bluelink_transport::errtext::extract_wsa_code(&e),
-                    bluelink_transport::classic::radio_present(),
-                    false,
-                ) =>
-        {
-            bluelink_services::log_line(
-                resolved,
-                &format!(
-                    "essential: 经典连接撞 10049 且适配器在场（疑似睡眠唤醒后栈状态失效：{e}），进程内重建经典栈后自动重试一次"
-                ),
-            );
-            heal_classic_stack(&state.classic_server);
-            // 唤醒后栈可能未就绪：重建后短延迟再重试，不一击定生死
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            let retried = bt_connect_once(&state, gen, resolved, &device_id, &code_clean).await;
-            match &retried {
-                Ok(_) => {
-                    bluelink_services::log_line(resolved, "essential: 经典栈自愈后重试连接成功")
-                }
-                Err(e2) => bluelink_services::log_line(
-                    resolved,
-                    &format!("essential: 经典栈自愈后重试仍失败：{e2}"),
-                ),
-            }
-            retried
-        }
-        other => other,
-    };
+    // QA 311：经典 10049 自愈已下沉到 transport 的 connect_blocking
+    // 内（SDP 重查 + 显式通道直连阶梯），手动与自动拨号共用；本处
+    // 不再重建监听重试——QA 306 旧臂两次实证无效（12-15 日志：重建
+    // 成功、重试仍 10049）。
     // SimpleBLE「bad exception」= 适配器状态损坏（v2.6.5，#18 日志定案）：
     // 用同一坏句柄重试只会连环失败——先重初始化适配器、重新扫描捕获
     // 目标，再重试一次。
@@ -799,11 +765,13 @@ fn user_facing_connect_error(resolved: &str, raw: &str) -> String {
     bluelink_transport::errtext::humanize_error(raw)
 }
 
-/// 经典栈自愈动作（QA 306 第三层防线）：刷新进程内栈视图 + 重建
-/// 服务端监听/SDP。唤醒后蓝牙栈可能未就绪，重建带退避重试
-/// （共 3 次、间隔 2/5 秒），不许一击失败就放弃；全程 essential
-/// 日志留痕。同步阻塞（bind/listen 都是快调用），调用方在连接
-/// 路径上直接 await 前执行即可。
+/// 经典栈刷新 + 服务端重建（QA 306 立项，QA 311 改为唤醒处理
+/// 专用）：刷新进程内栈视图 + 重建服务端监听/SDP。10049 自愈
+/// 已下沉到 transport（SDP 阶梯），本函数不再用于出向连接失败；
+/// 只在系统唤醒/显示点亮时重建入站监听。唤醒后蓝牙栈可能未就绪，
+/// 重建带退避重试（共 3 次、间隔 2/5 秒），不许一击失败就放弃；
+/// 全程 essential 日志留痕。同步阻塞（bind/listen 都是快调用），
+/// 调用方在连接路径上直接 await 前执行即可。
 fn heal_classic_stack(server: &Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>) {
     let present = bluelink_transport::classic::refresh_classic_stack();
     bluelink_services::log_line(
@@ -835,10 +803,11 @@ fn heal_classic_stack(server: &Option<std::sync::Arc<bluelink_transport::classic
     }
 }
 
-/// 睡眠唤醒统一处理（QA 306 三层防线共用）：30 秒内去重（电源
-/// 广播双消息与墙钟看门狗同轮只处理一次）；唤醒后蓝牙栈可能未
-/// 就绪，先等 2 秒再重建经典监听/SDP（重建带退避重试，见
-/// heal_classic_stack），最后通知服务层重启自动重连窗口。
+/// 睡眠/熄屏唤醒统一处理（QA 306 立项，QA 311 扩到显示点亮）：
+/// 30 秒内去重（电源广播双消息、显示通知与墙钟看门狗同轮只处理
+/// 一次）；唤醒后蓝牙栈可能未就绪，先等 2 秒再重建经典监听/SDP
+/// （重建带退避重试，见 heal_classic_stack），最后通知服务层重启
+/// 自动重连窗口（并自增唤醒纪元，叫醒后台重连等待循环）。
 async fn handle_system_wake(
     source: &'static str,
     node: Arc<Node>,
@@ -998,40 +967,19 @@ fn make_reconnect_dialer(
     central: Option<std::sync::Arc<bluelink_transport::ble::BleCentral>>,
     classic: Option<std::sync::Arc<bluelink_transport::classic::ClassicCentral>>,
     sble: Option<std::sync::Arc<bluelink_transport::simpleble::SbleCentral>>,
-    classic_server: Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>,
+    // QA 311：10049 自愈已下沉 transport，拨号器不再重建监听；
+    // 参数保留（调用方仍传），以下划线标明未使用。
+    _classic_server: Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>,
 ) -> bluelink_services::ReconnectDialer {
     std::sync::Arc::new(move |node, target, gen| {
-        let (central, classic, sble, classic_server) = (
-            central.clone(),
-            classic.clone(),
-            sble.clone(),
-            classic_server.clone(),
-        );
+        let (central, classic, sble) = (central.clone(), classic.clone(), sble.clone());
         Box::pin(async move {
+            // QA 311：经典 10049 自愈已下沉到 transport 的
+            // connect_blocking 内（SDP 重查 + 显式通道直连阶梯），
+            // 自动重连拨号共用；本处不再重建监听重试（QA 306 旧臂
+            // 两次实证无效，见 12-15 日志）。
             let conn = match dial_reconnect_route(&central, &classic, &sble, &target).await {
                 Ok(c) => c,
-                // QA 306 第三层防线：自动重连撞经典 10049 且适配器
-                // 在场（睡眠唤醒后栈状态失效）时，进程内重建经典栈
-                // 后重试一次——单次拨号至多自愈一次，重连循环的退避
-                // 是外层节奏，不在此死循环。
-                Err(e)
-                    if target.route.starts_with("bt:classic:")
-                        && bluelink_transport::classic::should_self_heal_classic(
-                            bluelink_transport::errtext::extract_wsa_code(&e),
-                            bluelink_transport::classic::radio_present(),
-                            false,
-                        ) =>
-                {
-                    bluelink_services::log_line(
-                        "classic",
-                        &format!(
-                            "essential: 自动重连撞经典 10049 且适配器在场（疑似睡眠唤醒后栈状态失效：{e}），进程内重建经典栈后重试一次"
-                        ),
-                    );
-                    heal_classic_stack(&classic_server);
-                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-                    dial_reconnect_route(&central, &classic, &sble, &target).await?
-                }
                 Err(e) => return Err(e),
             };
             if !node.reconnect_should_continue(gen) {
@@ -4315,20 +4263,25 @@ fn main() {
                     node_reg.set_reconnect_dialer(dialer).await;
                 });
             }
-            // 睡眠唤醒三层防线（QA 306）：
+            // 睡眠唤醒防线（QA 306 立项，QA 311 修正）：
             // ① WM_POWERBROADCAST 主信号（仅 Windows，隐藏消息窗，
             //    主窗口藏托盘也照常收到）：PBT_APMRESUMEAUTOMATIC /
             //    PBT_APMRESUMESUSPEND 到达即处理，覆盖 S3/S4 睡眠唤醒。
-            // ② 墙钟跳变看门狗兜底（5 秒一拍，墙钟比单调钟多走
-            //    ≥60 秒判定睡眠）：覆盖广播漏报/非 Windows；阈值 60 秒
-            //    避开时钟微调误报，用户手动改时钟前跳误触发也只是
-            //    多重建一次监听，无害。
-            // ③ 10049 自愈最终防线（bt_connect/重连拨号器内）：覆盖
+            // ①′ 显示电源状态通知（QA 311 新增，同一隐藏窗注册
+            //    GUID_CONSOLE_DISPLAY_STATE）：点亮视同唤醒处理，
+            //    覆盖仅熄屏/锁屏场景；熄屏只记日志作前兆。
+            // ② 墙钟跳变看门狗兜底（5 秒一拍，只采墙钟、跳变扣
+            //    5 秒后 ≥60 秒判定冻结）：QA 306 旧口径「墙钟减单调
+            //    钟」在 S0 现代待机下失明（单调钟照常走），12-15 双机
+            //    冻结 22/50 分钟全天零触发；阈值 60 秒避开时钟微调
+            //    误报，用户手动改时钟前跳误触发也只是多重建一次
+            //    监听，无害。
+            // ③ 10049 自愈最终防线（transport 内 SDP 阶梯）：覆盖
             //    仅熄屏、现代待机 S0、蓝牙开关重置等不发唤醒广播、
             //    墙钟也不跳变的失效路径。
-            // 三层共用 handle_system_wake：30 秒内去重（广播双消息+
-            // 看门狗同轮只处理一次），唤醒后先等 2 秒让蓝牙栈就绪
-            // 再重建（重建本身带退避重试），最后重启自动重连窗口。
+            // ①/①′/② 共用 handle_system_wake：30 秒内去重（广播双
+            // 消息 + 看门狗同轮只处理一次），唤醒后先等 2 秒让蓝牙栈
+            // 就绪再重建（重建本身带退避重试），最后重启自动重连窗口。
             {
                 let node_wake = node.clone();
                 let classic_wake = classic_server.clone();
@@ -4345,18 +4298,18 @@ fn main() {
                 let handler_wd = wake_handler.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut watch = bluelink_transport::classic::WakeWatch::new();
-                    let mono0 = std::time::Instant::now();
                     loop {
                         let wall = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
-                        let mono = mono0.elapsed().as_secs() as i64;
-                        if let Some(gap) = watch.observe(wall, mono) {
+                        // QA 311：只喂墙钟（S0 现代待机下单调钟照常走，
+                        // 旧「墙钟减单调钟」口径全天零触发）
+                        if let Some(gap) = watch.observe(wall) {
                             bluelink_services::log_line(
                                 "app",
                                 &format!(
-                                    "essential: 墙钟看门狗检测到睡眠唤醒（墙钟跳变约 {gap} 秒）"
+                                    "essential: 墙钟看门狗检测到冻结解冻（墙钟跳变约 {gap} 秒）"
                                 ),
                             );
                             handler_wd("墙钟看门狗");

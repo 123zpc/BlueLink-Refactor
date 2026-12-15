@@ -144,21 +144,23 @@ impl RadioWatch {
     }
 }
 
-/// 睡眠唤醒看门狗（QA 306）：墙钟与单调钟双采样，墙钟比单调钟
-/// 多走 ≥60 秒即判定进程刚经历系统睡眠（睡眠期间进程冻结、单调
-/// 钟不走或少走，墙钟照常推进）。选墙钟跳变而非 WM_POWERBROADCAST：
-/// 跨平台同一套逻辑、纯函数可单测、不必子类化窗口过程；代价是
-/// 唤醒后最多迟 5 秒（采样间隔）才察觉，对重建监听/重启重连窗口
-/// 无影响。用户手动改系统时钟往前跳也会误触发一次——动作只是
-/// 重建监听与重开重连窗口，无害。
+/// 睡眠唤醒看门狗（QA 306 立项，QA 311 修正检测口径）：5 秒一拍
+/// 采样墙钟；两次采样间墙钟跳变远超采样间隔即判定进程刚经历冻结
+/// （现代待机里 DAM 停掉进程线程，解冻后下一拍墙钟已多走数分钟）。
+/// QA 306 旧口径「墙钟减单调钟」在 S0 现代待机下是盲的：QPC 在 S0
+/// 低功耗空闲里照常走，墙钟与单调钟同速推进、差值恒约 0——双机
+/// 日志实证：对端冻结约 22 分钟、T490 冻结约 50 分钟，全天零次
+/// 触发。墙钟跳变是唯一可靠信号；用户手动往前改时钟会误触发一次，
+/// 动作只是重建监听与重开重连窗口，无害。
 pub struct WakeWatch {
     last_wall_secs: Option<i64>,
-    last_mono_secs: Option<i64>,
 }
 
-/// 判定睡眠的墙钟-单调钟差阈值（秒）：正常运行两者差在 1 秒内，
-/// 60 秒足够避开时钟微调与采样抖动，又远小于真实睡眠时长。
+/// 判定冻结的墙钟跳变阈值（秒）：正常运行两拍间隔 5 秒上下，60 秒
+/// 足够避开调度抖动与时钟微调，又远小于真实冻结时长。
 pub const WAKE_GAP_THRESHOLD_SECS: i64 = 60;
+/// 看门狗采样间隔（秒）：调用方每 5 秒喂一拍，observe 按此扣减。
+pub const WAKE_WATCH_INTERVAL_SECS: i64 = 5;
 
 impl Default for WakeWatch {
     fn default() -> Self {
@@ -170,37 +172,54 @@ impl WakeWatch {
     pub fn new() -> Self {
         Self {
             last_wall_secs: None,
-            last_mono_secs: None,
         }
     }
 
-    /// 喂入一对（墙钟秒， 单调钟秒）采样；判定刚经历睡眠时返回
-    /// 睡眠时长估计（墙钟多走的秒数），否则 None。首次采样只建基线。
-    pub fn observe(&mut self, wall_secs: i64, mono_secs: i64) -> Option<i64> {
-        let prev = (self.last_wall_secs, self.last_mono_secs);
-        self.last_wall_secs = Some(wall_secs);
-        self.last_mono_secs = Some(mono_secs);
-        let (Some(pw), Some(pm)) = prev else {
-            return None;
-        };
-        let gap = (wall_secs - pw) - (mono_secs - pm);
+    /// 喂入一拍墙钟秒；判定刚经历冻结时返回冻结时长估计（跳变秒数
+    /// 减采样间隔），否则 None。首次采样只建基线。
+    pub fn observe(&mut self, wall_secs: i64) -> Option<i64> {
+        let prev = self.last_wall_secs.replace(wall_secs);
+        let pw = prev?;
+        let gap = (wall_secs - pw) - WAKE_WATCH_INTERVAL_SECS;
         (gap >= WAKE_GAP_THRESHOLD_SECS).then_some(gap)
     }
 }
 
-/// 经典连接 10049 自愈闸（QA 306，纯逻辑）：WSAEADDRNOTAVAIL
-/// （10049）在适配器探活在场时出现，说明拒绝来自本机栈的失效
-/// 状态而非对端（2026-12-11 双机日志：睡眠唤醒后恒 10049 秒拒、
-/// 扫描正常、开关蓝牙无效、重启应用必好）；此时值得进程内重建
-/// 经典服务端监听/SDP 并自动重试一次。单次连接至多自愈一次
-/// （already_healed 闸），防死循环；适配器不在场时 10049 是真
-/// 无适配器，不自愈、走既有人话提示。
+/// 经典连接 10049 自愈闸（QA 306 立项，QA 311 改守 SDP 阶梯）：
+/// WSAEADDRNOTAVAIL（10049）在适配器探活在场时出现，说明拒绝来自
+/// 本机栈的 SDP 解析失败（UUID 直连未解析出对方通道）而非对端不可达
+/// （2026-12-11/12-15 双机日志：睡眠/熄屏后恒 10049 秒拒、扫描正常、
+/// 开关蓝牙无效、重启应用必好）；此时值得走 SDP 重查 + 显式通道
+/// 直连阶梯。单次连接至多自愈一轮（already_healed 闸），防死循环；
+/// 适配器不在场时 10049 是真无适配器，不自愈、走既有人话提示。
+/// QA 306 旧动作（重建本机监听/SDP）已从自愈路径摘除：监听管入站，
+/// 对出向连接无效（12-15 日志：重建成功、重试仍 10049，两次）。
 pub fn should_self_heal_classic(
     wsa_code: Option<i32>,
     radio_present: bool,
     already_healed: bool,
 ) -> bool {
     wsa_code == Some(10049) && radio_present && !already_healed
+}
+
+/// 从 "（WSA 错误 10049）" 形式的错误串里提取 WSA 码；无码返回 None。
+/// 纯函数（平台无关），供 transport 内 SDP 阶梯与单测共用。
+/// 非 Windows 目标不编译 Windows 分支，调用点不存在，故豁免 dead_code。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_wsa_code(text: &str) -> Option<i32> {
+    let marker = "（WSA 错误 ";
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('）')?;
+    rest[..end].parse::<i32>().ok()
+}
+
+/// RFCOMM 通道合法范围：1–30（0 为未赋值，31/32 保留）。纯函数，
+/// 供 SDP 重查结果校验与单测共用。
+/// 非 Windows 目标不编译 Windows 分支，调用点不存在，故豁免 dead_code。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_valid_rfcomm_channel(channel: u32) -> bool {
+    (1..=30).contains(&channel)
 }
 
 /// 经典设备 ID 前缀：扫描结果与 BLE 的平台 ID 区分，连接时据此解析 MAC。
@@ -365,9 +384,9 @@ mod imp {
     // 比结构体字面量更不易漏字段，故本模块豁免这条 clippy 规则。
     #![allow(clippy::field_reassign_with_default)]
     use super::{
-        civil_to_unix_secs, clear_active_mtu, device_id, heard_this_round, mac_from_device_id,
-        mac_to_string, set_active_mtu, slice_pref, Conn, FoundDevice, RadioProbe, SlicePref,
-        TransportError, SLICE_MIN,
+        civil_to_unix_secs, clear_active_mtu, device_id, extract_wsa_code, heard_this_round,
+        is_valid_rfcomm_channel, mac_from_device_id, mac_to_string, set_active_mtu, slice_pref,
+        Conn, FoundDevice, RadioProbe, SlicePref, TransportError, SLICE_MIN,
     };
     use crate::ble::{channel_stream, StreamEnds};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -383,10 +402,11 @@ mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_NO_MORE_ITEMS, HANDLE};
     use windows_sys::Win32::Networking::WinSock::{
         accept, bind, closesocket, connect, getsockname, getsockopt, listen, recv, send,
-        setsockopt, shutdown, socket, WSAGetLastError, WSASetServiceW, WSAStartup, CSADDR_INFO,
-        INVALID_SOCKET, RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SD_BOTH, SOCKADDR, SOCKET,
-        SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_SNDTIMEO, WSADATA, WSAESETSERVICEOP,
-        WSAQUERYSETW,
+        setsockopt, shutdown, socket, WSAGetLastError, WSALookupServiceBeginW, WSALookupServiceEnd,
+        WSALookupServiceNextW, WSASetServiceW, WSAStartup, CSADDR_INFO, INVALID_SOCKET,
+        LUP_FLUSHCACHE, LUP_RETURN_ADDR, RNRSERVICE_DELETE, RNRSERVICE_REGISTER, SD_BOTH, SOCKADDR,
+        SOCKET, SOCKET_ERROR, SOCK_STREAM, SOL_SOCKET, SO_SNDTIMEO, WSADATA, WSAEFAULT,
+        WSAESETSERVICEOP, WSAQUERYSETW, WSASERVICE_NOT_FOUND,
     };
     use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 
@@ -806,6 +826,78 @@ mod imp {
 
     fn connect_blocking(mac: u64) -> Result<Conn, TransportError> {
         wsa_startup()?;
+        // 快速路径：UUID 直连（port = 0，系统经 SDP 解析对方通道）。
+        match connect_uuid(mac) {
+            Ok(conn) => return Ok(conn),
+            Err(e) => {
+                // 仅 10049 且适配器在场才进阶梯：SDP 解析失败是栈内
+                // 陈旧状态（12-15 日志：熄屏后恒 10049 秒拒，扫描正常、
+                // 重建监听后重试仍 10049）。其余错误原样返回。
+                let code = extract_wsa_code(&e.to_string());
+                if code != Some(10049)
+                    || !super::should_self_heal_classic(code, radio_present(), false)
+                {
+                    return Err(e);
+                }
+                // 阶梯（QA 311）：每阶显式 SDP 重查拿实时通道后直连。
+                // 第 1 阶立即、第 2 阶等 5 秒再查——对端刚唤醒、SDP 服务
+                // 未就绪时留时间；旧 QA 306 的 800ms 太短（12-15 对端
+                // 约 20 秒后才真正可达）。至多两阶，不死循环。
+                crate::probe::log(
+                    "classic",
+                    "essential: 经典连接 10049，走 SDP 重查 + 显式通道直连阶梯",
+                );
+                let mut last_err = None;
+                for (stage, wait) in [(1u32, 0u64), (2, 5)] {
+                    if wait > 0 {
+                        std::thread::sleep(std::time::Duration::from_secs(wait));
+                    }
+                    match resolve_rfcomm_channel(mac) {
+                        Ok(channel) => match connect_channel(mac, channel) {
+                            Ok(conn) => {
+                                crate::probe::log(
+                                    "classic",
+                                    &format!(
+                                        "essential: 经典连接 10049 自愈成功（第 {stage} 阶，显式通道 {channel}）"
+                                    ),
+                                );
+                                return Ok(conn);
+                            }
+                            Err(ce) => {
+                                crate::probe::log(
+                                    "classic",
+                                    &format!(
+                                        "经典连接 10049 自愈第 {stage} 阶显式通道直连失败：{ce}"
+                                    ),
+                                );
+                                last_err = Some(ce);
+                            }
+                        },
+                        Err(se) => {
+                            crate::probe::log(
+                                "classic",
+                                &format!("经典连接 10049 自愈第 {stage} 阶 SDP 重查失败：{se}"),
+                            );
+                            last_err = Some(se);
+                        }
+                    }
+                }
+                // 阶梯最终错误若带 WSA 码则返回它（真实失败原因）；若只
+                // 是无码的 SDP 解析错误，返回原始 10049，保留既有人话提示。
+                let fin = last_err.expect("阶梯两阶必有末错");
+                if extract_wsa_code(&fin.to_string()).is_some() {
+                    Err(fin)
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// UUID 直连：SOCKADDR_BTH 填 MAC + SPP UUID + port = 0，
+    /// connect 时由系统经 SDP 解析对方 RFCOMM 通道（老版本配方）。
+    fn connect_uuid(mac: u64) -> Result<Conn, TransportError> {
+        wsa_startup()?;
         unsafe {
             let sock = socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32);
             if sock == INVALID_SOCKET {
@@ -830,6 +922,113 @@ mod imp {
                 sock,
                 format!("classic:{}", mac_to_string(mac)),
             ))
+        }
+    }
+
+    /// 显式通道直连：SOCKADDR_BTH 填 MAC + 显式 RFCOMM 通道，
+    /// serviceClassId 置零 GUID，绕开系统 SDP 解析。
+    fn connect_channel(mac: u64, channel: u32) -> Result<Conn, TransportError> {
+        wsa_startup()?;
+        unsafe {
+            let sock = socket(AF_BTH as i32, SOCK_STREAM, BTHPROTO_RFCOMM as i32);
+            if sock == INVALID_SOCKET {
+                return Err(wsa_err("创建 socket"));
+            }
+            let mut sa = SOCKADDR_BTH::default();
+            sa.addressFamily = AF_BTH;
+            sa.btAddr = mac;
+            sa.serviceClassId = GUID::default();
+            sa.port = channel;
+            let r = connect(
+                sock,
+                std::ptr::addr_of!(sa) as *const SOCKADDR,
+                std::mem::size_of::<SOCKADDR_BTH>() as i32,
+            );
+            if r == SOCKET_ERROR {
+                let e = wsa_err("显式通道连接");
+                closesocket(sock);
+                return Err(e);
+            }
+            Ok(conn_from_socket(
+                sock,
+                format!("classic:{}", mac_to_string(mac)),
+            ))
+        }
+    }
+
+    /// 显式 SDP 重查（QA 311）：带 LUP_FLUSHCACHE 绕过缓存，问对端
+    /// 的 SPP 服务现在挂在哪个 RFCOMM 通道上。微软配方：
+    /// WSAQUERYSETW 填 SPP UUID + NS_BTH + 对端地址字符串；
+    /// WSALookupServiceBeginW(LUP_FLUSHCACHE)，
+    /// WSALookupServiceNextW(LUP_RETURN_ADDR)，从 lpcsaBuffer[0]
+    /// 的 RemoteAddr 取 SOCKADDR_BTH.port。
+    fn resolve_rfcomm_channel(mac: u64) -> Result<u32, TransportError> {
+        wsa_startup()?;
+        unsafe {
+            let addr_str = mac_to_string(mac);
+            let mut addr_wide: Vec<u16> = addr_str.encode_utf16().chain([0]).collect();
+            let mut query = WSAQUERYSETW::default();
+            query.dwSize = std::mem::size_of::<WSAQUERYSETW>() as u32;
+            query.lpServiceClassId = &SPP_GUID as *const GUID as *mut GUID;
+            query.dwNameSpace = NS_BTH;
+            query.dwNumberOfCsAddrs = 0;
+            query.lpszContext = addr_wide.as_mut_ptr();
+            let mut handle = 0usize;
+            let begin = WSALookupServiceBeginW(
+                &query,
+                LUP_FLUSHCACHE,
+                &mut handle as *mut usize as *mut HANDLE,
+            );
+            if begin == SOCKET_ERROR {
+                return Err(wsa_err("SDP 查询开始"));
+            }
+            let mut buf_len: u32 = 8192;
+            let mut buf = vec![0u8; buf_len as usize];
+            let mut result = WSALookupServiceNextW(
+                handle as HANDLE,
+                LUP_RETURN_ADDR,
+                &mut buf_len,
+                buf.as_mut_ptr() as *mut WSAQUERYSETW,
+            );
+            if result == SOCKET_ERROR {
+                let code = WSAGetLastError();
+                if code == WSAEFAULT {
+                    // 缓冲不够：按返回长度放大后重试一次。
+                    buf = vec![0u8; buf_len as usize];
+                    result = WSALookupServiceNextW(
+                        handle as HANDLE,
+                        LUP_RETURN_ADDR,
+                        &mut buf_len,
+                        buf.as_mut_ptr() as *mut WSAQUERYSETW,
+                    );
+                }
+                if result == SOCKET_ERROR {
+                    let e = if WSAGetLastError() == WSASERVICE_NOT_FOUND {
+                        TransportError::Ble(format!(
+                            "SDP 查询未找到对方 SPP 服务（对端地址 {addr_str}）"
+                        ))
+                    } else {
+                        wsa_err("SDP 查询")
+                    };
+                    WSALookupServiceEnd(handle as HANDLE);
+                    return Err(e);
+                }
+            }
+            let set = &*(buf.as_ptr() as *const WSAQUERYSETW);
+            let channel = if !set.lpcsaBuffer.is_null() && set.dwNumberOfCsAddrs > 0 {
+                let cs = &*set.lpcsaBuffer;
+                let bth = &*(cs.RemoteAddr.lpSockaddr as *const SOCKADDR_BTH);
+                bth.port
+            } else {
+                0
+            };
+            WSALookupServiceEnd(handle as HANDLE);
+            if !is_valid_rfcomm_channel(channel) {
+                return Err(TransportError::Ble(format!(
+                    "SDP 查询返回非法 RFCOMM 通道 {channel}（对端地址 {addr_str}）"
+                )));
+            }
+            Ok(channel)
         }
     }
 
@@ -1084,9 +1283,37 @@ mod imp {
                     crate::probe::log("classic", &format!("essential: 经典服务端重建失败：{e}"));
                     return Err(e);
                 }
-                let bound = match bind_listen_getname(sock) {
-                    Ok(b) => b,
-                    Err(e) => {
+                // QA 311：stop() 已先关旧监听（shutdown + closesocket），但旧
+                // accept 线程可能仍卡在 accept() 里、内核端口释放有瞬时
+                // 延迟——12-15 日志：重建第 1 次撞 10048、2 秒后重试即成。
+                // bind 本身短间隔重试吸收该竞态（5 次 × 200ms），不许
+                // 一击失败就把重建判死；最终失败才记 essential 交外层退避。
+                let mut bound = None;
+                let mut last_err = None;
+                for attempt in 1..=5u32 {
+                    match bind_listen_getname(sock) {
+                        Ok(b) => {
+                            bound = Some(b);
+                            break;
+                        }
+                        Err(e) => {
+                            if attempt == 1 {
+                                crate::probe::log(
+                                    "classic",
+                                    &format!("经典服务端重建 bind 暂撞 {e}，短间隔重试"),
+                                );
+                            }
+                            last_err = Some(e);
+                            if attempt < 5 {
+                                std::thread::sleep(std::time::Duration::from_millis(200));
+                            }
+                        }
+                    }
+                }
+                let bound = match bound {
+                    Some(b) => b,
+                    None => {
+                        let e = last_err.expect("bind 五次全败必有错");
                         closesocket(sock);
                         crate::probe::log(
                             "classic",
@@ -1820,24 +2047,24 @@ mod tests {
 
     #[test]
     fn 睡眠唤醒墙钟跳变判定() {
-        // QA 306：正常采样墙钟与单调钟同步推进，不误报
+        // QA 311：正常采样两拍间隔 5 秒上下，不误报
         let mut w = WakeWatch::new();
-        assert_eq!(w.observe(1_000, 500), None, "首次采样只建基线");
-        assert_eq!(w.observe(1_005, 505), None);
-        assert_eq!(w.observe(1_010, 510), None);
-        // 睡眠 30 分钟：墙钟 +1805、单调钟只 +5（冻结）
-        assert_eq!(w.observe(2_815, 515), Some(1_800));
-        // 唤醒后恢复同步，不再报
-        assert_eq!(w.observe(2_820, 520), None);
-        // 阈值边界：差 59 不报、60 报
+        assert_eq!(w.observe(1_000), None, "首次采样只建基线");
+        assert_eq!(w.observe(1_005), None);
+        assert_eq!(w.observe(1_010), None);
+        // 冻结 30 分钟：下一拍墙钟多走 1805 秒，冻结估计扣 5 秒采样间隔
+        assert_eq!(w.observe(2_815), Some(1_800));
+        // 解冻后恢复同步，不再报
+        assert_eq!(w.observe(2_820), None);
+        // 阈值边界：跳变 59 不报、60 报（均已扣 5 秒间隔）
         let mut w2 = WakeWatch::new();
-        assert_eq!(w2.observe(0, 0), None);
-        assert_eq!(w2.observe(64, 5), None);
-        assert_eq!(w2.observe(129, 10), Some(60));
+        assert_eq!(w2.observe(0), None);
+        assert_eq!(w2.observe(64), None);
+        assert_eq!(w2.observe(129), Some(60));
         // 墙钟往回跳（改时钟）不报
         let mut w3 = WakeWatch::new();
-        assert_eq!(w3.observe(10_000, 0), None);
-        assert_eq!(w3.observe(5_000, 5), None);
+        assert_eq!(w3.observe(10_000), None);
+        assert_eq!(w3.observe(5_000), None);
     }
 
     #[test]
@@ -1848,6 +2075,25 @@ mod tests {
         assert!(!should_self_heal_classic(Some(10049), false, false));
         assert!(!should_self_heal_classic(Some(10022), true, false));
         assert!(!should_self_heal_classic(None, true, false));
+    }
+
+    #[test]
+    fn 提取_wsa_码与_rfcomm_通道范围() {
+        // QA 311：wsa_err 串形如 "连接：蓝牙连接失败（WSA 错误 10049）"
+        assert_eq!(
+            extract_wsa_code("连接：蓝牙连接失败（WSA 错误 10049）"),
+            Some(10049)
+        );
+        assert_eq!(extract_wsa_code("SDP 查询未找到对方 SPP 服务"), None);
+        assert_eq!(extract_wsa_code(""), None);
+        assert_eq!(extract_wsa_code("（WSA 错误 abc）"), None);
+        // RFCOMM 通道合法 1–30；0 未赋值、31/32 保留，均非法
+        assert!(is_valid_rfcomm_channel(1));
+        assert!(is_valid_rfcomm_channel(7));
+        assert!(is_valid_rfcomm_channel(30));
+        assert!(!is_valid_rfcomm_channel(0));
+        assert!(!is_valid_rfcomm_channel(31));
+        assert!(!is_valid_rfcomm_channel(32));
     }
 
     #[test]

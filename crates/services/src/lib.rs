@@ -207,16 +207,19 @@ impl FetchGate {
     }
 }
 
-/// 睡眠时长估计（QA 306，纯逻辑）：同一时段墙钟走的时长减单调钟
-/// 走的时长，差 ≥60 秒判定为系统睡眠并返回差值（重连限时顺延量）；
-/// 差不足阈值（正常运行/时钟微调）返回零。墙钟往回跳时 elapsed
-/// 报错由调用方以零兜底，这里只处理非负差。
-fn sleep_gap(
+/// 冻结时长估计（QA 306 立项，QA 311 改墙钟跳变口径，纯逻辑）：
+/// 两次采样间墙钟实际走的时长减名义采样间隔，差 ≥60 秒判定为
+/// 进程刚经历冻结（现代待机 DAM 停掉进程线程、解冻后墙钟多走数
+/// 分钟）并返回差值（重连限时顺延量）；差不足阈值（正常运行/时钟
+/// 微调）返回零。QA 306 旧口径「墙钟减单调钟」在 S0 现代待机下失明：
+/// 单调钟照常走、差值恒约 0（12-15 双机冻结 22/50 分钟零触发）。
+/// 墙钟往回跳时 elapsed 报错由调用方以零兜底，这里只处理非负差。
+fn freeze_gap(
     wall_elapsed: std::time::Duration,
-    mono_elapsed: std::time::Duration,
+    expected: std::time::Duration,
 ) -> std::time::Duration {
     wall_elapsed
-        .checked_sub(mono_elapsed)
+        .checked_sub(expected)
         .filter(|gap| *gap >= std::time::Duration::from_secs(60))
         .unwrap_or_default()
 }
@@ -1965,6 +1968,9 @@ pub struct Node {
     reconnect_gen: std::sync::atomic::AtomicU64,
     /// 是否已有重连循环在跑（防重复拉起）。
     reconnect_active: AtomicBool,
+    /// 系统唤醒纪元（QA 311）：on_system_wake 每次调用自增；后台
+    /// 重连等待循环据此察觉解冻/点亮，立即重拨而不等满 60 秒。
+    reconnect_wake: std::sync::atomic::AtomicU64,
     /// 应用层注册的拨号器（未注册时不自动重连，如纯服务层测试场景）。
     reconnect_dialer: Mutex<Option<ReconnectDialer>>,
     /// #17 重连抑制窗：收到 Goodbye 的对端 peer_id → 抑制截止时刻。
@@ -2130,6 +2136,7 @@ impl Node {
             pending_route: Mutex::new(None),
             reconnect_gen: std::sync::atomic::AtomicU64::new(0),
             reconnect_active: AtomicBool::new(false),
+            reconnect_wake: std::sync::atomic::AtomicU64::new(0),
             reconnect_dialer: Mutex::new(None),
             reconnect_suppress: Mutex::new(HashMap::new()),
             fault_history: Mutex::new(HashMap::new()),
@@ -2451,6 +2458,25 @@ impl Node {
         code_from_peer_or_target: &str,
     ) -> Result<Device, ServiceError> {
         let conn = Arc::new(conn);
+        // QA 311：丢弃冻结期积压的陈旧入站连接——对端 DAM 冻结期间
+        // 内核把入站连接排在监听积压里（12-15 日志：对端 12:54 解冻
+        // 一秒爆 5 建 6 断，旧 Hello 字节完成五次“成功握手”后读到 EOF
+        // 才断开）。正常入站排队毫秒级、拨号方 20 秒即放弃握手，超过
+        // 60 秒必然陈旧，不许进入握手制造会话抖动。
+        let queued = conn.accepted_at().elapsed();
+        if queued > std::time::Duration::from_secs(60) {
+            log::log_line(
+                "conn",
+                &format!(
+                    "essential: 丢弃陈旧入站连接：已在队列停留 {} 秒（对端 {}）",
+                    queued.as_secs(),
+                    conn.peer_addr
+                ),
+            );
+            return Err(ServiceError::Other(
+                "入站连接已过期（对端冻结期积压）".into(),
+            ));
+        }
         // 握手限时：连上不应答的端点（接受连接但不说协议）时 recv 会无限等，
         // 20 秒未完成握手即判失败（连接侧的取消也依赖尝试能自己收尾）。
         let (peer, peer_app_version, peer_relay_update, peer_relay_update_v2) =
@@ -2541,6 +2567,18 @@ impl Node {
                         .unwrap_or(false)
                     {
                         *target = None;
+                    } else if target.is_none() && conn.peer_addr.starts_with("classic:") {
+                        // QA 311：纯入站连接也登记回拨目标——12-15 日志：
+                        // 对端机全程只接受入站、从不主动重连，断开后永无
+                        // 回拨目标。只补自身缺失目标，不消费残留
+                        // pending_route；仅 classic 的 peer_addr
+                        // （classic:<MAC>）可合成可拨路线 bt:classic:<MAC>。
+                        *target = Some(ReconnectTarget {
+                            peer_id: session.peer.device_id.clone(),
+                            name: session.peer.name.clone(),
+                            code: connection_code(&session.peer.device_id),
+                            route: format!("bt:{}", conn.peer_addr),
+                        });
                     }
                 }
             }
@@ -2945,6 +2983,9 @@ impl Node {
     /// 违背用户意图连回。循环还在跑时它自己会按睡眠时长顺延
     /// 限时（见 reconnect_loop），此处不重复拉起。
     pub async fn on_system_wake(self: &Arc<Self>) {
+        // QA 311：先自增唤醒纪元——后台重连等待循环据此立即重拨，
+        // 不必等它自己判断是否需要重启窗口。
+        self.reconnect_wake.fetch_add(1, Ordering::SeqCst);
         if self.is_connected().await || self.reconnect_active.load(Ordering::Relaxed) {
             return;
         }
@@ -2957,13 +2998,17 @@ impl Node {
         }
     }
 
-    /// 重连循环：退避 2→5→10→30 秒封顶，总限时 180 秒；代号失效
+    /// 重连循环：前台退避 2→5→10→30 秒封顶，总限时 180 秒；代号失效
     /// （用户主动断开/新连接建立）立即停手；成功后发 connected 事件，
     /// 界面据 ConnectionChanged 落回该对端会话（㉛ 落点规则）。
-    /// QA 306：限时只计清醒时间——等待与拨号期间若经历系统睡眠
-    /// （墙钟比单调钟多走 ≥60 秒），deadline 按睡眠时长顺延，
-    /// 不许醒来即放弃（2026-12-11 日志：12:11 启动重连、进程随
-    /// 睡眠冻结、12:41 醒来直接报「180 秒内未能恢复」）。
+    /// QA 306：限时只计清醒时间——等待与拨号期间若经历冻结（墙钟
+    /// 跳变 ≥60 秒），deadline 按冻结时长顺延，不许醒来即放弃
+    /// （2026-12-11 日志：12:11 启动重连、进程随睡眠冻结、12:41
+    /// 醒来直接报「180 秒内未能恢复」）。QA 311：前台耗尽后不再彻底
+    /// 停手，转后台低频重连（每 60 秒一拨，无固定总上限）——12-15
+    /// 日志：T490 12:36 停手后对端 12:54 醒来，双方 35 分钟无人拨号，
+    /// 直到用户 13:29 手动连接；后台等待遇冻结跳变或系统唤醒纪元
+    /// 变化立即重拨，不等满 60 秒。
     async fn reconnect_loop(
         self: Arc<Self>,
         target: ReconnectTarget,
@@ -2974,9 +3019,10 @@ impl Node {
         // 冷静期加时不吃 180 秒重连预算（评审补强）
         let mut deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(180 + extra_first_delay);
-        // QA 306 睡眠检测双采样（墙钟/单调钟），每次核对后更新基线
+        // QA 311 冻结检测：只采墙钟（QA 306 的墙钟减单调钟口径在 S0
+        // 现代待机下失明——单调钟照常走，差值恒约 0；12-15 双机冻结
+        // 22/50 分钟全天零触发），每次核对后更新基线
         let mut last_wall = std::time::SystemTime::now();
-        let mut last_mono = std::time::Instant::now();
         let mut attempt: u32 = 0;
         let gave_up = loop {
             attempt += 1;
@@ -2984,26 +3030,33 @@ impl Node {
             let delay = DELAYS[((attempt - 1) as usize).min(3)]
                 + if attempt == 1 { extra_first_delay } else { 0 };
             // 可中断等待：每 200ms 核对一次代号，失效立刻停手；
-            // 同时核对睡眠跳变，睡了多久就把等待终点与总限时顺延多久
+            // 同时核对冻结跳变，冻了多久就把等待终点与总限时顺延多久；
+            // QA 311：每片也核对 deadline，到期立即结束等待，不许
+            // 多等完整一轮（旧实现 30 秒等待会越过截止点再停手）
             let mut until = tokio::time::Instant::now() + std::time::Duration::from_secs(delay);
             while tokio::time::Instant::now() < until {
                 if !self.reconnect_should_continue(gen) {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                let gap = sleep_gap(last_wall.elapsed().unwrap_or_default(), last_mono.elapsed());
+                let gap = freeze_gap(
+                    last_wall.elapsed().unwrap_or_default(),
+                    std::time::Duration::from_millis(200),
+                );
                 last_wall = std::time::SystemTime::now();
-                last_mono = std::time::Instant::now();
                 if !gap.is_zero() {
                     log::log_line(
                         "conn",
                         &format!(
-                            "essential: 自动重连期间经历系统睡眠约 {} 秒，限时顺延（不计睡眠时间）",
+                            "essential: 自动重连期间经历冻结约 {} 秒，限时顺延（不计冻结时间）",
                             gap.as_secs()
                         ),
                     );
                     deadline += gap;
                     until += gap;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
                 }
             }
             if !self.reconnect_should_continue(gen) {
@@ -3061,17 +3114,19 @@ impl Node {
             // 里只有「第 N 次尝试」没有失败原因——适配器消失时每
             // 次撞到的错误码正是定案证据，必须逐次记下。
             let dial_result = dialer(self.clone(), target.clone(), gen).await;
-            // QA 306：拨号本身可能横跨睡眠（进程冻结、connect 迟到
+            // QA 311：拨号本身可能横跨冻结（进程冻结、connect 迟到
             // 返回），返回后先顺延限时再判放弃，不许醒来即停手
             {
-                let gap = sleep_gap(last_wall.elapsed().unwrap_or_default(), last_mono.elapsed());
+                let gap = freeze_gap(
+                    last_wall.elapsed().unwrap_or_default(),
+                    std::time::Duration::ZERO,
+                );
                 last_wall = std::time::SystemTime::now();
-                last_mono = std::time::Instant::now();
                 if !gap.is_zero() {
                     log::log_line(
                         "conn",
                         &format!(
-                            "essential: 自动重连拨号期间经历系统睡眠约 {} 秒，限时顺延（不计睡眠时间）",
+                            "essential: 自动重连拨号期间经历冻结约 {} 秒，限时顺延（不计冻结时间）",
                             gap.as_secs()
                         ),
                     );
@@ -3100,18 +3155,119 @@ impl Node {
             }
         };
         if gave_up {
+            // QA 311：前台 180 秒耗尽不发 gave_up、不彻底停手，转
+            // 后台低频重连（每 60 秒一拨，无固定总上限），直到连上、
+            // 用户主动断开、Goodbye 抑制、新连接建立或拨号器消失。
+            // 后台失败只记普通日志（每分钟一条），不刷 essential。
             log::log_line(
                 "conn",
                 &format!(
-                    "自动重连停手：180 秒内未能恢复与 {} 的连接（共尝试 {attempt} 次）",
+                    "essential: 自动重连转入后台：180 秒内未能恢复与 {} 的连接（共尝试 {attempt} 次），每 60 秒继续尝试",
                     target.name
                 ),
             );
             self.emit(Event::ReconnectState {
                 peer_name: target.name.clone(),
                 attempt,
-                state: "gave_up".into(),
+                state: "background".into(),
             });
+            let mut bg_attempt = attempt;
+            loop {
+                bg_attempt += 1;
+                // 后台等待 60 秒：每 200ms 切片核对代号/已连接/Goodbye
+                // 抑制；冻结跳变或系统唤醒纪元变化时立即重拨，不等满
+                // 60 秒（进程冻结时定时器不跑，靠解冻检测唤醒本循环）。
+                let wake_epoch = self.reconnect_wake.load(Ordering::SeqCst);
+                let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+                while tokio::time::Instant::now() < until {
+                    if !self.reconnect_should_continue(gen) {
+                        break;
+                    }
+                    if self.is_connected().await {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    let gap = freeze_gap(
+                        last_wall.elapsed().unwrap_or_default(),
+                        std::time::Duration::from_millis(200),
+                    );
+                    last_wall = std::time::SystemTime::now();
+                    if !gap.is_zero() {
+                        log::log_line(
+                            "conn",
+                            &format!(
+                                "essential: 后台重连等待期间经历冻结约 {} 秒，立即重拨",
+                                gap.as_secs()
+                            ),
+                        );
+                        break;
+                    }
+                    if self.reconnect_wake.load(Ordering::SeqCst) != wake_epoch {
+                        log::log_line("conn", "后台重连等待期间系统唤醒，立即重拨");
+                        break;
+                    }
+                }
+                if !self.reconnect_should_continue(gen) {
+                    break;
+                }
+                if self.is_connected().await {
+                    log::log_line(
+                        "conn",
+                        &format!("自动重连停手：{} 已由其他路径恢复连接", target.name),
+                    );
+                    self.emit(Event::ReconnectState {
+                        peer_name: target.name.clone(),
+                        attempt: bg_attempt,
+                        state: "connected".into(),
+                    });
+                    break;
+                }
+                {
+                    let sup = self.reconnect_suppress.lock().await;
+                    if sup
+                        .get(&target.peer_id)
+                        .is_some_and(|until| *until > std::time::Instant::now())
+                    {
+                        log::log_line(
+                            "conn",
+                            &format!(
+                                "自动重连停手：{} 已发主动断开信号（Goodbye），抑制窗内不许连回",
+                                target.name
+                            ),
+                        );
+                        break;
+                    }
+                }
+                self.emit(Event::ReconnectState {
+                    peer_name: target.name.clone(),
+                    attempt: bg_attempt,
+                    state: "background".into(),
+                });
+                let dialer = self.reconnect_dialer.lock().await.clone();
+                let Some(dialer) = dialer else { break };
+                let dial_result = dialer(self.clone(), target.clone(), gen).await;
+                last_wall = std::time::SystemTime::now();
+                if let Err(e) = &dial_result {
+                    if !self.is_connected().await {
+                        log::log_line(
+                            "conn",
+                            &format!("后台重连：第 {bg_attempt} 次尝试失败：{e}"),
+                        );
+                    }
+                }
+                if self.is_connected().await {
+                    log::log_line(
+                        "conn",
+                        &format!("后台重连成功（第 {bg_attempt} 次尝试）：{}", target.name),
+                    );
+                    self.emit(Event::ReconnectState {
+                        peer_name: target.name.clone(),
+                        attempt: bg_attempt,
+                        state: "connected".into(),
+                    });
+                    break;
+                }
+            }
         }
         self.reconnect_active.store(false, Ordering::Relaxed);
     }
@@ -9891,34 +10047,49 @@ mod reconnect_tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
-    fn 睡眠时长估计只认六十秒以上墙钟跳变() {
-        // QA 306：正常运行墙钟≈单调钟，顺延量为零
+    fn 冻结时长估计只认六十秒以上墙钟跳变() {
+        // QA 311：正常运行两拍间隔 200ms，顺延量为零
         assert_eq!(
-            sleep_gap(
+            freeze_gap(
                 std::time::Duration::from_millis(200),
                 std::time::Duration::from_millis(200)
             ),
             std::time::Duration::ZERO
         );
-        // 时钟微调/采样抖动（差 59 秒）不误判睡眠
+        // 时钟微调/采样抖动（跳变 59 秒）不误判冻结
         assert_eq!(
-            sleep_gap(
+            freeze_gap(
                 std::time::Duration::from_secs(64),
                 std::time::Duration::from_secs(5)
             ),
             std::time::Duration::ZERO
         );
-        // 睡眠 30 分钟：墙钟多走 1800 秒，限时顺延全额
+        // 冻结 30 分钟：墙钟多走 1805 秒，限时顺延 1800 秒
         assert_eq!(
-            sleep_gap(
+            freeze_gap(
                 std::time::Duration::from_secs(1805),
                 std::time::Duration::from_secs(5)
             ),
             std::time::Duration::from_secs(1800)
         );
+        // 阈值边界：跳变 59 不报、60 报
+        assert_eq!(
+            freeze_gap(
+                std::time::Duration::from_secs(59),
+                std::time::Duration::ZERO
+            ),
+            std::time::Duration::ZERO
+        );
+        assert_eq!(
+            freeze_gap(
+                std::time::Duration::from_secs(60),
+                std::time::Duration::ZERO
+            ),
+            std::time::Duration::from_secs(60)
+        );
         // 墙钟往回跳（差为负）不顺延
         assert_eq!(
-            sleep_gap(
+            freeze_gap(
                 std::time::Duration::from_secs(5),
                 std::time::Duration::from_secs(65)
             ),

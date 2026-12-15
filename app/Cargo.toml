@@ -43,6 +43,8 @@ windows = { version = "0.61", features = [
     "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Power", # QA 311 显示电源状态通知（RegisterPowerSettingNotification）
+    "Win32_System_SystemServices", # QA 311 GUID_CONSOLE_DISPLAY_STATE 在此特性下
     "Win32_System_Memory",
     "Win32_System_Threading",
     "Win32_UI_Notifications",

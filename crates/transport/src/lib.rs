@@ -69,6 +69,9 @@ pub struct Conn {
     /// 成帧，但字节一直在流——心跳判死必须看这个而不是只看成帧时刻，
     /// 否则一张大图传一半就会被自家心跳误杀（v2.6.5，#18 定案）。
     last_inbound_byte_ms: std::sync::atomic::AtomicU64,
+    /// 构造（accept/拨号成功）时刻：服务层 attach 用它丢弃冻结期
+    /// 积压的陈旧入站连接（QA 311，见 services attach 守卫）。
+    accepted_at: std::time::Instant,
 }
 
 impl Conn {
@@ -114,7 +117,14 @@ impl Conn {
             external_air: aired.is_some(),
             aired_bytes: aired.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0))),
             last_inbound_byte_ms: std::sync::atomic::AtomicU64::new(0),
+            accepted_at: std::time::Instant::now(),
         }
+    }
+
+    /// 构造（accept/拨号成功）时刻，供服务层 attach 判断入站连接
+    /// 是否在冻结期积压过久（QA 311）。
+    pub fn accepted_at(&self) -> std::time::Instant {
+        self.accepted_at
     }
 
     /// 出站滞留字节：已接受发送但还没真正交到底层的部分。通道类传输

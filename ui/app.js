@@ -5517,7 +5517,16 @@ async function wireEvents() {
     } else if (v.state === "connected") {
       banner.classList.add("hidden");
       showToast(`已自动重连到 ${v.peer_name || "对方"}`);
+    } else if (v.state === "background") {
+      // QA 311：前台 180 秒耗尽转后台低频重连（每 60 秒一拨，
+      // 无固定总上限）——横幅保持显示，不弹失败 toast。
+      state.linkState = "reconnecting";
+      syncOfflineUI();
+      banner.classList.remove("hidden");
+      $("reconnect-text").textContent = `与 ${v.peer_name || "对方"} 的连接中断，对方暂时无响应，正在后台重连…`;
     } else if (v.state === "gave_up") {
+      // 防御分支：服务层 QA 311 起不再发 gave_up（改发 background），
+      // 旧后端/旧事件仍到时按原口径处理。
       state.linkState = "off";
       syncOfflineUI();
       banner.classList.add("hidden");
