@@ -222,6 +222,15 @@ fn is_valid_rfcomm_channel(channel: u32) -> bool {
     (1..=30).contains(&channel)
 }
 
+/// QA 318：SDP 重查报 10110（WSA_E_NO_MORE）= 对端 SDP 里暂无 SPP
+/// 服务登记——对端刚唤醒、服务未重新注册，不是通道号不对；此时值得
+/// 延长等待而不是两阶即放弃。纯函数（平台无关），供 SDP 阶梯共用。
+/// 非 Windows 目标不编译 Windows 分支，调用点不存在，故豁免 dead_code。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_sdp_not_ready(err: &TransportError) -> bool {
+    extract_wsa_code(&err.to_string()) == Some(10110)
+}
+
 /// 经典设备 ID 前缀：扫描结果与 BLE 的平台 ID 区分，连接时据此解析 MAC。
 #[cfg_attr(not(windows), allow(dead_code))] // 非 Windows 平台仅测试引用
 const ID_PREFIX: &str = "classic:";
@@ -385,8 +394,9 @@ mod imp {
     #![allow(clippy::field_reassign_with_default)]
     use super::{
         civil_to_unix_secs, clear_active_mtu, device_id, extract_wsa_code, heard_this_round,
-        is_valid_rfcomm_channel, mac_from_device_id, mac_to_string, set_active_mtu, slice_pref,
-        Conn, FoundDevice, RadioProbe, SlicePref, TransportError, SLICE_MIN,
+        is_sdp_not_ready, is_valid_rfcomm_channel, mac_from_device_id, mac_to_string,
+        set_active_mtu, slice_pref, Conn, FoundDevice, RadioProbe, SlicePref, TransportError,
+        SLICE_MIN,
     };
     use crate::ble::{channel_stream, StreamEnds};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -843,12 +853,19 @@ mod imp {
                 // 第 1 阶立即、第 2 阶等 5 秒再查——对端刚唤醒、SDP 服务
                 // 未就绪时留时间；旧 QA 306 的 800ms 太短（12-15 对端
                 // 约 20 秒后才真正可达）。至多两阶，不死循环。
+                // QA 318：10110 时追加两阶——对端 SDP 暂无登记（刚唤醒
+                // 未就绪）时两阶不够，追加第 3/4 阶（再等 10/15 秒，
+                // 累计等到 30 秒）；非 10110 仍只跑两阶。
                 crate::probe::log(
                     "classic",
                     "essential: 经典连接 10049，走 SDP 重查 + 显式通道直连阶梯",
                 );
                 let mut last_err = None;
-                for (stage, wait) in [(1u32, 0u64), (2, 5)] {
+                let mut extended = false;
+                for (stage, wait) in [(1u32, 0u64), (2, 5), (3, 10), (4, 15)] {
+                    if stage > 2 && !extended {
+                        break;
+                    }
                     if wait > 0 {
                         std::thread::sleep(std::time::Duration::from_secs(wait));
                     }
@@ -878,13 +895,20 @@ mod imp {
                                 "classic",
                                 &format!("经典连接 10049 自愈第 {stage} 阶 SDP 重查失败：{se}"),
                             );
+                            if !extended && is_sdp_not_ready(&se) {
+                                extended = true;
+                                crate::probe::log(
+                                    "classic",
+                                    "essential: 对端 SDP 暂无登记（WSA 错误 10110），疑似对端刚唤醒未就绪，延长等待至 30 秒",
+                                );
+                            }
                             last_err = Some(se);
                         }
                     }
                 }
                 // 阶梯最终错误若带 WSA 码则返回它（真实失败原因）；若只
                 // 是无码的 SDP 解析错误，返回原始 10049，保留既有人话提示。
-                let fin = last_err.expect("阶梯两阶必有末错");
+                let fin = last_err.expect("阶梯必有末错");
                 if extract_wsa_code(&fin.to_string()).is_some() {
                     Err(fin)
                 } else {
@@ -2094,6 +2118,24 @@ mod tests {
         assert!(!is_valid_rfcomm_channel(0));
         assert!(!is_valid_rfcomm_channel(31));
         assert!(!is_valid_rfcomm_channel(32));
+    }
+
+    #[test]
+    fn sdp未就绪只认10110() {
+        // QA 318：10110 = 对端 SDP 暂无登记（刚唤醒未就绪），才延长
+        // 等待；其他码与无码串都不延长。
+        assert!(is_sdp_not_ready(&TransportError::Ble(
+            "经典蓝牙SDP 查询失败（WSA 错误 10110）".into()
+        )));
+        assert!(!is_sdp_not_ready(&TransportError::Ble(
+            "经典蓝牙连接失败（WSA 错误 10049）".into()
+        )));
+        assert!(!is_sdp_not_ready(&TransportError::Ble(
+            "SDP 查询未找到对方 SPP 服务".into()
+        )));
+        assert!(!is_sdp_not_ready(&TransportError::Ble(
+            "经典蓝牙SDP 查询失败（WSA 错误 10108）".into()
+        )));
     }
 
     #[test]

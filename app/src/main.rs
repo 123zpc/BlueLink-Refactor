@@ -649,6 +649,21 @@ async fn bt_connect(
     name: String,
     rssi: Option<i32>,
 ) -> Result<String, String> {
+    // QA 318：已有活连接时不许再拨出向——12-15 日志：入站好连接已在
+    // 位时手动又拨第二条（17:39:25），拨号失败前后好连接即断（同时
+    // 互拨打架）。同名对端已连接时直接按成功返回，不拨号、不扰动活
+    // 连接；换一台设备（不同名）仍走正常拨号，attach 会按设计替换。
+    if state.node.is_connected().await {
+        if let Some((peer_name, _)) = state.node.session_context().await {
+            if peer_name == name {
+                bluelink_services::log_line(
+                    "conn",
+                    &format!("已有与 {name} 的活连接，不再重复拨号"),
+                );
+                return Ok(peer_name);
+            }
+        }
+    }
     let gen = state.begin_connect();
     let resolved = resolve_transport(&state, &transport);
     // 目标身份记全（名称/地址/信号）：列表里同名重复时，凭这行就能断定
@@ -974,6 +989,12 @@ fn make_reconnect_dialer(
     std::sync::Arc::new(move |node, target, gen| {
         let (central, classic, sble) = (central.clone(), classic.clone(), sble.clone());
         Box::pin(async move {
+            // QA 318：拨号前再核对一次——循环里 is_connected 检查与拨号
+            // 之间仍有窗口，入站可能刚连上；已连接时不拨号。循环收到
+            // 此错时 is_connected 为真，不记失败、直接判重连成功停手。
+            if node.is_connected().await {
+                return Err("已连接，无需重拨".to_string());
+            }
             // QA 311：经典 10049 自愈已下沉到 transport 的
             // connect_blocking 内（SDP 重查 + 显式通道直连阶梯），
             // 自动重连拨号共用；本处不再重建监听重试（QA 306 旧臂

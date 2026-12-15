@@ -17,6 +17,10 @@
   --slide-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --slide-ease-in: cubic-bezier(0.55, 0, 1, 0.45);
 }
+/* 主题切换瞬间压住全部过渡（QA 320）：各组件渐变时长不一（.btn 0.12s、
+   input.text-input 无渐变），切换时收尾时间不同就是时差；翻色当帧
+   无过渡、下一帧由 JS 摘掉本类恢复过渡，全部落在同一帧。 */
+html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after { transition: none !important; }
 :root[data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
@@ -135,8 +139,14 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
   display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .tb-btn:hover { background: var(--hover); }
 .tb-btn.tb-close:hover { background: #E81123; color: #fff; }
-/* 置顶激活态：强调色图钉 + 浅染底，与收藏/置顶的 .marked 同口径 */
-.tb-btn.on { color: var(--accent); background: var(--accent-soft); }
+/* 置顶激活态（QA 319）：只图钉变蓝、不加浅染底；激活时图钉转 45°
+   斜置表示已置顶。悬停仍给 hover 底（交互反馈，与激活态无关）。 */
+.tb-btn.on { color: var(--accent); background: none; }
+.tb-btn.on:hover { background: var(--hover); }
+#tb-pin svg { transition: transform 0.15s; }
+/* 评审：旋转只限定图钉本身，别写 .tb-btn.on——以后若别的标题栏按钮
+   也用 .on 表激活态，它的图标会被一并转起来。 */
+#tb-pin.on svg { transform: rotate(45deg); }
 
 /* 一级导航（z 高于会话列表抽屉：列表收起时滑到导航下方藏匿，QA 300） */
 #nav { width: 64px; background: var(--panel); border-right: 1px solid var(--border);

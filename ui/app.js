@@ -2933,6 +2933,10 @@ async function loadFavList() {
 // 颜色立即保存关层，想补备注还得重开。待保存颜色放 catSelColor。
 let catSelColor = -1;
 async function openCatPop(mid, anchor) {
+  // 评审（QA 321）：菜单点「修改」后菜单先藏、色盘异步才开，中间窗口里
+  // file-menu 的 mouseleave 可能已把隐藏定时器排上，250ms 后会在改色
+  // 过程中把后面的彩签面板藏掉；色盘入口先清定时器，堵住这道缝。
+  clearTimeout(ribbonHideTimer);
   state.catEditId = mid;
   await loadCategories();
   const mc = await invoke("get_message_category", { messageId: mid }).catch(() => null);
@@ -2976,6 +2980,9 @@ $("cat-save").addEventListener("click", async () => {
     note: $("cat-note").value.trim() || null,
   });
   $("cat-pop").classList.add("hidden");
+  // QA 321：改完分类条目可能已不在原列表里，开着的悬浮列表会过期，
+  // 与 afterCatItemChanged（移动/删除）同口径直接关掉。
+  $("ribbon-list").classList.add("hidden");
   refreshAllCategoryUI(state.catEditId);
 });
 $("cat-note").addEventListener("keydown", (e) => {
@@ -2984,6 +2991,8 @@ $("cat-note").addEventListener("keydown", (e) => {
 $("cat-clear").addEventListener("click", async () => {
   await invoke("set_message_category", { messageId: state.catEditId, color: null, note: null });
   $("cat-pop").classList.add("hidden");
+  // QA 321：同 cat-save，清除后开着的悬浮列表会过期，直接关掉。
+  $("ribbon-list").classList.add("hidden");
   refreshAllCategoryUI(state.catEditId);
 });
 $("cat-cancel").addEventListener("click", () => $("cat-pop").classList.add("hidden"));
@@ -2991,14 +3000,19 @@ document.addEventListener("click", (e) => {
   const pop = $("cat-pop");
   if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) pop.classList.add("hidden");
 });
-/** 彩签面板条目右键菜单（QA 315）：悬浮列表与抽屉共用，容器复用
- * #file-menu + placeMenuAt（消息/文件/取消置顶菜单同款），只换菜单项。
- * 移动直接落库（备注原样保留），改备注复用选色层 openCatPop。 */
+/** 彩签面板条目右键菜单（QA 315 立、QA 321 返工）：悬浮列表与抽屉
+ * 共用，容器复用 #file-menu + placeMenuAt（消息/文件/取消置顶菜单
+ * 同款），只换菜单项。QA 321：只留「修改」「删除」两项（8 个
+ * 「移到「X」」已删）；「修改」直接出色盘 openCatPop（选色即换
+ * 分类，颜色即分类；备注在同一层里改）。 */
 async function openCatItemMenu(it, color, anchorEl, x, y) {
   await loadCategories();
   const m = it.message;
   const menu = $("file-menu");
   menu.innerHTML = "";
+  // QA 321：菜单打开期间后面的彩签面板不许消失——鼠标从条目移到
+  // 菜单上会触发 ribbon-list 的 mouseleave 定时隐藏，先清掉定时器。
+  clearTimeout(ribbonHideTimer);
   const addItem = (label, fn, danger) => {
     const b = document.createElement("button");
     b.textContent = label;
@@ -3009,18 +3023,8 @@ async function openCatItemMenu(it, color, anchorEl, x, y) {
     });
     menu.appendChild(b);
   };
-  for (const c of state.categories) {
-    if (c.color === color) continue;
-    addItem(`移到「${c.name}」`, async () => {
-      try {
-        await invoke("set_message_category", { messageId: m.id, color: c.color, note: it.note || null });
-        showToast(`已移到「${c.name}」`);
-        afterCatItemChanged(m.id);
-      } catch (e) { showToast("移动失败：" + e); }
-    });
-  }
-  addItem("修改备注…", () => { openCatPop(m.id, anchorEl); });
-  addItem("移除彩签", async () => {
+  addItem("修改", () => { openCatPop(m.id, anchorEl); });
+  addItem("删除", async () => {
     try {
       await invoke("set_message_category", { messageId: m.id, color: null, note: null });
       showToast("已移除彩签");
@@ -3194,7 +3198,12 @@ async function openFileMenu(mid, x, y) {
 }
 document.addEventListener("click", (e) => {
   const menu = $("file-menu");
-  if (menu && !menu.classList.contains("hidden") && !menu.contains(e.target)) menu.classList.add("hidden");
+  if (menu && !menu.classList.contains("hidden") && !menu.contains(e.target)) {
+    menu.classList.add("hidden");
+    // QA 321：点菜单外空白处关菜单后，面板按正常逻辑续藏（鼠标还停在
+    // 面板/签条上时 scheduleHideRibbonList 内会拦下，不误藏）。
+    scheduleHideRibbonList();
+  }
   const fmtMenu = $("viewer-fmt-menu");
   if (fmtMenu && !fmtMenu.classList.contains("hidden") && !fmtMenu.contains(e.target)) fmtMenu.classList.add("hidden");
   const srcMenu = $("ai-source-menu");
@@ -3260,6 +3269,17 @@ async function refreshRibbon() {
 
 let ribbonHideTimer = null;
 function scheduleHideRibbonList() {
+  // QA 321：右键菜单（#file-menu）或改色层（#cat-pop）开着时不许藏
+  // 面板——鼠标从条目移到菜单上本就会触发 mouseleave 定时隐藏，
+  // 菜单打开期间面板必须保持显示；关菜单/关改色层后恢复正常逻辑。
+  const menuOpen = !$("file-menu").classList.contains("hidden");
+  const popOpen = !$("cat-pop").classList.contains("hidden");
+  if (menuOpen || popOpen) { clearTimeout(ribbonHideTimer); return; }
+  // 鼠标还停在面板或签条上时不藏（点菜单外空白处关菜单后可能正停在面板上）。
+  if ($("ribbon-list").matches(":hover") || document.querySelector(".ribbon-tab:hover")) {
+    clearTimeout(ribbonHideTimer);
+    return;
+  }
   ribbonHideTimer = setTimeout(() => $("ribbon-list").classList.add("hidden"), 250);
 }
 function showRibbonList(color, tab) {
@@ -3301,6 +3321,9 @@ function showRibbonList(color, tab) {
 }
 $("ribbon-list").addEventListener("mouseenter", () => clearTimeout(ribbonHideTimer));
 $("ribbon-list").addEventListener("mouseleave", () => scheduleHideRibbonList());
+// QA 321：鼠标在右键菜单上时清掉面板隐藏定时器，移出菜单时恢复正常逻辑。
+$("file-menu").addEventListener("mouseenter", () => clearTimeout(ribbonHideTimer));
+$("file-menu").addEventListener("mouseleave", () => scheduleHideRibbonList());
 
 // ---------- 分类改名层 ----------
 let renameColor = null;
@@ -5740,40 +5763,24 @@ async function wireEvents() {
 }
 
 // ---------- 主题 ----------
-async function applyTheme(mode) {
+// QA 320：主题切换同步翻色——旧版先等后端改原生标题栏颜色（invoke
+// set_window_theme，最多等 120ms）再翻页面，按钮立即变、内容慢一拍；
+// QA 313 已换自绘标题栏（颜色走 CSS 变量、随内容一起翻），原生标题栏
+// 那步已无用，直接删掉等待与 syncWindowTheme（含「跟随系统」监听，
+// 内容跟随系统走 CSS @media，本来就不需要 JS）。
+// 另：切换瞬间加 theme-instant 压住全部过渡——各组件渐变时长不一
+// （.btn 0.12s、input.text-input 无渐变），收尾时间不同就是时差；
+// 翻色当帧无过渡、两帧后恢复，全部落在同一帧。
+function applyTheme(mode) {
   document.querySelectorAll("#theme-seg button").forEach((b) =>
     b.classList.toggle("active", b.dataset.themeSet === mode));
-  // #10 时序（v2.6.5）：先等原生标题栏变色落地，再翻内容主题。旧版
-  // 内容同步翻色、标题栏走异步 IPC 慢一拍，切换瞬间上下两段色
-  // （v2.6.4 #10 实锤）。IPC 是本地毫秒级调用，等它回来再翻内容，
-  // 两者落在同一帧附近、时差不可感知；加 120ms 兜底防非 Tauri
-  // 环境里 invoke 悬挂拖住内容翻色。
-  await syncWindowTheme(mode);
-  if (mode === "system") document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.setAttribute("data-theme", mode);
+  const root = document.documentElement;
+  root.classList.add("theme-instant");
+  if (mode === "system") root.removeAttribute("data-theme");
+  else root.setAttribute("data-theme", mode);
+  // 首帧已按无过渡翻完色，恢复过渡不产生二次渐变。
+  requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-instant")));
 }
-// 原生窗口标题栏跟随主题（深色时不再是一条白杠）：走后端命令
-// set_window_theme（Window::set_theme）。失败静默，不阻塞主题切换；
-// 非 Tauri 环境（纯浏览器打开页面）直接跳过。返回可等待的 Promise。
-function syncWindowTheme(mode) {
-  try {
-    const p = invoke("set_window_theme", { theme: mode });
-    if (p && p.catch) {
-      p.catch(() => {});
-      return Promise.race([p, new Promise((r) => setTimeout(r, 120))]);
-    }
-  } catch (_) { /* 忽略 */ }
-  return Promise.resolve();
-}
-// 「跟随系统」时系统深浅翻转 → 再同步一次标题栏
-try {
-  const mq = window.matchMedia("(prefers-color-scheme: dark)");
-  const onSysThemeChange = () => {
-    if ((localStorage.getItem("bl-theme") || "system") === "system") syncWindowTheme("system");
-  };
-  if (mq.addEventListener) mq.addEventListener("change", onSysThemeChange);
-  else if (mq.addListener) mq.addListener(onSysThemeChange);
-} catch (_) { /* 忽略 */ }
 document.querySelectorAll("#theme-seg button").forEach((b) =>
   b.addEventListener("click", () => {
     localStorage.setItem("bl-theme", b.dataset.themeSet);
