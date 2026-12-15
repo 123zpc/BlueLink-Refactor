@@ -102,7 +102,7 @@ function md(s) {
       if (MD_CODE_BLOCKS.size > 500) MD_CODE_BLOCKS.clear();
       const id = ++MD_CODE_SEQ;
       MD_CODE_BLOCKS.set(id, raw);
-      const lang = fence[1] || "代码";
+      const lang = fence[1] || I18N.t("common.code");
       // #7 代码高亮（v2.6.2）：已闭合的代码块按围栏语言走查看器同一
       // 套 tokenizer 上色（浅/深同主题）；流式中未闭合的块先素色，
       // 收尾闭合后在下一片重渲染时自然补上高亮，不拖卡流式。
@@ -117,7 +117,7 @@ function md(s) {
           return r.html;
         }).join("\n");
       }
-      out += `<div class="md-code"><div class="md-code-head"><span>${esc(lang)}</span><button type="button" class="md-copy" data-mdcopy="${id}">复制</button></div><pre><code>${codeHtml}</code></pre></div>`;
+      out += `<div class="md-code"><div class="md-code-head"><span>${esc(lang)}</span><button type="button" class="md-copy" data-mdcopy="${id}">${I18N.t("common.copy")}</button></div><pre><code>${codeHtml}</code></pre></div>`;
       continue;
     }
     const h = line.match(/^(#{1,6})\s+(.*)$/);
@@ -157,27 +157,27 @@ document.addEventListener("click", (e) => {
   const btn = e.target.closest ? e.target.closest("[data-mdcopy]") : null;
   if (!btn) return;
   const raw = MD_CODE_BLOCKS.get(Number(btn.dataset.mdcopy));
-  if (raw === undefined) { showToast("这段代码已失效，请重新生成"); return; }
+  if (raw === undefined) { showToast(I18N.t("ai.thisCodeSnippetHasExpiredPleaseGenerateItAgain")); return; }
   copyText(raw);
 });
 
+// 日期/时间/大小一律走 I18N 的 Intl 封装（QA 323），跟随当前语言。
 function fmtTime(ts) {
-  const d = new Date(ts);
-  return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+  return I18N.fmtTime(new Date(ts));
 }
 function fmtDay(ts) {
   const d = new Date(ts);
   const today = new Date();
   const sameDay = d.toDateString() === today.toDateString();
-  return sameDay ? "今天" : d.toLocaleDateString("zh-CN", { month: "long", day: "numeric" });
+  return sameDay ? I18N.t("common.today") : I18N.fmtDate(d, { month: "long", day: "numeric" });
 }
 function fmtSize(n) {
-  if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + " MB";
-  return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
+  return I18N.fmtSize(n);
 }
-const STATUS_CN = { sending: "发送中", sent: "已发送", delivered: "已送达", received: "", failed: "发送失败", cancelled: "已取消" };
+// 消息状态文案（QA 323：标签映射改函数，每次调用现取翻译，切换语言即生效）。
+function statusText(status) {
+  return { sending: I18N.t("file.sending"), sent: I18N.t("file.sent"), delivered: I18N.t("common.delivered"), received: "", failed: I18N.t("file.failedToSend"), cancelled: I18N.t("common.cancelled") }[status] || "";
+}
 
 function iconUse(name, cls = "ico ico-16") {
   return `<svg class="${cls}"><use href="#${name}"/></svg>`;
@@ -351,7 +351,7 @@ function makeTxRing() {
 function makeTxNote() {
   const el = document.createElement("div");
   el.className = "tx-note hidden";
-  el.innerHTML = `<span class="tx-note-text"></span><button class="transfer-retry hidden">重试</button>`;
+  el.innerHTML = `<span class="tx-note-text"></span><button class="transfer-retry hidden">${I18N.t("common.retry")}</button>`;
   el._retryBtn = el.querySelector(".transfer-retry");
   return el;
 }
@@ -365,8 +365,8 @@ function txMine(b) {
  * 精确说法，不许一侧一句含糊的「已取消」包打天下。 */
 function cancelNoteText(b, tstate) {
   const mine = txMine(b);
-  if (tstate === "peer_cancelled") return mine ? "对方已取消接收" : "对方已取消发送";
-  return mine ? "已取消" : "已取消接收";
+  if (tstate === "peer_cancelled") return mine ? I18N.t("conn.theOtherSideCancelledReceiving") : I18N.t("conn.theOtherSideCancelledSending");
+  return mine ? I18N.t("common.cancelled") : I18N.t("file.receivingCancelled");
 }
 
 function paintTxNote(b, text, showRetry) {
@@ -413,28 +413,28 @@ function paintTxRing(b, mode, pct) {
     if (!smooth) { void arc.getBoundingClientRect(); arc.style.transition = ""; }
     num.textContent = `${p}%`;
     sym.textContent = "✕";
-    ring.title = "点击取消传输";
+    ring.title = I18N.t("file.clickToCancelTheTransfer");
   } else if (mode === "queue") {
     arc.style.strokeDasharray = `${TX_CIRC * 0.25} ${TX_CIRC}`;
     arc.style.strokeDashoffset = "0";
     b._ringLastOff = 0;
     num.textContent = "";
     sym.textContent = "";
-    ring.title = "排队等待发送";
+    ring.title = I18N.t("file.queuedWaitingToSend");
   } else if (mode === "verify") {
     arc.style.strokeDasharray = `${TX_CIRC * 0.7} ${TX_CIRC}`;
     arc.style.strokeDashoffset = "0";
     b._ringLastOff = 0;
     num.textContent = "";
     sym.textContent = "";
-    ring.title = "校验中";
+    ring.title = I18N.t("common.verifying");
   } else if (mode === "failed") {
     arc.style.strokeDasharray = `${TX_CIRC}`;
     arc.style.strokeDashoffset = "0";
     b._ringLastOff = 0;
     num.textContent = "";
     sym.textContent = "!";
-    ring.title = "传输失败，点击重试";
+    ring.title = I18N.t("file.transferFailedClickToRetry");
   }
 }
 function hideTxRing(b) {
@@ -569,9 +569,9 @@ function paintTransferState(b, rec, replay) {
       // 写明是对方没存下；通用失败发送侧是传输失败、接收侧是
       // 接收失败。失败卡与小字行同文。
       const mine = txMine(b);
-      const ftext = tstate === "verify_failed" ? "校验失败，文件不完整"
-        : tstate === "save_failed" ? (mine ? "对方保存失败，文件未存下" : "保存失败，文件未存下")
-        : (mine ? "传输失败" : "接收失败");
+      const ftext = tstate === "verify_failed" ? I18N.t("file.verificationFailedTheFileIsIncomplete")
+        : tstate === "save_failed" ? (mine ? I18N.t("conn.theOtherSideFailedToSaveTheFile") : I18N.t("file.failedToSaveTheFile"))
+        : (mine ? I18N.t("file.transferFailed") : I18N.t("file.failedToReceive"));
       if (photo) photo.classList.add("hidden");
       if (fail) {
         fail.classList.remove("hidden");
@@ -604,18 +604,18 @@ function paintTransferState(b, rec, replay) {
     paintTxNote(b, cancelNoteText(b, tstate), true);
   } else if (tstate === "verify_failed") {
     paintTxRing(b, "failed");
-    paintTxNote(b, "校验失败，文件不完整", true);
+    paintTxNote(b, I18N.t("file.verificationFailedTheFileIsIncomplete"), true);
   } else if (tstate === "failed") {
     // 通用传输失败（断开结算等）：与校验失败分开措辞，不冒充
     // 校验问题；按侧给说法（QA 240）——发送侧传输失败、接收
     // 侧接收失败
     paintTxRing(b, "failed");
-    paintTxNote(b, txMine(b) ? "传输失败" : "接收失败", true);
+    paintTxNote(b, txMine(b) ? I18N.t("file.transferFailed") : I18N.t("file.failedToReceive"), true);
   } else if (tstate === "save_failed") {
     // 字节完整、落盘没存下去（跨盘/被杀软拦等）：保存发生在
     // 接收端，发送侧写明是对方没存下（QA 240）
     paintTxRing(b, "failed");
-    paintTxNote(b, txMine(b) ? "对方保存失败，文件未存下" : "保存失败，文件未存下", true);
+    paintTxNote(b, txMine(b) ? I18N.t("conn.theOtherSideFailedToSaveTheFile") : I18N.t("file.failedToSaveTheFile"), true);
   }
 }
 
@@ -638,7 +638,7 @@ function buildMessageEl(m, opts = {}) {
   if (m.reply_to && m.kind === "text" && !opts.ai) {
     const q = document.createElement("div");
     q.className = "quote-block";
-    q.textContent = "引用加载中…";
+    q.textContent = I18N.t("viewer.loadingQuotedMessage");
     q.addEventListener("click", () => jumpToQuoted(m));
     bubble.appendChild(q);
     fillQuote(q, m);
@@ -651,7 +651,7 @@ function buildMessageEl(m, opts = {}) {
     const icoHtml = ft
       ? `<span class="file-ico icon-tile fi-${ft.cls}"><span class="fi-label">${ft.label}</span></span>`
       : `<span class="file-ico icon-tile">${iconUse("i-file", "ico ico-20")}</span>`;
-    bubble.innerHTML = `<div class="file-card-inner">${icoHtml}<span class="file-main"><span class="file-name" title="${esc(m.body)}">${fileNameHtml(m.body)}</span><span class="file-meta">文件</span></span></div>`;
+    bubble.innerHTML = `<div class="file-card-inner">${icoHtml}<span class="file-main"><span class="file-name" title="${esc(m.body)}">${fileNameHtml(m.body)}</span><span class="file-meta">${I18N.t("file.file")}</span></span></div>`;
     // ㉑ 单张图片在气泡里直接出预览（详见 attachImagePreview）
     if (isImageExt(fileExt(m.body))) attachImagePhoto(bubble, m.id);
     bubble.addEventListener("click", (e) => {
@@ -664,7 +664,7 @@ function buildMessageEl(m, opts = {}) {
         await invoke("resend_message", { messageId: m.id });
         row.remove();
         state.renderedChat.delete(m.id);
-      } catch (err) { showToast("重发失败：" + err); }
+      } catch (err) { showToast(I18N.t("file.failedToResend") + err); }
     };
     if (bubble._txNote) bubble._txNote._retryBtn.addEventListener("click", doResend);
     // #8 圆环点击：传输/排队/校验中 = 取消传输；失败 = 重发
@@ -677,8 +677,8 @@ function buildMessageEl(m, opts = {}) {
       if (mode === "failed") {
         // QA 240：接收侧点失败环不许装死（会以为按钮坏了）——给
         // 明确提示；重发只有发送方能做（QA 239）
-        if (m.sender !== "me") { showToast("这是对方发送的文件，无法重发，请让对方重新发送"); return; }
-        if (await showConfirm("重新发送这个文件？", "重发")) await doResend();
+        if (m.sender !== "me") { showToast(I18N.t("conn.thisFileWasSentByTheOtherSideAndCannotBeResentAskThemToSendIt")); return; }
+        if (await showConfirm(I18N.t("file.resendThisFile"), I18N.t("file.resend"))) await doResend();
         return;
       }
       if (mode !== "progress" && mode !== "queue" && mode !== "verify") return;
@@ -709,7 +709,7 @@ function buildMessageEl(m, opts = {}) {
     textDiv.textContent = m.body.slice(0, 20000);
     const note = document.createElement("div");
     note.className = "muted small";
-    note.textContent = `（全文 ${m.body.length.toLocaleString()} 字，过长已截断显示；完整内容请以文件发送）`;
+    note.textContent = I18N.t("file.fullTextCharactersTruncatedForDisplaySendTheFullContentAsAFile", { v: m.body.length.toLocaleString() });
     bubble.appendChild(textDiv);
     bubble.appendChild(note);
   } else if (m.body.length > 500 || m.body.split("\n").length > 10) {
@@ -719,10 +719,10 @@ function buildMessageEl(m, opts = {}) {
     textDiv.textContent = m.body;
     const tg = document.createElement("button");
     tg.className = "bubble-toggle";
-    tg.textContent = "展开全文";
+    tg.textContent = I18N.t("chat.showFullText");
     tg.addEventListener("click", () => {
       const collapsed = textDiv.classList.toggle("collapsed");
-      tg.textContent = collapsed ? "展开全文" : "收起";
+      tg.textContent = collapsed ? I18N.t("chat.showFullText") : I18N.t("chat.collapse");
     });
     bubble.appendChild(textDiv);
     bubble.appendChild(tg);
@@ -743,22 +743,22 @@ function buildMessageEl(m, opts = {}) {
   time.textContent = fmtTime(m.created_at);
   const actions = document.createElement("span");
   actions.className = "msg-actions";
-  const btns = [["彩签", (e) => openCatPop(m.id, e.currentTarget)], ["收藏", () => toggleMark(m.id, "favorite")], ["置顶", () => toggleMark(m.id, "pin")]];
+  const btns = [[I18N.t("tag.tag"), (e) => openCatPop(m.id, e.currentTarget)], [I18N.t("tag.favorite"), () => toggleMark(m.id, "favorite")], [I18N.t("tag.pin"), () => toggleMark(m.id, "pin")]];
   // 图片组的正文是清单 JSON，引用/问AI 对它无意义，不给这两个入口
-  if (!opts.ai && m.kind !== "imagegroup") btns.push(["引用", () => setReply(m)], ["问AI", () => askAiAbout(m)]);
-  if (opts.ai && m.sender === "ai") btns.push(["复制", () => copyText(m.body)], ["重新生成", () => regenerateAi()]);
+  if (!opts.ai && m.kind !== "imagegroup") btns.push([I18N.t("chat.quote"), () => setReply(m)], [I18N.t("ai.askAi"), () => askAiAbout(m)]);
+  if (opts.ai && m.sender === "ai") btns.push([I18N.t("common.copy"), () => copyText(m.body)], [I18N.t("ai.regenerate"), () => regenerateAi()]);
   // 聊天里的 @AI 回答同样给复制/重新生成（v2.6.1 ⑭：此前只有 AI 页有，
   // 聊天侧点了没反应/没入口）；重新生成走 chat_regenerate_ai 按原问题重答
-  if (!opts.ai && m.sender === "ai") btns.push(["复制", () => copyText(m.body)], ["重新生成", () => chatRegenerateAi(m)]);
+  if (!opts.ai && m.sender === "ai") btns.push([I18N.t("common.copy"), () => copyText(m.body)], [I18N.t("ai.regenerate"), () => chatRegenerateAi(m)]);
   // #10 AI 回复收起（v2.6.2）：长回复看过一遍可折成收缩条，状态按
   // 消息 id 持久化（localStorage，重启不丢），两处（AI 页/聊天）同效。
-  if (m.sender === "ai") btns.push([aiCollapsed(m.id) ? "展开" : "收起", (e) => toggleAiCollapse(m, bubble, e.currentTarget)]);
+  if (m.sender === "ai") btns.push([aiCollapsed(m.id) ? I18N.t("chat.expand") : I18N.t("chat.collapse"), (e) => toggleAiCollapse(m, bubble, e.currentTarget)]);
   for (const [label, fn] of btns) {
     const b = document.createElement("button");
     b.textContent = label;
-    if (label === "收藏") { b.classList.add("fav-btn"); paintFavBtn(b, state.favIds.has(m.id)); }
-    if (label === "置顶") { b.classList.add("pin-btn"); paintPinBtn(b, state.pinIds.has(m.id)); }
-    if (m.sender === "ai" && (label === "展开" || label === "收起")) b.classList.add("ai-collapse-btn");
+    if (label === I18N.t("tag.favorite")) { b.classList.add("fav-btn"); paintFavBtn(b, state.favIds.has(m.id)); }
+    if (label === I18N.t("tag.pin")) { b.classList.add("pin-btn"); paintPinBtn(b, state.pinIds.has(m.id)); }
+    if (m.sender === "ai" && (label === I18N.t("chat.expand") || label === I18N.t("chat.collapse"))) b.classList.add("ai-collapse-btn");
     b.addEventListener("click", fn);
     actions.appendChild(b);
   }
@@ -768,7 +768,7 @@ function buildMessageEl(m, opts = {}) {
   if (!opts.ai && m.sender === "ai") {
     const badge = document.createElement("div");
     badge.className = "ai-badge";
-    badge.textContent = "AI 回答";
+    badge.textContent = I18N.t("ai.aiAnswer");
     wrap.appendChild(badge);
   }
   // #8：文件/图组气泡与圆环并排成一行（环与气泡本体垂直居中、不含
@@ -800,11 +800,11 @@ function aiCollapsedSet() {
 }
 function aiCollapsed(mid) { return aiCollapsedSet().has(mid); }
 function applyAiCollapse(bubble, m) {
-  const first = (m.body || "").split("\n").map((l) => l.replace(/[#>*`\-]/g, "").trim()).find((l) => l) || "AI 回复";
+  const first = (m.body || "").split("\n").map((l) => l.replace(/[#>*`\-]/g, "").trim()).find((l) => l) || I18N.t("ai.aiReply");
   bubble.innerHTML = "";
   const bar = document.createElement("div");
   bar.className = "ai-collapsed-bar";
-  bar.innerHTML = `<span class="ai-collapsed-text">${esc(first.slice(0, 48))}</span><span class="ai-collapsed-hint">已收起 · 点击展开</span>`;
+  bar.innerHTML = `<span class="ai-collapsed-text">${esc(first.slice(0, 48))}</span><span class="ai-collapsed-hint">${I18N.t("chat.collapsedClickToExpand")}</span>`;
   bar.addEventListener("click", () => toggleAiCollapse(m, bubble, null));
   bubble.appendChild(bar);
 }
@@ -825,7 +825,7 @@ function toggleAiCollapse(m, bubble, _btn) {
   const row = bubble.closest(".msg-row");
   if (row) {
     row.querySelectorAll(".ai-collapse-btn").forEach((b) => {
-      b.textContent = collapsed ? "展开" : "收起";
+      b.textContent = collapsed ? I18N.t("chat.expand") : I18N.t("chat.collapse");
     });
   }
 }
@@ -841,9 +841,9 @@ function applyStatus(el, mid, status, mine) {
   // 存为 delivered，前端原样渲染会让接收方看到「已送达/已发送」，
   // 语义错误；接收侧与 failed/cancelled 同按 received（空白）处理
   const receiverBlank = mine === false && ["failed", "cancelled", "sent", "delivered"].includes(status);
-  el.textContent = asFail ? STATUS_CN.failed : (receiverBlank ? "" : (STATUS_CN[status] || ""));
+  el.textContent = asFail ? statusText("failed") : (receiverBlank ? "" : statusText(status));
   el.classList.toggle("failed", asFail);
-  el.title = asFail ? "发送失败，点击重试" : "";
+  el.title = asFail ? I18N.t("file.failedToSendClickToRetry") : "";
   el.onclick = asFail ? async () => {
     try {
       const rowEl = document.querySelector(`[data-mid="${mid}"]`);
@@ -852,7 +852,7 @@ function applyStatus(el, mid, status, mine) {
         rowEl.remove();
         state.renderedChat.delete(mid);
       }
-    } catch (err) { showToast("重试失败：" + err); }
+    } catch (err) { showToast(I18N.t("common.retryFailed") + err); }
   } : null;
 }
 
@@ -873,10 +873,10 @@ function msgSummary(m, max = 60) {
       const arr = Array.isArray(g) ? g : (g && g.items);
       n = arr ? arr.length : 0;
     } catch (_) { n = 0; }
-    return n > 0 ? `图片组 · 共 ${n} 张` : "图片组";
+    return n > 0 ? I18N.t("file.imageGroupImages2", { n: n }) : I18N.t("file.imageGroup");
   }
   if (m.kind === "file") {
-    return isImageExt(fileExt(m.body || "")) ? `图片 · ${m.body}` : `文件 · ${m.body}`;
+    return isImageExt(fileExt(m.body || "")) ? I18N.t("file.image2", { body: m.body }) : I18N.t("file.file2", { body: m.body });
   }
   const t = (m.body || "").replace(/\s+/g, " ").trim();
   return t.length > max ? t.slice(0, max) + "…" : t;
@@ -889,10 +889,10 @@ async function fillQuote(el, m) {
       orig = await invoke("get_message", { messageId: m.reply_to });
       if (orig) quoteCache.set(m.reply_to, orig);
     }
-    if (!orig) { el.textContent = "原消息已删除"; return; }
-    const who = orig.sender === "me" ? "我" : orig.sender === "ai" ? "AI" : "对方";
+    if (!orig) { el.textContent = I18N.t("chat.theOriginalMessageWasDeleted"); return; }
+    const who = orig.sender === "me" ? I18N.t("common.me") : orig.sender === "ai" ? "AI" : I18N.t("conn.peer");
     el.textContent = `${who}：${msgSummary(orig, 80)}`;
-  } catch (_) { el.textContent = "引用消息"; }
+  } catch (_) { el.textContent = I18N.t("chat.quotedMessage"); }
 }
 
 /** 「回到底部」与「回到回复」互斥（v2.5.1）：待返回状态（quoteFrom）存在时
@@ -921,10 +921,13 @@ function jumpToQuoted(m) {
 
 // 彩签分类：颜色即分类，序号 0–8 与存储层 categories.color 对应
 const CAT_COLORS = ["#6B7280", "#E11D48", "#EA580C", "#CA8A04", "#059669", "#0891B2", "#2563EB", "#7C3AED", "#DB2777"];
-const CAT_DEFAULT_NAMES = ["灰色", "红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "粉色"];
+// 彩签默认分类名（QA 323：改函数，现取翻译；用户自定义名是用户数据，不翻译）。
+function catDefaultName(color) {
+  return [I18N.t("common.gray"), I18N.t("common.red"), I18N.t("common.orange"), I18N.t("common.yellow"), I18N.t("common.green"), I18N.t("common.cyan"), I18N.t("common.blue"), I18N.t("common.purple"), I18N.t("common.pink")].map((n) => I18N.t(n))[color] || I18N.t("tag.category");
+}
 function catName(color) {
   const c = state.categories.find((x) => x.color === color);
-  return c ? c.name : CAT_DEFAULT_NAMES[color] || "分类";
+  return c ? c.name : catDefaultName(color);
 }
 async function loadCategories() {
   try { state.categories = await invoke("list_categories"); } catch (_) { state.categories = []; }
@@ -945,8 +948,8 @@ async function refreshMessageCategory(mid, span) {
     chip.style.borderColor = hex;
     chip.style.color = hex;
     chip.title = mc.note
-      ? `备注：${mc.note}（点击修改分类，右键给分类改名）`
-      : `分类：${catName(mc.color)}（点击修改，右键改名）`;
+      ? I18N.t("tag.noteClickToChangeTheCategoryRightClickToRenameTheCategory", { note: mc.note })
+      : I18N.t("tag.categoryClickToEditRightClickToRename", { v: catName(mc.color) });
     chip.addEventListener("click", (e) => openCatPop(mid, e.currentTarget));
     chip.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openRenamePop(mc.color, e.currentTarget); });
     span.appendChild(chip);
@@ -1131,18 +1134,18 @@ function syncOfflineUI() {
  * 设备=绿点并写明「当前连接：X」，不假装本会话可发。 */
 function syncPeerHead() {
   // #2：没有打开任何会话时不摆名为「未连接」的假会话标题
-  $("peer-name").textContent = state.peerConvTitle || "暂无会话";
+  $("peer-name").textContent = state.peerConvTitle || I18N.t("chat.noConversationsYet");
   const dot = $("peer-dot");
   const txt = $("peer-state-text");
   if (!state.connected) {
     dot.className = "status-dot";
-    txt.textContent = "未连接";
+    txt.textContent = I18N.t("conn.notConnected");
   } else if (state.connectedConvId && state.peerConvId && state.connectedConvId !== state.peerConvId) {
     dot.className = "status-dot on";
-    txt.textContent = `当前连接：${state.peerName || "其他设备"}`;
+    txt.textContent = I18N.t("conn.connectedTo2", { v: state.peerName || I18N.t("conn.otherDevice") });
   } else {
     dot.className = "status-dot on";
-    txt.textContent = "已连接";
+    txt.textContent = I18N.t("conn.connected");
   }
   $("nav-conn-dot").classList.toggle("on", !!state.connected);
   // 连接状态变化时顺手刷新开发者区的协商 MTU 展示（QA 266）
@@ -1317,7 +1320,7 @@ function applyAside(immediate = false) {
     if (!immediate) fb.classList.toggle("aside-open", want);
     fb.querySelector(".float-ico-open").classList.toggle("hidden", !collapsed);
     fb.querySelector(".float-ico-close").classList.toggle("hidden", collapsed);
-    fb.title = collapsed ? "展开会话列表" : "收起会话列表";
+    fb.title = collapsed ? I18N.t("chat.expandConversationList") : I18N.t("chat.collapseConversationList");
   }
 }
 $("btn-aside-float").addEventListener("click", () => {
@@ -1358,7 +1361,7 @@ async function loadConversations() {
     try {
       const item = document.createElement("div");
       item.className = "list-item conv-item";
-      item.innerHTML = `<span class="li-main"><span class="li-title"><span>${esc(c.title || "")}</span></span><span class="li-sub">设备会话</span></span>`;
+      item.innerHTML = `<span class="li-main"><span class="li-title"><span>${esc(c.title || "")}</span></span><span class="li-sub">${I18N.t("chat.deviceConversations")}</span></span>`;
       // ㉛ 点开会话即加载本地历史（与连接状态无关）；点已打开的会话
       // 不重载——浏览位置保持不重置
       item.addEventListener("click", () => {
@@ -1518,7 +1521,7 @@ window.addEventListener("resize", () => layoutDateRail());
 /** 置顶钮的已置顶态绘制（与收藏同口径：文案 + 强调色，CSS .marked）。 */
 function paintPinBtn(b, on) {
   b.classList.toggle("marked", !!on);
-  b.textContent = on ? "已置顶" : "置顶";
+  b.textContent = on ? I18N.t("tag.pinned") : I18N.t("tag.pin");
 }
 
 /** 同步全部置顶 id 集（按钮态/菜单文案据此画，不按会话过滤）。 */
@@ -1561,8 +1564,8 @@ function renderPinBar(pins, convId, bar) {
   bar.classList.remove("hidden");
   // 1 条：保持现行文案与点击直跳；≥2 条：文案提示可多选，点击先弹列表
   bar.innerHTML = mine.length === 1
-    ? `${iconUse("i-pin", "ico ico-14")}<span>置顶：${esc(msgSummary(mine[0], 40))}</span>`
-    : `${iconUse("i-pin", "ico ico-14")}<span>置顶消息 · 共 ${mine.length} 条（点击选择）</span>`;
+    ? `${iconUse("i-pin", "ico ico-14")}<span>${I18N.t("tag.pinned2", { v: esc(msgSummary(mine[0], 40)) })}</span>`
+    : `${iconUse("i-pin", "ico ico-14")}<span>${I18N.t("tag.pinnedMessages", { length: mine.length })} ${I18N.t("common.itemsClickToSelect")}</span>`;
   bar.onclick = () => {
     state.pins = mine;
     if (mine.length === 1) locateMessage(mine[0].conversation_id, mine[0].id);
@@ -1612,10 +1615,10 @@ function openUnpinMenu(m, x, y) {
   const menu = $("file-menu");
   menu.innerHTML = "";
   const b = document.createElement("button");
-  b.textContent = "取消置顶";
+  b.textContent = I18N.t("tag.unpin");
   b.addEventListener("click", async () => {
     menu.classList.add("hidden");
-    const ok = await showConfirm("取消置顶这条消息？", "取消置顶");
+    const ok = await showConfirm(I18N.t("tag.unpinThisMessage"), I18N.t("tag.unpin"));
     if (!ok) return;
     await toggleMark(m.id, "pin");
     // 列表开着时按最新置顶集重渲染（refreshPinBar 已在无置顶时关列表）
@@ -1637,7 +1640,7 @@ function openPinList() {
   list.innerHTML = "";
   const head = document.createElement("div");
   head.className = "rl-head";
-  head.innerHTML = `<b>置顶消息 · 共 ${state.pins.length} 条</b>`;
+  head.innerHTML = `<b>${I18N.t("tag.pinnedMessages", { length: state.pins.length })} ${I18N.t("common.items")}</b>`;
   list.appendChild(head);
   for (const m of state.pins) {
     const item = document.createElement("div");
@@ -1674,7 +1677,7 @@ function setReply(m) {
   state.replyTo = m.id;
   const bar = $("reply-bar");
   bar.classList.remove("hidden");
-  bar.innerHTML = `<span>引用：${esc(msgSummary(m, 50))}</span><button class="btn small-btn" id="reply-cancel">取消</button>`;
+  bar.innerHTML = `<span>${I18N.t("chat.quote2", { v: esc(msgSummary(m, 50)) })}</span><button class="btn small-btn" id="reply-cancel">${I18N.t("common.cancel")}</button>`;
   $("reply-cancel").addEventListener("click", () => {
     state.replyTo = null;
     bar.classList.add("hidden");
@@ -1699,16 +1702,16 @@ function detectDocument(text) {
   const fence = t.match(/^```([a-zA-Z0-9+#-]*)\s*\n/);
   if (fence) {
     const ext = FENCE_EXT[(fence[1] || "txt").toLowerCase()] || "txt";
-    return { name: "代码片段." + ext, kind: "code" };
+    return { name: I18N.t("common.codeSnippet") + ext, kind: "code" };
   }
   if (window.Classify) {
     const r = Classify.classifyText(text);
-    if (r.confident) return { name: "代码片段." + r.ext, kind: "code" };
+    if (r.confident) return { name: I18N.t("common.codeSnippet") + r.ext, kind: "code" };
   } else if (!window.__classifyWarned) {
     window.__classifyWarned = 1;
     console.warn("classify.js 未加载，语言识别降级为长文.txt");
   }
-  if (t.length > 1000) return { name: "长文.txt", kind: "long" };
+  if (t.length > 1000) return { name: I18N.t("common.longTextTxt"), kind: "long" };
   return null;
 }
 
@@ -1723,8 +1726,8 @@ function updateDocBarNow() {
   docSuggestion = docDismissed ? null : detectDocument($("input").value);
   if (docSuggestion) {
     $("doc-bar-text").textContent = docSuggestion.kind === "code"
-      ? `检测到代码，将作为文件发送：${docSuggestion.name}`
-      : `内容较长，将作为文档发送：${docSuggestion.name}`;
+      ? I18N.t("file.codeDetectedItWillBeSentAsAFile", { name: docSuggestion.name })
+      : I18N.t("file.contentIsLongItWillBeSentAsADocument", { name: docSuggestion.name });
     $("doc-bar").classList.remove("hidden");
   } else {
     $("doc-bar").classList.add("hidden");
@@ -1759,7 +1762,7 @@ function renderAttachBar() {
     const x = document.createElement("button");
     x.className = "attach-x";
     x.textContent = "×";
-    x.title = "移除";
+    x.title = I18N.t("common.remove");
     x.addEventListener("click", () => {
       state.pendingFiles = state.pendingFiles.filter((q) => q.path !== f.path);
       renderAttachBar();
@@ -1777,12 +1780,12 @@ function renderAttachBar() {
     if (grow.classList.contains("hidden") && !state.attachGroupTouched) {
       $("attach-group-toggle").checked = true;
     }
-    $("attach-group-label").textContent = `把 ${nImg} 张图片合并为一组发送`;
+    $("attach-group-label").textContent = I18N.t("file.sendImagesAsOneGroup", { nImg: nImg });
     grow.classList.remove("hidden");
   } else {
     grow.classList.add("hidden");
   }
-  $("attach-count").textContent = state.pendingFiles.length ? `待发送 ${state.pendingFiles.length} 个文件` : "";
+  $("attach-count").textContent = state.pendingFiles.length ? I18N.t("file.filesQueuedToSend", { length: state.pendingFiles.length }) : "";
   bar.classList.toggle("hidden", state.pendingFiles.length === 0);
 }
 $("attach-group-toggle").addEventListener("change", () => { state.attachGroupTouched = true; });
@@ -1803,7 +1806,7 @@ async function stageFilePaths(paths) {
       added++;
     } catch (err) {
       const base = String(path).split(/[\\/]/).pop() || path;
-      showToast(`无法添加「${base}」：${err}`);
+      showToast(I18N.t("common.couldNotAdd", { base: base, err: humanizeWsaError(err) }));
     }
   }
   if (added) renderAttachBar();
@@ -1821,9 +1824,9 @@ async function stagePastedImageFile(file) {
     }
     const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
     const path = await invoke("stage_pasted_image", { dataBase64: btoa(bin), ext });
-    state.pendingFiles.push({ path, name: `粘贴的图片.${ext}`, size: file.size });
+    state.pendingFiles.push({ path, name: I18N.t("file.pastedImage", { ext: ext }), size: file.size });
     renderAttachBar();
-  } catch (err) { showToast("粘贴图片失败：" + err); }
+  } catch (err) { showToast(I18N.t("file.failedToPasteImage") + err); }
 }
 
 // 粘贴分流（定版规则，2026-11-18 + 2026-11-20 合并）：
@@ -1859,15 +1862,15 @@ const PASTE_FILE_THRESHOLD = 100000;
  * 发送那一刻，按草稿总量整体判定，分批输入的内容合并成一份）。 */
 async function stageHugeTextAsFile(text) {
   const det = detectDocument(text.slice(0, 20000));
-  const name = det ? det.name : "长文.txt";
+  const name = det ? det.name : I18N.t("common.longTextTxt");
   try {
     const path = await invoke("stage_text_document", { name, content: text });
     const added = await stageFilePaths([path]);
-    if (!added) throw new Error("文件入队失败");
-    showToast(`内容过大（${text.length.toLocaleString()} 字），已整体转成文件「${name}」发送`);
+    if (!added) throw new Error(I18N.t("file.failedToQueueTheFile"));
+    showToast(I18N.t("file.contentIsTooLongCharactersAndHasBeenConvertedToTheFileForSending", { v: text.length.toLocaleString(), name: name }));
     return true;
   } catch (err) {
-    showToast("内容过大，转文件失败：" + err);
+    showToast(I18N.t("file.contentIsTooLongFailedToConvertToAFile") + err);
     return false;
   }
 }
@@ -1911,7 +1914,7 @@ $("input").addEventListener("paste", async (e) => {
     if (staged && staged.path) {
       state.pendingFiles.push({
         path: staged.path,
-        name: staged.path.split(/[\\/]/).pop() || "粘贴的图片.png",
+        name: staged.path.split(/[\\/]/).pop() || I18N.t("file.pastedImagePng"),
         size: staged.size,
       });
       renderAttachBar();
@@ -1919,7 +1922,7 @@ $("input").addEventListener("paste", async (e) => {
     }
   } catch (_) { /* 回落失败不单独报错，与下方统一提示合并 */ }
   if (fileItems.length || (cd.files && cd.files.length)) {
-    showToast(paths === null ? "此系统暂未支持粘贴文件，请用附件按钮选择" : "未能读取粘贴的文件，已忽略");
+    showToast(paths === null ? I18N.t("file.pastingFilesIsNotSupportedOnThisSystemYetUseTheAttachmentButton") : I18N.t("file.couldNotReadThePastedFileItWasIgnored"));
   }
 });
 
@@ -1952,7 +1955,7 @@ async function sendCurrent() {
     const queue = state.pendingFiles;
     if (!state.connected) {
       // 未连接时保留队列（连上后点发送即可），只提示不清空
-      showToast("尚未连接设备，文件未发送");
+      showToast(I18N.t("conn.noDeviceConnectedTheFileWasNotSent"));
     } else {
       // 图片组（v2.6.0 定版）：队列里图片超过 3 张且合并开关开着时，
       // 图片子集整体走一组发送（保持相对顺序，在第一张图片的位置
@@ -1972,7 +1975,7 @@ async function sendCurrent() {
         try {
           const fails = await invoke("send_files_batch", { paths });
           for (const msg of fails || []) showToast(msg);
-        } catch (e) { showToast(`文件发送失败：${e}`); }
+        } catch (e) { showToast(I18N.t("file.failedToSendTheFile", { e: humanizeWsaError(e) })); }
       };
       for (const f of queue) {
         if (groupOn && isImageExt(fileExt(f.name))) {
@@ -1981,7 +1984,7 @@ async function sendCurrent() {
           await flushBatch();
           const paths = queue.filter((q) => isImageExt(fileExt(q.name))).map((q) => q.path);
           try { await invoke("send_image_group", { paths }); }
-          catch (e) { showToast(`图片组发送失败：${e}`); }
+          catch (e) { showToast(I18N.t("file.failedToSendTheImageGroup", { e: humanizeWsaError(e) })); }
           continue;
         }
         batch.push(f.path);
@@ -1998,7 +2001,7 @@ async function sendCurrent() {
   // @AI 路由：这条消息是问 AI 的，不发给对方；问答经事件回推落到当前聊天里
   if (pendingAiRoute && text) {
     if (!(await aiReadyOrRemind())) return;
-    if (chatAiBusy) { showToast("AI 正在回答上一个问题，请稍候"); return; }
+    if (chatAiBusy) { showToast(I18N.t("ai.aiIsStillAnsweringThePreviousQuestionPleaseWait")); return; }
     const src = pendingAiRoute;
     pendingAiRoute = null;
     $("ai-route-bar").classList.add("hidden");
@@ -2013,7 +2016,7 @@ async function sendCurrent() {
     try {
       await invoke("chat_ask_ai", { conversationId: state.peerConvId, source: src, text, thinking: currentThinking() });
     } catch (e) {
-      showToast("问AI 失败：" + e);
+      showToast(I18N.t("ai.failedToAskAi2") + e);
     } finally { waitRow.remove(); delete state.aiWaitRows["messages"]; chatAiBusy = false; }
     return;
   }
@@ -2037,7 +2040,7 @@ async function sendCurrent() {
       appendMessage($("messages"), m, state.renderedChat, {});
     }
   } catch (e) {
-    showToast("发送失败：" + e);
+    showToast(I18N.t("file.failedToSend2") + e);
   }
 }
 
@@ -2073,9 +2076,9 @@ $("btn-file").addEventListener("click", async () => {
     const paths = Array.isArray(picked) ? picked : [picked];
     const added = await stageFilePaths(paths);
     // 选了却一个都没新增必须明示原因，不许静默（多半是已在队列里）
-    if (paths.length && added === 0) showToast("所选文件已在待发队列中");
+    if (paths.length && added === 0) showToast(I18N.t("file.theSelectedFileIsAlreadyInTheSendQueue"));
     $("input").focus();
-  } catch (e) { showToast("选择文件失败：" + e); }
+  } catch (e) { showToast(I18N.t("file.failedToSelectAFile") + e); }
   finally { state.pickingFiles = false; }
 });
 
@@ -2134,7 +2137,7 @@ async function switchTransport(t) {
     } catch (e) {
       scanning = false;
       setScanningUI();
-      $("connect-error").textContent = String(e);
+      $("connect-error").textContent = humanizeWsaError(e);
     }
   }
 }
@@ -2144,7 +2147,7 @@ $("seg-simpleble").addEventListener("click", () => switchTransport("simpleble"))
 
 /** 传输的中文名（设备行副行、已连接卡、上次连接卡共用）。 */
 function transportName(t) {
-  return t === "classic" ? "经典蓝牙" : t === "simpleble" ? "SimpleBLE" : t === "lan" ? "局域网" : "BLE";
+  return t === "classic" ? I18N.t("conn.classicBluetooth") : t === "simpleble" ? "SimpleBLE" : t === "lan" ? I18N.t("common.lan") : "BLE";
 }
 
 let lastBtState = null;
@@ -2155,39 +2158,39 @@ function updateCapsule() {
   const txt = $("capsule-text");
   if (state.connected) {
     dot.className = "status-dot on";
-    txt.textContent = `已连接 ${state.peerName || ""}`.trim();
+    txt.textContent = I18N.t("conn.connectedTo", { v: state.peerName || "" }).trim();
     return;
   }
   if (scanning) {
     dot.className = "status-dot on";
-    txt.textContent = "扫描中…";
+    txt.textContent = I18N.t("conn.scanning");
     return;
   }
   const s = lastBtState;
   if (!s) {
     dot.className = "status-dot";
-    txt.textContent = "正在检测蓝牙…";
+    txt.textContent = I18N.t("conn.detectingBluetooth");
     return;
   }
   const t = effectiveTransport();
   if (t === "classic") {
-    if (s.classic_serving) { dot.className = "status-dot on"; txt.textContent = "经典蓝牙已开启 · 服务运行中"; }
-    else if (!s.classic_available) { dot.className = "status-dot off"; txt.textContent = "经典蓝牙不可用"; }
-    else if (String(s.classic_message).includes("服务启动失败") || String(s.classic_message).includes("服务未能启动")) { dot.className = "status-dot warn"; txt.textContent = "经典蓝牙服务启动失败"; }
-    else { dot.className = "status-dot warn"; txt.textContent = "经典蓝牙已开启 · 服务未启动"; }
+    if (s.classic_serving) { dot.className = "status-dot on"; txt.textContent = I18N.t("conn.classicBluetoothOnServiceRunning"); }
+    else if (!s.classic_available) { dot.className = "status-dot off"; txt.textContent = I18N.t("conn.classicBluetoothUnavailable"); }
+    else if (String(s.classic_message).includes("服务启动失败") || String(s.classic_message).includes("服务未能启动")) { dot.className = "status-dot warn"; txt.textContent = I18N.t("conn.failedToStartTheClassicBluetoothService"); }
+    else { dot.className = "status-dot warn"; txt.textContent = I18N.t("conn.classicBluetoothOnServiceNotStarted"); }
   } else if (t === "simpleble") {
-    if (s.simpleble_serving) { dot.className = "status-dot on"; txt.textContent = "SimpleBLE 已开启 · 服务运行中"; }
-    else if (!s.simpleble_compiled) { dot.className = "status-dot warn"; txt.textContent = "SimpleBLE 未编译 · 已回落经典蓝牙"; }
-    else if (String(s.simpleble_message).includes("启动失败")) { dot.className = "status-dot warn"; txt.textContent = "SimpleBLE 启动失败 · 已回落经典蓝牙"; }
-    else if (!s.simpleble_available) { dot.className = "status-dot off"; txt.textContent = "未检测到蓝牙"; }
-    else { dot.className = "status-dot warn"; txt.textContent = "SimpleBLE 已开启 · 广播未启动"; }
+    if (s.simpleble_serving) { dot.className = "status-dot on"; txt.textContent = I18N.t("common.simplebleOnServiceRunning"); }
+    else if (!s.simpleble_compiled) { dot.className = "status-dot warn"; txt.textContent = I18N.t("conn.simplebleNotCompiledInFellBackToClassicBluetooth"); }
+    else if (String(s.simpleble_message).includes("启动失败")) { dot.className = "status-dot warn"; txt.textContent = I18N.t("conn.simplebleFailedToStartFellBackToClassicBluetooth"); }
+    else if (!s.simpleble_available) { dot.className = "status-dot off"; txt.textContent = I18N.t("conn.noBluetoothDetected"); }
+    else { dot.className = "status-dot warn"; txt.textContent = I18N.t("common.simplebleOnBroadcastingNotStarted"); }
   } else {
-    if (s.advertising) { dot.className = "status-dot on"; txt.textContent = "蓝牙已开启 · 可被发现"; }
+    if (s.advertising) { dot.className = "status-dot on"; txt.textContent = I18N.t("conn.bluetoothOnDiscoverable"); }
     // QA 270：门控未启动且适配器本身正常（经典可用）时如实说未启动；
     // 适配器真不在时仍报「未检测到蓝牙」，不许让门控文案盖掉真故障
-    else if (!s.available && s.ble_deferred && s.classic_available) { dot.className = "status-dot"; txt.textContent = "BLE 未启动（普通模式）"; }
-    else if (!s.available) { dot.className = "status-dot off"; txt.textContent = "未检测到蓝牙"; }
-    else { dot.className = "status-dot warn"; txt.textContent = "蓝牙已开启 · 广播未启动"; }
+    else if (!s.available && s.ble_deferred && s.classic_available) { dot.className = "status-dot"; txt.textContent = I18N.t("common.bleNotStartedNormalMode"); }
+    else if (!s.available) { dot.className = "status-dot off"; txt.textContent = I18N.t("conn.noBluetoothDetected"); }
+    else { dot.className = "status-dot warn"; txt.textContent = I18N.t("conn.bluetoothOnBroadcastingNotStarted"); }
   }
 }
 
@@ -2199,9 +2202,9 @@ function renderStatusCard(s) {
     `<div class="status-line${warn ? " warn" : ""}"><span class="status-dot ${dot}"></span><span>${esc(text)}</span></div>${note ? `<p class="status-note">${esc(note)}</p>` : ""}`;
   // 经典蓝牙行
   if (s.classic_serving && String(s.classic_message).includes("可被附近设备发现")) {
-    lines.push(line("on", "经典蓝牙：已开启，服务运行中"));
+    lines.push(line("on", I18N.t("conn.classicBluetoothOnServiceRunning2")));
   } else if (s.classic_serving) {
-    lines.push(line("warn", "经典蓝牙：服务已启动，但 SDP 注册失败，对方可能找不到本机", true));
+    lines.push(line("warn", I18N.t("conn.classicBluetoothServiceStartedButSdpRegistrationFailedTheOther"), true));
   } else if (String(s.classic_message).includes("服务启动失败") || String(s.classic_message).includes("服务未能启动")) {
     // 服务启动失败的人话说明：端口占用（WSA 10048）是最常见的一种，给出可操作解释。
     // v2.3.1 后端对 10048 已直接给出人话整句（「经典蓝牙服务未能启动：端口被其他程序占用…」），
@@ -2210,35 +2213,35 @@ function renderStatusCard(s) {
     const note = raw.includes("端口被其他程序占用")
       ? raw.slice(raw.indexOf("端口被其他程序占用"))
       : raw.includes("10048")
-        ? "端口被其他程序占用（多半是另一个 BlueLink 或老版本正在运行），关掉它再重启本应用；你主动连接别人不受影响"
+        ? I18N.t("update.thePortIsInUseByAnotherProgramMostLikelyAnotherBluelinkOrAnOlder")
         : raw.replace(/^经典蓝牙已开启，但服务启动失败：?/, "").replace(/^经典蓝牙服务未能启动：?/, "");
-    lines.push(line("warn", "经典蓝牙：服务启动失败", true, note));
+    lines.push(line("warn", I18N.t("conn.classicBluetoothFailedToStartTheService"), true, note));
   } else if (!s.classic_available) {
     // 后端文案本身已带「经典蓝牙」前缀时（如「经典蓝牙仅支持 Windows」）不重复加前缀
-    lines.push(line("off", String(s.classic_message).startsWith("经典蓝牙") ? s.classic_message : `经典蓝牙：${s.classic_message}`));
+    lines.push(line("off", String(s.classic_message).startsWith("经典蓝牙") ? s.classic_message : I18N.t("conn.classicBluetooth2", { classic_message: s.classic_message })));
   } else {
-    lines.push(line("warn", "经典蓝牙：已开启，但服务未启动", true));
+    lines.push(line("warn", I18N.t("conn.classicBluetoothOnButTheServiceIsNotStarted"), true));
   }
   // BLE 行
   if (s.advertising) {
-    lines.push(line("on", "BLE：已开启"));
+    lines.push(line("on", I18N.t("common.bleOn")));
   } else if (s.ble_deferred) {
     // QA 270：普通模式门控未启动是故意而非故障——灰点 + 如实文案，
     // 不许显示成「未检测到适配器」
-    lines.push(line("", "BLE：未启动（普通模式）", false, "开启开发者模式并重启应用后可用"));
+    lines.push(line("", I18N.t("common.bleNotStartedNormalMode2"), false, I18N.t("common.availableAfterEnablingDeveloperModeAndRestartingTheApp")));
   } else if (!s.available) {
-    lines.push(line("off", "BLE：未检测到蓝牙适配器或蓝牙未开启"));
+    lines.push(line("off", I18N.t("conn.bleNoBluetoothAdapterDetectedOrBluetoothIsOff")));
   } else {
     lines.push(line("warn", `BLE：${String(s.message).replace(/^蓝牙/, "")}`, true));
   }
   // SimpleBLE 行（仅开发者模式）
   if (state.devMode) {
-    if (s.simpleble_serving) lines.push(line("on", "SimpleBLE：已开启"));
-    else if (!s.simpleble_compiled) lines.push(line("warn", "SimpleBLE：未编译进本版本，已回落经典蓝牙", true));
-    else if (String(s.simpleble_message).includes("启动失败")) lines.push(line("warn", "SimpleBLE：启动失败，已回落经典蓝牙", true, s.simpleble_message));
-    else if (s.ble_deferred) lines.push(line("warn", "SimpleBLE：未启动（普通模式）", true, s.simpleble_message));
-    else if (!s.simpleble_available) lines.push(line("off", "SimpleBLE：未检测到蓝牙适配器或蓝牙未开启"));
-    else lines.push(line("warn", "SimpleBLE：广播未启动", true, s.simpleble_message));
+    if (s.simpleble_serving) lines.push(line("on", I18N.t("common.simplebleOn")));
+    else if (!s.simpleble_compiled) lines.push(line("warn", I18N.t("update.simplebleNotCompiledIntoThisBuildFellBackToClassicBluetooth"), true));
+    else if (String(s.simpleble_message).includes("启动失败")) lines.push(line("warn", I18N.t("conn.simplebleFailedToStartFellBackToClassicBluetooth2"), true, s.simpleble_message));
+    else if (s.ble_deferred) lines.push(line("warn", I18N.t("common.simplebleNotStartedNormalMode"), true, s.simpleble_message));
+    else if (!s.simpleble_available) lines.push(line("off", I18N.t("conn.simplebleNoBluetoothAdapterDetectedOrBluetoothIsOff")));
+    else lines.push(line("warn", I18N.t("common.simplebleBroadcastingNotStarted"), true, s.simpleble_message));
   }
   $("status-lines").innerHTML = lines.join("");
 }
@@ -2257,8 +2260,8 @@ async function refreshBtState() {
     $("btn-scan").disabled = (t === "classic" && !s.classic_available) || (t === "ble" && !s.available);
     if (t === "ble" && !s.available) {
       $("bt-empty").textContent = s.ble_deferred
-        ? "BLE 未启动（普通模式）：开启开发者模式并重启应用后可用。"
-        : "未检测到可用的蓝牙：请确认设备有蓝牙并已在系统中开启。";
+        ? I18N.t("common.bleNotStartedNormalModeEnableDeveloperModeAndRestartTheAppToUse")
+        : I18N.t("conn.noUsableBluetoothDetectedMakeSureThisDeviceHasBluetoothAndItIs");
     }
   } catch (_) { btStateLoaded = true; }
 }
@@ -2269,7 +2272,7 @@ let lastDevices = []; // 最近一次 bt_devices 快照（选中行重渲染、�
 
 /** 扫描按钮与胶囊随 scanning 状态同步（全页统一入口，别再各处改按钮文案）。 */
 function setScanningUI() {
-  $("btn-scan").textContent = scanning ? "停止" : "扫描";
+  $("btn-scan").textContent = scanning ? I18N.t("common.stop") : I18N.t("conn.scan");
   updateCapsule();
   updateDevicePanelState();
 }
@@ -2285,14 +2288,14 @@ function updateDevicePanelState() {
   }
   if (scanning) {
     emptyState.classList.add("hidden");
-    hint.textContent = "正在扫描附近的设备…";
+    hint.textContent = I18N.t("conn.scanningForNearbyDevices");
   } else if (hasScanned) {
     emptyState.classList.remove("hidden");
     hint.textContent = "";
   } else {
     emptyState.classList.add("hidden");
     if (!lastBtState || effectiveTransport() !== "ble" || lastBtState.available) {
-      hint.textContent = "点「扫描」查找附近打开了 BlueLink 的设备。";
+      hint.textContent = I18N.t("conn.tapScanToFindNearbyDevicesRunningBluelink");
     }
   }
 }
@@ -2312,7 +2315,7 @@ async function toggleScan() {
       hasScanned = true;
       setScanningUI();
     }
-  } catch (e) { $("connect-error").textContent = String(e); }
+  } catch (e) { $("connect-error").textContent = humanizeWsaError(e); }
 }
 $("btn-scan").addEventListener("click", toggleScan);
 $("btn-rescan").addEventListener("click", toggleScan);
@@ -2322,7 +2325,7 @@ function sigBars(rssi) {
   const n = rssi >= -55 ? 4 : rssi >= -65 ? 3 : rssi >= -75 ? 2 : rssi >= -85 ? 1 : 0;
   let bars = "";
   for (let i = 1; i <= 4; i++) bars += `<i class="${i <= n ? "on" : ""}"></i>`;
-  return `<span class="sig" title="信号 ${rssi} dBm">${bars}</span>`;
+  return `<span class="sig" title="${I18N.t("common.signal", { rssi: rssi })} dBm">${bars}</span>`;
 }
 
 /** 渲染扫描到的设备列表（bt_devices 事件推送快照）。
@@ -2349,14 +2352,14 @@ function renderBtDevices(devices) {
       state.btDevice = hit.id;
       state.btDeviceName = hit.name;
       state.connectTransport = p.transport;
-      $("last-peer-status").textContent = `已找到「${hit.name}」，正在连接…`;
+      $("last-peer-status").textContent = I18N.t("conn.foundConnecting", { name: hit.name });
       state.linkState = "connecting";
       syncOfflineUI();
       invoke("bt_connect", { deviceId: hit.id, code: p.code, transport: p.transport, name: hit.name || "", rssi: hit.rssi ?? null })
         .then(() => saveLastPeer({ transport: p.transport, deviceId: hit.id, code: p.code, name: hit.name }))
         .catch((e) => {
           if (!state.connected) { state.linkState = "off"; syncOfflineUI(); }
-          $("last-peer-status").textContent = ""; $("connect-error").textContent = String(e);
+          $("last-peer-status").textContent = ""; $("connect-error").textContent = humanizeWsaError(e);
         });
       if (scanning) { invoke("bt_stop_scan").catch(() => {}); scanning = false; setScanningUI(); }
     }
@@ -2370,7 +2373,7 @@ function renderBtDevices(devices) {
   lastRenderSig = sig;
   const list = $("bt-device-list");
   list.innerHTML = "";
-  $("device-count").textContent = `${devices.length} 台`;
+  $("device-count").textContent = I18N.t("common.devices", { length: devices.length });
   for (const d of devices) {
     const isConnectedPeer = state.connected && state.peerName && d.name === state.peerName;
     const isLastPeer = !isConnectedPeer && state.lastPeer
@@ -2379,14 +2382,14 @@ function renderBtDevices(devices) {
     row.className = "bt-device" + (state.btDevice === d.id ? " selected" : "");
     row.innerHTML = `<span class="bt-device-ico icon-tile">${iconUse("i-bt", "ico ico-20")}</span>
       <span class="bt-device-main"><span class="bt-device-name"><span class="nm">${esc(d.name)}</span>${
-        isConnectedPeer ? `<span class="peer-badge connected">已连接</span>`
-          : isLastPeer ? `<span class="peer-badge">上次连接</span>` : ""
+        isConnectedPeer ? `<span class="peer-badge connected">${I18N.t("conn.connected")}</span>`
+          : isLastPeer ? `<span class="peer-badge">${I18N.t("conn.lastConnected")}</span>` : ""
       }</span>
-      <span class="bt-device-sub">${transportName(effectiveTransport())}${d.paired ? " · 已配对" : ""}</span></span>
+      <span class="bt-device-sub">${transportName(effectiveTransport())}${d.paired ? I18N.t("conn.paired") : ""}</span></span>
       ${d.rssi != null ? sigBars(d.rssi) : ""}
       ${isConnectedPeer
-        ? `<button class="btn small-btn danger-outline">断开</button>`
-        : `<button class="btn small-btn primary">连接</button>`}`;
+        ? `<button class="btn small-btn danger-outline">${I18N.t("conn.disconnect")}</button>`
+        : `<button class="btn small-btn primary">${I18N.t("conn.connect")}</button>`}`;
     const btn = row.querySelector("button");
     if (isConnectedPeer) {
       btn.addEventListener("click", async () => { await invoke("disconnect"); });
@@ -2425,8 +2428,8 @@ function updateStepsCard(hasLastPeer) {
   $("steps-short").classList.toggle("hidden", !hasLastPeer);
   $("steps-guide").classList.toggle("hidden", hasLastPeer);
   $("steps-tip").textContent = hasLastPeer
-    ? "提示：对方连不上时，先确认两边蓝牙都已开启"
-    : "提示：不要把连接码发给陌生人";
+    ? I18N.t("conn.tipIfTheOtherSideCannotConnectFirstMakeSureBluetoothIsOnAtBoth")
+    : I18N.t("conn.tipNeverShareYourConnectionCodeWithStrangers");
 }
 
 async function loadLastPeer() {
@@ -2462,13 +2465,13 @@ $("last-peer-connect").addEventListener("click", async () => {
   $("connect-error").textContent = "";
   if (p.transport === "lan") {
     state.connectTransport = "lan";
-    $("last-peer-status").textContent = `正在连接「${p.name}」…`;
+    $("last-peer-status").textContent = I18N.t("conn.connectingTo", { name: p.name });
     try {
       const name = await invoke("connect_to", { addr: p.addr, code: p.code });
       saveLastPeer({ ...p, name: name || p.name });
     } catch (e) {
       $("last-peer-status").textContent = "";
-      $("connect-error").textContent = String(e);
+      $("connect-error").textContent = humanizeWsaError(e);
     }
   } else {
     // 按记录里的通道重连：经典记录走经典扫描（Inquiry 含已记住设备），
@@ -2477,13 +2480,13 @@ $("last-peer-connect").addEventListener("click", async () => {
     btTransport = t;
     syncTransportSeg();
     refreshBtState();
-    $("last-peer-status").textContent = `正在查找「${p.name}」，找到后自动连接…`;
+    $("last-peer-status").textContent = I18N.t("conn.lookingForItWillConnectAutomaticallyOnceFound", { name: p.name });
     pendingRemembered = { deviceId: p.deviceId, name: p.name || "", code: p.code, transport: t };
     clearTimeout(rememberedTimer);
     rememberedTimer = setTimeout(() => {
       if (pendingRemembered) {
         pendingRemembered = null;
-        $("last-peer-status").textContent = "未找到该设备，请确认对方已开机并打开 BlueLink 后再试。";
+        $("last-peer-status").textContent = I18N.t("conn.deviceNotFoundMakeSureTheOtherSideIsPoweredOnAndBluelinkIsOpen");
         if (scanning) { invoke("bt_stop_scan").catch(() => {}); scanning = false; setScanningUI(); }
       }
     }, 25000);
@@ -2496,7 +2499,7 @@ $("last-peer-connect").addEventListener("click", async () => {
       pendingRemembered = null;
       clearTimeout(rememberedTimer);
       $("last-peer-status").textContent = "";
-      $("connect-error").textContent = String(e);
+      $("connect-error").textContent = humanizeWsaError(e);
     }
   }
 });
@@ -2508,7 +2511,7 @@ function applyDevMode(on) {
   $("dev-card").classList.toggle("hidden", !on);
   if (!on) {
     $("dev-lan-section").classList.add("hidden");
-    $("lan-toggle-label").textContent = "进入 ›";
+    $("lan-toggle-label").textContent = I18N.t("common.enter");
   }
   const row = $("dev-mode-row");
   if (row) row.classList.toggle("hidden", !on);
@@ -2530,7 +2533,7 @@ function applyDevMode(on) {
 // 局域网测试入口行：点「进入」展开局域网连接区（定版原型开发者卡形态）
 $("btn-lan-toggle").addEventListener("click", () => {
   const nowHidden = $("dev-lan-section").classList.toggle("hidden");
-  $("lan-toggle-label").textContent = nowHidden ? "进入 ›" : "收起 ›";
+  $("lan-toggle-label").textContent = nowHidden ? I18N.t("common.enter") : I18N.t("chat.collapse2");
 });
 // 版本号手势（用户 2026-11-20 定版，覆盖先前分开规格）：统一一个点击计数
 // 处理——连点三下同时触发两件事：撒花彩蛋 + 开发者模式开关，二者合一；
@@ -2552,8 +2555,8 @@ $("set-version").addEventListener("click", async () => {
   try {
     await invoke("set_dev_mode", { on });
     applyDevMode(on);
-    showToast(on ? "开发者模式已开启" : "开发者模式已关闭");
-  } catch (e) { showToast("切换开发者模式失败：" + e); }
+    showToast(on ? I18N.t("common.developerModeOn") : I18N.t("common.developerModeOff"));
+  } catch (e) { showToast(I18N.t("common.failedToSwitchDeveloperMode") + e); }
 });
 
 /** 三击彩蛋：以版本号为中心喷一波彩带彩花（canvas 轻量实现），配色用彩签
@@ -2628,8 +2631,8 @@ $("btn-listen").addEventListener("click", async () => {
   $("connect-error").textContent = "";
   try {
     const addr = await invoke("start_listening", { port: 7800 });
-    $("connect-status").textContent = `正在等待局域网连接（${addr}）…`;
-  } catch (e) { $("connect-error").textContent = String(e); }
+    $("connect-status").textContent = I18N.t("conn.waitingForALanConnection", { addr: addr });
+  } catch (e) { $("connect-error").textContent = humanizeWsaError(e); }
 });
 let lanConnecting = false;
 $("btn-connect").addEventListener("click", async () => {
@@ -2637,20 +2640,20 @@ $("btn-connect").addEventListener("click", async () => {
   $("connect-error").textContent = "";
   const addr = $("peer-addr").value.trim();
   const code = $("peer-code").value.trim();
-  if (!addr || !code) { $("connect-error").textContent = "请填写对方地址和连接码"; return; }
+  if (!addr || !code) { $("connect-error").textContent = I18N.t("conn.enterTheOtherSideSAddressAndConnectionCode"); return; }
   lanConnecting = true;
   const my = ++connectAttempt;
-  $("connect-status").textContent = "正在连接…";
+  $("connect-status").textContent = I18N.t("conn.connecting");
   $("btn-connect").disabled = true;
   $("btn-lan-cancel").classList.remove("hidden");
   state.connectTransport = "lan";
   try {
     const name = await invoke("connect_to", { addr, code });
     if (my !== connectAttempt) return; // 已取消：后端会自行收尾迟到的连接
-    saveLastPeer({ transport: "lan", addr, code, name: name || "对方设备" });
+    saveLastPeer({ transport: "lan", addr, code, name: name || I18N.t("conn.peerDevice") });
   } catch (e) {
     if (my !== connectAttempt) return; // 取消引发的失败不弹错
-    $("connect-error").textContent = String(e);
+    $("connect-error").textContent = humanizeWsaError(e);
     $("connect-status").textContent = "";
   } finally {
     if (my === connectAttempt) {
@@ -2681,7 +2684,7 @@ function openCodeCard(d) {
   state.btDevice = d.id;
   state.btDeviceName = d.name;
   renderBtDevices(lastDevices);
-  $("code-card-title").textContent = `连接到 ${d.name}`;
+  $("code-card-title").textContent = I18N.t("conn.connectTo", { name: d.name });
   setCodeError("");
   $("bt-code-card").classList.remove("hidden");
   // #1：输码态标记——矮窗下右栏靠它再收起两处次要行才装得下整页
@@ -2709,8 +2712,35 @@ function setCodeError(msg) {
 }
 function codeErrorText(err) {
   const raw = String(err);
-  if (raw.includes("连接码不正确")) return "连接码不对，或对方已离线，请核对后重试";
-  return raw;
+  if (raw.includes("连接码不正确")) return I18N.t("conn.theConnectionCodeIsWrongOrTheOtherSideIsOfflineCheckAndTryAgain");
+  return humanizeWsaError(raw);
+}
+
+// 按 Rust errtext.rs 同款标记提码，查语言资源里的人话表输出；无码原样返回。
+// 人话表在语言资源文件里（wsa.<码>.what / .advice，与 Rust 侧 wsa_text
+// 一一对应：发生了什么 / 怎么办 两句）；码标注口径与 Rust 一致：整句
+// 最后「（错误码 N）」，英文 "(Error code N)"。
+// 提码标记比 Rust 多一个「（错误码 」：后端已人话过的串里码就长这样。
+function extractWsaCode(text) {
+  const s = String(text ?? "");
+  for (const marker of ["WSA 错误 ", "（错误 ", "(os error ", "（错误码 "]) {
+    const i = s.indexOf(marker);
+    if (i < 0) continue;
+    const digits = s.slice(i + marker.length).match(/^\d+/);
+    if (!digits) continue;
+    const code = parseInt(digits[0], 10);
+    if (code >= 10000 && code <= 10999) return code;
+  }
+  return null;
+}
+function humanizeWsaError(raw) {
+  const s = String(raw ?? "");
+  const code = extractWsaCode(s);
+  if (code == null) return s;
+  const whatKey = "wsa." + code + ".what";
+  const what = I18N.t(whatKey);
+  if (what === whatKey) return I18N.t("error.wsaFallback", { code });
+  return I18N.t("error.wsaFormat", { what, advice: I18N.t("wsa." + code + ".advice"), code });
 }
 
 /** 连接尝试号（前端侧）：每次发起连接 +1，点取消再 +1 作废；
@@ -2725,7 +2755,7 @@ function setConnectingUI(on) {
   connecting = on;
   const btn = $("btn-bt-connect");
   btn.disabled = on;
-  btn.innerHTML = on ? `<span class="spinner"></span>连接中…` : "连接";
+  btn.innerHTML = on ? `<span class="spinner"></span>${I18N.t("conn.connecting2")}` : I18N.t("conn.connect");
   $("bt-peer-code").disabled = on;
 }
 
@@ -2748,8 +2778,8 @@ $("bt-peer-code").addEventListener("keydown", (e) => {
 $("btn-bt-connect").addEventListener("click", async () => {
   if (connecting) return;
   const code = $("bt-peer-code").value.trim();
-  if (!state.btDevice) { setCodeError("请先在列表中选择一台设备"); return; }
-  if (!code) { setCodeError("请输入对方的连接码"); return; }
+  if (!state.btDevice) { setCodeError(I18N.t("conn.selectADeviceFromTheListFirst")); return; }
+  if (!code) { setCodeError(I18N.t("conn.enterTheOtherSideSConnectionCode")); return; }
   setCodeError("");
   $("connect-error").textContent = "";
   if (!btStateLoaded) await refreshBtState();
@@ -2762,7 +2792,7 @@ $("btn-bt-connect").addEventListener("click", async () => {
   try {
     await invoke("bt_connect", { deviceId: state.btDevice, code, transport: t, name: state.btDeviceName || "", rssi: (lastDevices.find((d) => d.id === state.btDevice) || {}).rssi ?? null });
     if (my !== connectAttempt) return; // 已取消：迟到的成功由后端自行断开
-    saveLastPeer({ transport: t, deviceId: state.btDevice, code, name: state.btDeviceName || "对方设备" });
+    saveLastPeer({ transport: t, deviceId: state.btDevice, code, name: state.btDeviceName || I18N.t("conn.peerDevice") });
     if (scanning) { await invoke("bt_stop_scan").catch(() => {}); scanning = false; setScanningUI(); }
     setConnectingUI(false);
     closeCodeCard();
@@ -2841,11 +2871,11 @@ async function openCategoryDrawer(color) {
   const items = await invoke("list_messages_by_category", { color });
   drawerColor = color;
   resetCatRenameEdit();
-  $("drawer-title").textContent = `分类：${catName(color)}（${items.length}）`;
+  $("drawer-title").textContent = I18N.t("tag.category2", { v: catName(color), length: items.length });
   const list = $("drawer-list");
   list.innerHTML = "";
   if (!items.length) {
-    list.innerHTML = `<div class="list-item"><div class="li-sub">这个分类下还没有消息。在任意消息上点「彩签」即可归类。</div></div>`;
+    list.innerHTML = `<div class="list-item"><div class="li-sub">${I18N.t("tag.noMessagesInThisCategoryYetTapTagOnAnyMessageToFileItHere")}</div></div>`;
   }
   for (const it of items) {
     const m = it.message;
@@ -2869,7 +2899,7 @@ $("drawer-close").addEventListener("click", closeDrawer);
 /** 收藏钮的已收藏态绘制（收藏/已收藏 + 强调色，CSS .marked）。 */
 function paintFavBtn(b, on) {
   b.classList.toggle("marked", !!on);
-  b.textContent = on ? "已收藏" : "收藏";
+  b.textContent = on ? I18N.t("tag.favorited") : I18N.t("tag.favorite");
 }
 
 /** 刷新已收藏 id 集：消息渲染时据此画收藏钮状态（与落库数据一致）。 */
@@ -2890,7 +2920,7 @@ async function toggleMark(mid, kind) {
       // 取消同理复原；置顶栏随后端数据刷新（await 到位再返回）。
       if (on) state.pinIds.add(mid); else state.pinIds.delete(mid);
       document.querySelectorAll(`[data-mid="${mid}"] .pin-btn`).forEach((b) => paintPinBtn(b, on));
-      showToast(on ? "已置顶" : "已取消置顶");
+      showToast(on ? I18N.t("tag.pinned") : I18N.t("tag.unpinned"));
       await refreshPinBar();
     }
     if (kind === "favorite") {
@@ -2898,11 +2928,11 @@ async function toggleMark(mid, kind) {
       // 现在触发点立刻变已收藏态 + toast，取消同理复原。
       if (on) state.favIds.add(mid); else state.favIds.delete(mid);
       document.querySelectorAll(`[data-mid="${mid}"] .fav-btn`).forEach((b) => paintFavBtn(b, on));
-      showToast(on ? "已收藏" : "已取消收藏");
+      showToast(on ? I18N.t("tag.favorited") : I18N.t("tag.removedFromFavorites"));
       if (state.view === "favorites") loadFavList();
     }
     return on;
-  } catch (e) { showToast("操作失败：" + e); }
+  } catch (e) { showToast(I18N.t("common.operationFailed") + e); }
 }
 
 async function loadFavList() {
@@ -2911,12 +2941,12 @@ async function loadFavList() {
   try {
     msgs = await invoke("list_marked", { kind: "favorite" });
   } catch (e) {
-    list.innerHTML = `<div class="list-item"><div class="li-sub">收藏加载失败：${esc(String(e))}</div></div>`;
+    list.innerHTML = `<div class="list-item"><div class="li-sub">${I18N.t("tag.failedToLoadFavorites", { v: esc(humanizeWsaError(e)) })}</div></div>`;
     return;
   }
   list.innerHTML = "";
   if (!msgs.length) {
-    list.innerHTML = `<div class="list-item"><div class="li-sub">还没有收藏。在任意消息上点“收藏”即可。</div></div>`;
+    list.innerHTML = `<div class="list-item"><div class="li-sub">${I18N.t("tag.noFavoritesYetTap")}“${I18N.t("tag.favorite")}”${I18N.t("common.onAnyMessage")}</div></div>`;
     return;
   }
   for (const m of msgs) {
@@ -3032,13 +3062,13 @@ async function openCatItemMenu(it, color, anchorEl, x, y) {
     });
     menu.appendChild(b);
   };
-  addItem("修改", () => { openCatPop(m.id, anchorEl); });
-  addItem("删除", async () => {
+  addItem(I18N.t("common.edit"), () => { openCatPop(m.id, anchorEl); });
+  addItem(I18N.t("common.delete"), async () => {
     try {
       await invoke("set_message_category", { messageId: m.id, color: null, note: null });
-      showToast("已移除彩签");
+      showToast(I18N.t("tag.tagRemoved"));
       afterCatItemChanged(m.id);
-    } catch (e) { showToast("移除失败：" + e); }
+    } catch (e) { showToast(I18N.t("common.failedToRemove") + e); }
   }, true);
   placeMenuAt(menu, x, y);
 }
@@ -3063,8 +3093,8 @@ function refreshAllCategoryUI(mid) {
 /** 复制文字到系统剪贴板（与 AI 回答「复制」同一条 navigator.clipboard 路径），
  * 成败都给 toast，不静默。 */
 async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); showToast("已复制"); }
-  catch (_) { showToast("复制失败：当前系统剪贴板不可用"); }
+  try { await navigator.clipboard.writeText(text); showToast(I18N.t("common.copied")); }
+  catch (_) { showToast(I18N.t("settings.copyFailedTheSystemClipboardIsUnavailable")); }
 }
 
 /** 消息右键菜单（v2.5.1 补齐）：文字消息给「复制」；文件消息（含图片——
@@ -3080,31 +3110,31 @@ function openMsgMenu(m, x, y, ai = false) {
   // v2.6.6 #13/#14：菜单按区域生成、文案随状态——AI 区引用走 AI 引用条
   // （原实现复用聊天引用、点了没反应且语义错位），不出现「问AI」；
   // 收藏/置顶文案按当前状态出（取消收藏/取消置顶），与气泡动作列同源。
-  const favLabel = state.favIds.has(m.id) ? "取消收藏" : "收藏";
-  const pinLabel = state.pinIds.has(m.id) ? "取消置顶" : "置顶";
+  const favLabel = state.favIds.has(m.id) ? I18N.t("tag.removeFromFavorites") : I18N.t("tag.favorite");
+  const pinLabel = state.pinIds.has(m.id) ? I18N.t("tag.unpin") : I18N.t("tag.pin");
   let items;
   if (ai) {
     items = [
-      ["复制", () => copyText(m.body)],
+      [I18N.t("common.copy"), () => copyText(m.body)],
       [favLabel, () => toggleMark(m.id, "favorite")],
       [pinLabel, () => toggleMark(m.id, "pin")],
-      ["引用", () => showAiQuoteBar(m)],
+      [I18N.t("chat.quote"), () => showAiQuoteBar(m)],
     ];
-    if (m.sender === "ai") items.push(["重新生成", () => regenerateAi(m)]);
+    if (m.sender === "ai") items.push([I18N.t("ai.regenerate"), () => regenerateAi(m)]);
     const rowEl = document.querySelector(`#ai-messages [data-mid="${m.id}"]`);
     if (rowEl && rowEl.querySelector(".msg-toggle")) {
-      items.push([state.collapsedIds.has(m.id) ? "展开" : "收起", () => {
+      items.push([state.collapsedIds.has(m.id) ? I18N.t("chat.expand") : I18N.t("chat.collapse"), () => {
         const t = rowEl.querySelector(".msg-toggle");
         if (t) t.click();
       }]);
     }
   } else {
     items = [
-      ["复制", () => copyText(m.body)],
+      [I18N.t("common.copy"), () => copyText(m.body)],
       [favLabel, () => toggleMark(m.id, "favorite")],
       [pinLabel, () => toggleMark(m.id, "pin")],
-      ["引用", () => setReply(m)],
-      ["问AI", () => askAiAbout(m)],
+      [I18N.t("chat.quote"), () => setReply(m)],
+      [I18N.t("ai.askAi"), () => askAiAbout(m)],
     ];
   }
   for (const [label, fn] of items) {
@@ -3112,7 +3142,7 @@ function openMsgMenu(m, x, y, ai = false) {
     b.textContent = label;
     b.addEventListener("click", async () => {
       menu.classList.add("hidden");
-      try { await fn(); } catch (e) { showToast("操作失败：" + e); }
+      try { await fn(); } catch (e) { showToast(I18N.t("common.operationFailed") + e); }
     });
     menu.appendChild(b);
   }
@@ -3127,24 +3157,24 @@ async function openFileMenu(mid, x, y) {
   const exists = !!(info && info.exists && info.path);
   menu.innerHTML = "";
   const items = [
-    ["打开", exists, async () => {
+    [I18N.t("common.open"), exists, async () => {
       // #9：后端按扩展名分类——文本/脚本回 "viewer" 走内置查看器，
       // 可执行类后端只做文件夹定位、其余系统打开，都不会执行脚本。
       const r = await invoke("open_file", { path: info.path });
       if (r === "viewer") openTextViewer(info, mid);
     }, ""],
-    ["打开文件位置", exists, async () => { await invoke("reveal_file", { path: info.path }); }, ""],
-    ["复制文件", exists, async () => {
+    [I18N.t("file.showInFolder"), exists, async () => { await invoke("reveal_file", { path: info.path }); }, ""],
+    [I18N.t("file.copyFile"), exists, async () => {
       // 首选后端原生实现：Windows 写 CF_HDROP 文件本体（等同资源管理器
       // Ctrl+C，用户 2026-11-20 要求，Windows 上不再回退路径）；后端
       // 报 UNSUPPORTED 的平台（macOS/Linux 现状）维持旧有回退链。
       try {
         await invoke("copy_file_to_clipboard", { path: info.path });
-        showToast("已复制文件");
+        showToast(I18N.t("file.fileCopied"));
         return;
       } catch (e) {
         if (!String(e).startsWith("UNSUPPORTED")) {
-          showToast("复制失败：" + e);
+          showToast(I18N.t("common.copyFailed") + e);
           return;
         }
       }
@@ -3152,29 +3182,29 @@ async function openFileMenu(mid, x, y) {
         const resp = await fetch("file://" + encodeURI(info.path));
         const blob = await resp.blob();
         await navigator.clipboard.write([new ClipboardItem({ [blob.type || "application/octet-stream"]: blob })]);
-        showToast("文件已复制到剪贴板");
+        showToast(I18N.t("settings.fileCopiedToClipboard"));
       } catch (_) {
         try {
           await navigator.clipboard.writeText(info.path);
-          showToast("此系统不支持复制文件本身，已复制文件路径");
+          showToast(I18N.t("file.thisSystemDoesNotSupportCopyingTheFileItselfTheFilePathWasCopied"));
         } catch (_) {
           // WebKitGTK 等环境剪贴板整体不可用时，给中文提示，不把英文 DOM 异常抛给用户
-          showToast("复制失败：当前系统剪贴板不可用");
+          showToast(I18N.t("settings.copyFailedTheSystemClipboardIsUnavailable"));
         }
       }
     }, ""],
-    ["另存为…", exists, async () => {
+    [I18N.t("file.saveAs"), exists, async () => {
       const dst = await window.__TAURI__.dialog.save({ defaultPath: info.name });
       if (dst) {
         await invoke("copy_file_as", { src: info.path, dst });
-        showToast("已另存为");
+        showToast(I18N.t("file.saved2"));
       }
     }, ""],
     // ㉖ 补齐：文件气泡右键菜单此前没有收藏/置顶，与文本气泡口径对齐
     // v2.6.6 #14：收藏文案随状态（取消收藏），与其它菜单同源
-    [state.favIds.has(mid) ? "取消收藏" : "收藏", true, async () => { await toggleMark(mid, "favorite"); }, ""],
-    [state.pinIds.has(mid) ? "取消置顶" : "置顶", true, async () => { await toggleMark(mid, "pin"); }, ""],
-    ["删除记录", true, async () => {
+    [state.favIds.has(mid) ? I18N.t("tag.removeFromFavorites") : I18N.t("tag.favorite"), true, async () => { await toggleMark(mid, "favorite"); }, ""],
+    [state.pinIds.has(mid) ? I18N.t("tag.unpin") : I18N.t("tag.pin"), true, async () => { await toggleMark(mid, "pin"); }, ""],
+    [I18N.t("common.deleteRecord"), true, async () => {
       await invoke("delete_message", { messageId: mid });
       const row = document.querySelector(`[data-mid="${mid}"]`);
       if (row) {
@@ -3182,7 +3212,7 @@ async function openFileMenu(mid, x, y) {
         state.renderedChat.delete(mid);
         state.renderedAi.delete(mid);
       }
-      showToast("记录已删除（文件本体保留）");
+      showToast(I18N.t("file.recordDeletedTheFileItselfIsKept"));
     }, "fm-danger"],
   ];
   for (const [label, enabled, fn, cls] of items) {
@@ -3192,7 +3222,7 @@ async function openFileMenu(mid, x, y) {
     b.disabled = !enabled;
     b.addEventListener("click", async () => {
       menu.classList.add("hidden");
-      try { await fn(); } catch (e) { showToast("操作失败：" + e); }
+      try { await fn(); } catch (e) { showToast(I18N.t("common.operationFailed") + e); }
     });
     menu.appendChild(b);
   }
@@ -3200,7 +3230,7 @@ async function openFileMenu(mid, x, y) {
     const hint = document.createElement("div");
     hint.className = "li-sub";
     hint.style.padding = "4px 10px";
-    hint.textContent = "文件已不在原位置（可能尚未接收完成或已被移动）";
+    hint.textContent = I18N.t("file.theFileIsNoLongerAtItsOriginalLocationItMayNotHaveFinished");
     menu.appendChild(hint);
   }
   placeMenuAt(menu, x, y);
@@ -3259,7 +3289,7 @@ async function refreshRibbon() {
     count.className = "r-count";
     count.textContent = mine.length;
     tab.append(name, count);
-    tab.title = `「${c.name}」：点击轮换定位，悬停看列表，右键改名`;
+    tab.title = I18N.t("common.clickToCycleThroughItsMessagesHoverToSeeTheListRightClickTo", { name: c.name });
     tab.addEventListener("click", () => {
       const list = state.ribbonMsgs[c.color] || [];
       if (!list.length) return;
@@ -3307,7 +3337,7 @@ function showRibbonList(color, tab) {
   box.innerHTML = "";
   const head = document.createElement("div");
   head.className = "rl-head";
-  head.innerHTML = `<span class="cs-dot" style="background:${CAT_COLORS[color]}"></span><b>${esc(catName(color))}</b><span class="muted">${items.length} 条</span>`;
+  head.innerHTML = `<span class="cs-dot" style="background:${CAT_COLORS[color]}"></span><b>${esc(catName(color))}</b><span class="muted">${items.length} ${I18N.t("common.items")}</span>`;
   box.appendChild(head);
   for (const it of [...items].reverse()) {
     const d = document.createElement("div");
@@ -3367,7 +3397,7 @@ $("rename-save").addEventListener("click", async () => {
     await invoke("rename_category", { color: renameColor, name });
     $("rename-pop").classList.add("hidden");
     await refreshAfterCategoryRename();
-  } catch (e) { showToast("改名失败：" + e); }
+  } catch (e) { showToast(I18N.t("common.failedToRename") + e); }
 });
 // 改名成功后的统一刷新：分类缓存、聊天里的小片、彩签悬浮列表、彩签页列表、打开中的详情标题。
 async function refreshAfterCategoryRename() {
@@ -3380,7 +3410,7 @@ async function refreshAfterCategoryRename() {
   if (state.view === "tags") loadCategoryList();
   if (drawerColor !== null && drawerOpen) {
     const items = await invoke("list_messages_by_category", { color: drawerColor });
-    $("drawer-title").textContent = `分类：${catName(drawerColor)}（${items.length}）`;
+    $("drawer-title").textContent = I18N.t("tag.category2", { v: catName(drawerColor), length: items.length });
   }
 }
 
@@ -3402,12 +3432,12 @@ $("btn-cat-rename").addEventListener("click", () => {
 });
 async function saveCatRename() {
   const name = $("cat-rename-input").value.trim();
-  if (!name) { showToast("分类名不能为空"); $("cat-rename-input").focus(); return; }
+  if (!name) { showToast(I18N.t("tag.theCategoryNameCannotBeEmpty")); $("cat-rename-input").focus(); return; }
   try {
     await invoke("rename_category", { color: drawerColor, name });
     resetCatRenameEdit();
     await refreshAfterCategoryRename();
-  } catch (e) { showToast("改名失败：" + e); }
+  } catch (e) { showToast(I18N.t("common.failedToRename") + e); }
 }
 $("cat-rename-save").addEventListener("click", saveCatRename);
 $("cat-rename-cancel").addEventListener("click", resetCatRenameEdit);
@@ -3431,7 +3461,7 @@ $("search-input").addEventListener("input", () => {
     const msgs = await invoke("search_messages", { query: q });
     box.innerHTML = "";
     box.classList.remove("hidden");
-    if (!msgs.length) box.innerHTML = `<div class="list-item"><div class="li-sub">没有找到包含“${esc(q)}”的消息</div></div>`;
+    if (!msgs.length) box.innerHTML = `<div class="list-item"><div class="li-sub">${I18N.t("common.noMessageContaining")}“${esc(q)}”${I18N.t("chat.wasFound")}</div></div>`;
     for (const m of msgs.slice(0, 50)) {
       const item = document.createElement("div");
       item.className = "list-item";
@@ -3496,13 +3526,13 @@ async function loadAiConversationsInner() {
   for (const c of aiConvs) {
     const chip = document.createElement("button");
     chip.className = "ai-conv-chip" + (c.id === state.aiConvId ? " active" : "");
-    chip.textContent = c.title || "AI 会话";
+    chip.textContent = c.title || I18N.t("ai.aiConversations");
     // v2.6.6 #10②：默认会话「AI 助手」全套保护——不可改名/删除/移动、
     // 永远第 1、唯一放行清空记录；禁用操作被触发时给 toast 不静默。
     const isDefault = c.id === "ai-default";
     chip.title = isDefault
-      ? "「AI 助手」是默认会话，不能改名、删除或移动；右键可清空聊天记录"
-      : "点击打开；右键改名/删除；拖拽排序";
+      ? I18N.t("ai.aiAssistantIsTheDefaultConversationItCannotBeRenamedDeletedOr")
+      : I18N.t("common.clickToOpenRightClickToRenameOrDeleteDragToReorder");
     chip.dataset.cid = c.id;
     // 已打开的会话点它不做任何事：重渲染会把紧接着的双击（改名）打断
     chip.addEventListener("click", () => {
@@ -3511,7 +3541,7 @@ async function loadAiConversationsInner() {
     });
     chip.addEventListener("dblclick", (ev) => {
       ev.stopPropagation();
-      if (isDefault) { showToast("「AI 助手」是默认会话，不能改名"); return; }
+      if (isDefault) { showToast(I18N.t("ai.aiAssistantIsTheDefaultConversationAndCannotBeRenamed")); return; }
       renameAiChip(chip, c);
     });
     // #3 右键菜单：明确有「重命名」「删除」，不再只靠双击的隐形入口
@@ -3532,7 +3562,7 @@ async function loadAiConversationsInner() {
         if (isDefault) {
           if (!hintShown && Math.abs(mv.clientX - startX) > 6) {
             hintShown = true;
-            showToast("「AI 助手」是默认会话，不能移动");
+            showToast(I18N.t("ai.aiAssistantIsTheDefaultConversationAndCannotBeMoved"));
           }
           return;
         }
@@ -3551,7 +3581,7 @@ async function loadAiConversationsInner() {
             // 只能落到默认会话之后；往它前面挤时提示一次
             if (mv.clientX < rect.left + rect.width / 2 && !hintShown) {
               hintShown = true;
-              showToast("「AI 助手」固定在第一位，不能移到它前面");
+              showToast(I18N.t("ai.aiAssistantIsPinnedAtTheTopAndCannotBeMovedAboveIt"));
             }
             list.insertBefore(chip, target.nextSibling);
           }
@@ -3574,7 +3604,7 @@ async function loadAiConversationsInner() {
       document.addEventListener("pointerup", up);
     });
     list.appendChild(chip);
-    if (c.id === state.aiConvId) $("ai-title").textContent = c.title || "AI 助手";
+    if (c.id === state.aiConvId) $("ai-title").textContent = c.title || I18N.t("ai.aiAssistant");
   }
 }
 
@@ -3588,33 +3618,33 @@ function openAiChipMenu(chip, conv, x, y) {
   menu.innerHTML = "";
   const isDefault = conv.id === "ai-default";
   const entries = [];
-  if (!isDefault) entries.push(["重命名", () => renameAiChip(chip, conv), ""]);
-  entries.push(["清空聊天记录", null, ""]);
+  if (!isDefault) entries.push([I18N.t("common.rename"), () => renameAiChip(chip, conv), ""]);
+  entries.push([I18N.t("chat.clearChatHistory"), null, ""]);
   if (!isDefault) {
-    entries.push(["删除会话", null, "fm-danger"]);
+    entries.push([I18N.t("chat.deleteConversation"), null, "fm-danger"]);
   }
   for (const [label, fn, cls] of entries) {
     const b = document.createElement("button");
     b.textContent = label;
     if (cls) b.className = cls;
     b.addEventListener("click", async () => {
-      if (label === "清空聊天记录") {
+      if (label === I18N.t("chat.clearChatHistory")) {
         if (state.aiGenerating) {
-          showToast("AI 正在生成中，请稍候");
+          showToast(I18N.t("ai.aiIsStillGeneratingPleaseWait"));
           return;
         }
         // v1.0.2 ④：与设置页范围清空复用同一对话框（会话模式 + 同一
         // 「同时删除相关文件」勾选），口径一致；对话框 + 通用二次确认
         // 本就是两步确认，不再另做菜单内两步武装。
         menu.classList.add("hidden");
-        openClearModal({ kind: "conversation", convId: conv.id, title: conv.title || "AI 会话" });
+        openClearModal({ kind: "conversation", convId: conv.id, title: conv.title || I18N.t("ai.aiConversations") });
         return;
       }
-      if (label === "删除会话") {
+      if (label === I18N.t("chat.deleteConversation")) {
         // 两步确认：第一下把按钮变成确认文案，第二下才真删
         if (!b.dataset.armed) {
           b.dataset.armed = "1";
-          b.textContent = "确认删除？（含全部消息）";
+          b.textContent = I18N.t("chat.deleteItAllMessagesWillBeIncluded");
           return;
         }
         menu.classList.add("hidden");
@@ -3625,12 +3655,12 @@ function openAiChipMenu(chip, conv, x, y) {
             await loadAiMessages();
           }
           await loadAiConversations();
-          showToast("会话已删除");
-        } catch (e) { showToast("删除失败：" + e); }
+          showToast(I18N.t("chat.conversationDeleted"));
+        } catch (e) { showToast(I18N.t("common.failedToDelete") + e); }
         return;
       }
       menu.classList.add("hidden");
-      try { await fn(); } catch (e) { showToast("操作失败：" + e); }
+      try { await fn(); } catch (e) { showToast(I18N.t("common.operationFailed") + e); }
     });
     menu.appendChild(b);
   }
@@ -3638,7 +3668,7 @@ function openAiChipMenu(chip, conv, x, y) {
 }
 
 function openAiConversation(id) {
-  if (state.aiGenerating) { showToast("AI 正在生成中，请稍候"); return; }
+  if (state.aiGenerating) { showToast(I18N.t("ai.aiIsStillGeneratingPleaseWait")); return; }
   state.aiConvId = id;
   loadAiConversations();
   loadAiMessages();
@@ -3647,7 +3677,7 @@ function openAiConversation(id) {
 
 function renameAiChip(chip, conv) {
   // v2.6.6 #10② 纵深防御：默认会话任何路径都不进改名（后端亦有守卫）
-  if (conv.id === "ai-default") { showToast("「AI 助手」是默认会话，不能改名"); return; }
+  if (conv.id === "ai-default") { showToast(I18N.t("ai.aiAssistantIsTheDefaultConversationAndCannotBeRenamed")); return; }
   const input = document.createElement("input");
   input.className = "text-input";
   input.value = conv.title || "";
@@ -3663,7 +3693,7 @@ function renameAiChip(chip, conv) {
     if (save && title && title !== conv.title) {
       try {
         await invoke("rename_ai_conversation", { conversationId: conv.id, title });
-      } catch (e) { showToast("改名失败：" + e); }
+      } catch (e) { showToast(I18N.t("common.failedToRename") + e); }
     }
     loadAiConversations();
   };
@@ -3688,7 +3718,7 @@ $("ai-conv-list").addEventListener("wheel", (e) => {
 }, { passive: false });
 
 $("btn-ai-new-conv").addEventListener("click", async () => {
-  if (state.aiGenerating) { showToast("AI 正在生成中，请稍候"); return; }
+  if (state.aiGenerating) { showToast(I18N.t("ai.aiIsStillGeneratingPleaseWait")); return; }
   try {
     const conv = await invoke("create_ai_conversation", { title: null });
     state.aiConvId = conv.id;
@@ -3696,7 +3726,7 @@ $("btn-ai-new-conv").addEventListener("click", async () => {
     await loadAiMessages();
     refreshPinBar();
     $("ai-input").focus();
-  } catch (e) { showToast("新建会话失败：" + e); }
+  } catch (e) { showToast(I18N.t("chat.failedToCreateAConversation") + e); }
 });
 
 async function loadAiMessages() {
@@ -3805,7 +3835,7 @@ function aiRouteIsPeer() {
   return !state.aiLocalReady;
 }
 function aiWaitingText(peer) {
-  return peer ? "正在等待对方 AI 回复…" : "正在等待 AI 回复…";
+  return peer ? I18N.t("ai.waitingForThePeerSAiToReply") : I18N.t("ai.waitingForAiToReply");
 }
 function showAiWaiting(opts = {}) {
   clearAiWaiting();
@@ -3902,7 +3932,7 @@ function renderAiAttachBar() {
     const x = document.createElement("button");
     x.className = "attach-x";
     x.textContent = "×";
-    x.title = "移除";
+    x.title = I18N.t("common.remove");
     x.addEventListener("click", () => {
       state.aiPendingAtt = state.aiPendingAtt.filter((q) => q.path !== f.path);
       renderAiAttachBar();
@@ -3912,7 +3942,7 @@ function renderAiAttachBar() {
     list.appendChild(chip);
   }
   $("ai-attach-count").textContent = state.aiPendingAtt.length
-    ? `待发送 ${state.aiPendingAtt.length} 个附件（随问题一并发给 AI）` : "";
+    ? I18N.t("ai.attachmentsQueuedSentToAiTogetherWithTheQuestion", { length: state.aiPendingAtt.length }) : "";
   bar.classList.toggle("hidden", state.aiPendingAtt.length === 0);
 }
 $("ai-attach-clear").addEventListener("click", () => {
@@ -3929,22 +3959,22 @@ async function stageAiFilePaths(paths) {
     const base = String(path).split(/[\\/]/).pop() || path;
     let info;
     try { info = await invoke("file_attach_info", { path }); }
-    catch (err) { showToast(`无法添加「${base}」：${err}`); continue; }
+    catch (err) { showToast(I18N.t("common.couldNotAdd", { base: base, err: humanizeWsaError(err) })); continue; }
     if (!TEXT_EXTS.has(fileExt(info.name))) {
-      showToast(`「${info.name}」不是文本文件——AI 附件只支持文本文件`);
+      showToast(I18N.t("ai.isNotATextFileAiAttachmentsOnlySupportTextFiles", { name: info.name }));
       continue;
     }
     if (info.size > AI_ATT_MAX_SINGLE) {
-      showToast(`「${info.name}」超过 512 KB 单件上限，未添加`);
+      showToast(I18N.t("common.exceedsThe512KbPerFileLimitAndWasNotAdded", { name: info.name }));
       continue;
     }
     if (state.aiPendingAtt.length >= AI_ATT_MAX_COUNT) {
-      showToast(`附件最多 ${AI_ATT_MAX_COUNT} 个，「${info.name}」未添加`);
+      showToast(I18N.t("ai.atMostAttachmentsWasNotAdded", { AI_ATT_MAX_COUNT: AI_ATT_MAX_COUNT, name: info.name }));
       continue;
     }
     const total = state.aiPendingAtt.reduce((s, q) => s + q.size, 0) + info.size;
     if (total > AI_ATT_MAX_TOTAL) {
-      showToast(`附件总大小将超过 512 KB 上限，「${info.name}」未添加`);
+      showToast(I18N.t("file.totalAttachmentSizeWouldExceedThe512KbLimitWasNotAdded", { name: info.name }));
       continue;
     }
     try {
@@ -3953,7 +3983,7 @@ async function stageAiFilePaths(paths) {
       const content = dec.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
       state.aiPendingAtt.push({ path, name: info.name, size: info.size, content });
       added++;
-    } catch (err) { showToast(`读取「${info.name}」失败：${err}`); }
+    } catch (err) { showToast(I18N.t("common.failedToRead", { name: info.name, err: humanizeWsaError(err) })); }
   }
   if (added) renderAiAttachBar();
   return added;
@@ -3971,7 +4001,7 @@ $("btn-ai-file").addEventListener("click", async () => {
       /* 逐个的拒绝原因已在 stageAiFilePaths 里 toast 过，这里不叠提示 */
     }
     $("ai-input").focus();
-  } catch (e) { showToast("选择文件失败：" + e); }
+  } catch (e) { showToast(I18N.t("file.failedToSelectAFile") + e); }
   finally { state.pickingAiFiles = false; }
 });
 
@@ -3993,7 +4023,7 @@ function fillAiAttChips(rowEl, m) {
   for (const a of atts) {
     const chip = document.createElement("span");
     chip.className = "attach-chip ai-att-chip";
-    chip.title = "点击查看附件内容";
+    chip.title = I18N.t("file.clickToViewTheAttachment");
     const label = document.createElement("span");
     label.className = "attach-name";
     label.textContent = `${a.name} · ${fmtSize(a.size)}`;
@@ -4025,7 +4055,7 @@ async function sendAi() {
       // 文件片不单独登记——附件落库/文件片只在普通发送路径，见报告）
       let extra = text;
       if (atts.length) {
-        const blocks = atts.map((a) => `附件：${a.name}\n\`\`\`\n${a.content}\n\`\`\``).join("\n\n");
+        const blocks = atts.map((a) => I18N.t("file.attachment", { name: a.name, content: a.content })).join("\n\n");
         extra = extra ? `${extra}\n\n${blocks}` : blocks;
       }
       await invoke("ai_ask_message", {
@@ -4051,7 +4081,7 @@ async function sendAi() {
       maybeAutoNameAiConversation(text || (atts.length ? atts[0].name : ""));
     }
   } catch (e) {
-    showToast("AI 提问失败：" + e);
+    showToast(I18N.t("ai.failedToAskAi") + e);
   } finally {
     state.aiGenerating = false;
     clearAiWaiting();
@@ -4070,7 +4100,7 @@ async function regenerateAi() {
   try {
     await invoke("ai_regenerate", { thinking: currentThinking(), conversationId: state.aiConvId });
     await loadAiMessages();
-  } catch (e) { showToast("重新生成失败：" + e); }
+  } catch (e) { showToast(I18N.t("ai.failedToRegenerate") + e); }
   state.aiGenerating = false;
   clearAiWaiting();
   state.streamEl = null;
@@ -4092,17 +4122,17 @@ async function updateAiState() {
     const src = await invoke("get_ai_source").catch(() => "auto");
     state.aiSource = src;
     paintAiSource(src);
-    const peerLabel = state.peerName || "对方设备";
+    const peerLabel = state.peerName || I18N.t("conn.peerDevice");
     const aiStateText =
       src === "local"
-        ? ready ? `默认AI：本机AI（${cfg.model}）` : "默认AI：本机AI（尚未配置）"
+        ? ready ? I18N.t("ai.defaultAiLocalAi", { model: cfg.model }) : I18N.t("ai.defaultAiLocalAiNotConfiguredYet")
         : src === "peer"
-          ? state.connected ? `默认AI：${peerLabel} 的 AI（经对方转发）` : "默认AI：对方设备 AI（当前未连接设备）"
+          ? state.connected ? I18N.t("ai.defaultAiSAiViaThePeer", { peerLabel: peerLabel }) : I18N.t("ai.defaultAiPeerDeviceAiNoDeviceConnected")
           : ready
-            ? "默认AI：自动（使用本机配置的 AI 接口）"
+            ? I18N.t("ai.defaultAiAutomaticUsingTheLocalAiSetup")
             : state.connected
-              ? `默认AI：自动（本机未配置 · 经${peerLabel}转发回答）`
-              : "默认AI：自动（本机未配置 AI，也未连接设备）";
+              ? I18N.t("ai.defaultAiAutomaticLocalAiNotConfiguredAnsweredVia", { peerLabel: peerLabel })
+              : I18N.t("ai.defaultAiAutomaticNoLocalAiConfiguredAndNoDeviceConnected");
     // ㉚ 顶栏单行化：状态小字与标题同行、超长截断，悬停看全文
     $("ai-state").textContent = aiStateText;
     $("ai-state").title = aiStateText;
@@ -4112,16 +4142,18 @@ async function updateAiState() {
 // 同款实现（按钮 + 应用内菜单，不用原生 select——展开列表由 Windows
 // 系统绘制、样式管不到，用户实报丑）。选项与旧 select 一致：自动 /
 // 本机AI / 对方设备AI；当前项菜单里打 ✓。
-const AI_SOURCE_LABEL = { auto: "自动", local: "本机AI", peer: "对方设备AI" };
+function aiSourceLabel(key) {
+  return { auto: I18N.t("common.automatic"), local: I18N.t("ai.localAi"), peer: I18N.t("ai.peerDeviceAi") }[key] || I18N.t("common.automatic");
+}
 function paintAiSource(src) {
   const btn = $("ai-source-btn");
-  if (btn) btn.textContent = `${AI_SOURCE_LABEL[src] || AI_SOURCE_LABEL.auto} ▾`;
+  if (btn) btn.textContent = `${aiSourceLabel(src)} ▾`;
 }
 function closeAiSourceMenu() { $("ai-source-menu").classList.add("hidden"); }
 function openAiSourceMenu() {
   const menu = $("ai-source-menu");
   menu.innerHTML = "";
-  for (const [v, label] of Object.entries(AI_SOURCE_LABEL)) {
+  for (const [v, label] of Object.entries({ auto: aiSourceLabel("auto"), local: aiSourceLabel("local"), peer: aiSourceLabel("peer") })) {
     const b = document.createElement("button");
     b.textContent = (state.aiSource === v ? "✓ " : "") + label;
     b.addEventListener("click", async () => {
@@ -4169,9 +4201,9 @@ let chatAiBusy = false;
 let aiPickBusy = false;
 
 function aiRouteName(key) {
-  if (key === "local") return "本机AI";
-  if (key === "peer") return `${state.peerName || "对方设备"}的AI`;
-  return "默认AI";
+  if (key === "local") return I18N.t("ai.localAi");
+  if (key === "peer") return I18N.t("ai.routeNameAi", { name: state.peerName || I18N.t("conn.peerDevice") });
+  return I18N.t("ai.defaultAi");
 }
 
 // #3 等待行落位（双容器共用）：问题已在列表里（重新生成）时直接插到
@@ -4232,14 +4264,14 @@ function appendChatAiWaiting(peer, opts = {}) {
 // 等待行先挂上，新答落库后经 message 事件替换旧气泡（后端先生成后删旧，
 // 这里成功后直接整页重载当前会话最稳妥）。
 async function chatRegenerateAi(m) {
-  if (chatAiBusy) { showToast("AI 正在回答上一个问题，请稍候"); return; }
+  if (chatAiBusy) { showToast(I18N.t("ai.aiIsStillAnsweringThePreviousQuestionPleaseWait")); return; }
   chatAiBusy = true;
   const waitRow = appendChatAiWaiting(aiRouteIsPeer(), { beforeMid: m.id });
   try {
     await invoke("chat_regenerate_ai", { messageId: m.id, thinking: currentThinking() });
     if (state.peerConvId) await loadChatMessages();
   } catch (e) {
-    showToast("重新生成失败：" + e);
+    showToast(I18N.t("ai.failedToRegenerate") + e);
   } finally {
     waitRow.remove();
     delete state.aiWaitRows["messages"];
@@ -4253,11 +4285,11 @@ async function openAiPick() {
   try {
     await updateAiState();
     const box = $("ai-pick");
-    const peerLabel = state.peerName || "对方设备";
+    const peerLabel = state.peerName || I18N.t("conn.peerDevice");
     const items = [
-      { key: "local", title: "本机AI", sub: state.aiLocalReady ? (state.aiLocalModel || "本机配置") : "未配置" },
-      { key: "peer", title: `${peerLabel}的AI`, sub: state.connected ? "连接设备" : "未连接" },
-      { key: "default", title: "默认AI", sub: "按 AI 页的默认AI 设置" },
+      { key: "local", title: I18N.t("ai.localAi"), sub: state.aiLocalReady ? (state.aiLocalModel || I18N.t("settings.localSetup")) : I18N.t("settings.notConfigured") },
+      { key: "peer", title: I18N.t("ai.routePeerLabelAi", { peerLabel: peerLabel }), sub: state.connected ? I18N.t("conn.connectedDevice") : I18N.t("conn.notConnected") },
+      { key: "default", title: I18N.t("ai.defaultAi"), sub: I18N.t("ai.useTheDefaultAiSettingFromTheAiPage") },
     ];
     box.innerHTML = "";
     for (const it of items) {
@@ -4277,7 +4309,7 @@ function chooseAiRoute(key) {
   pendingAiRoute = key;
   closeAiPick();
   const bar = $("ai-route-bar");
-  bar.innerHTML = `<span>提问给：${esc(aiRouteName(key))}（这条不发给对方）</span><button class="btn small-btn">取消</button>`;
+  bar.innerHTML = `<span>${I18N.t("ai.ask", { v: esc(aiRouteName(key)) })}（${I18N.t("conn.thisMessageIsNotSentToThePeer")}</span><button class="btn small-btn">${I18N.t("common.cancel")}</button>`;
   bar.querySelector("button").addEventListener("click", () => {
     pendingAiRoute = null;
     bar.classList.add("hidden");
@@ -4309,15 +4341,15 @@ $("input").addEventListener("keydown", (e) => {
 function showAiQuoteBar(m) {
   // 与 askAiAbout 同口径（评审补强）：生成中不挂引用条，免得两个
   // 入口保护不一致、生成结束后误以为引用已随上一问发出
-  if (state.aiGenerating) { showToast("AI 正在生成中，请稍候"); return; }
+  if (state.aiGenerating) { showToast(I18N.t("ai.aiIsStillGeneratingPleaseWait")); return; }
   state.pendingAskRef = { convId: m.conversation_id, msgId: m.id };
-  const who = m.sender === "me" ? "我" : m.sender === "ai" ? "AI" : "对方";
-  $("ai-quote-text").textContent = `引用${who}的消息：${msgSummary(m, 80)}`;
+  const who = m.sender === "me" ? I18N.t("common.me") : m.sender === "ai" ? "AI" : I18N.t("conn.peer");
+  $("ai-quote-text").textContent = I18N.t("chat.quotingSMessage", { who: who, v: msgSummary(m, 80) });
   $("ai-quote-bar").classList.remove("hidden");
   $("ai-input").focus();
 }
 function askAiAbout(m) {
-  if (state.aiGenerating) { showToast("AI 正在生成中，请稍候"); return; }
+  if (state.aiGenerating) { showToast(I18N.t("ai.aiIsStillGeneratingPleaseWait")); return; }
   aiReadyOrRemind().then((ok) => {
     if (!ok) return;
     switchView("ai");
@@ -4362,7 +4394,7 @@ $("ai-input").addEventListener("paste", async (e) => {
   // 普通文字默认粘贴；但文字与文件同时在剪贴板时，文件不静默丢——
   // 明确提示（第三方评审：旧版直接 return，文件无声消失）。
   if (text.trim()) {
-    if (fileItems.length) showToast("已粘贴文字，文件未加入 AI 附件，请用附件按钮添加");
+    if (fileItems.length) showToast(I18N.t("ai.textPastedTheFileWasNotAddedAsAnAiAttachmentUseTheAttachment"));
     return;
   }
   if (!fileItems.length && !(cd.files && cd.files.length)) {
@@ -4376,7 +4408,7 @@ $("ai-input").addEventListener("paste", async (e) => {
     if (paths && paths.length) { await stageAiFilePaths(paths); return; }
     try {
       if (await invoke("clipboard_has_image")) {
-        showToast("AI 附件只收文本文件，图片不能作为 AI 附件");
+        showToast(I18N.t("ai.aiAttachmentsOnlyAcceptTextFilesImagesCannotBeUsedAsAi"));
       }
     } catch (_) { /* 探测失败按空剪贴板处理，不打扰 */ }
     return;
@@ -4387,11 +4419,11 @@ $("ai-input").addEventListener("paste", async (e) => {
   if (paths && paths.length) { await stageAiFilePaths(paths); return; }
   const img = fileItems.find((i) => i.type.startsWith("image/"));
   if (img) {
-    showToast("AI 附件只收文本文件，图片不能作为 AI 附件");
+    showToast(I18N.t("ai.aiAttachmentsOnlyAcceptTextFilesImagesCannotBeUsedAsAi"));
     return;
   }
   if (fileItems.length || (cd.files && cd.files.length)) {
-    showToast(paths === null ? "此系统暂未支持粘贴文件，请用附件按钮选择" : "未能读取粘贴的文件，已忽略");
+    showToast(paths === null ? I18N.t("file.pastingFilesIsNotSupportedOnThisSystemYetUseTheAttachmentButton") : I18N.t("file.couldNotReadThePastedFileItWasIgnored"));
   }
 });
 
@@ -4541,7 +4573,7 @@ $("btn-ai-bottom").addEventListener("click", () => {
 })();
 
 // ---------- 通用确认框与轻提示 ----------
-function showConfirm(text, okLabel = "确定") {
+function showConfirm(text, okLabel = I18N.t("common.ok")) {
   return new Promise((resolve) => {
     $("modal-text").textContent = text;
     $("modal-ok").textContent = okLabel;
@@ -4617,7 +4649,7 @@ async function aiReadyOrRemind() {
     const cfg = await invoke("get_ai_config");
     if (cfg && cfg.configured) return true;
     if (src === "auto" && state.connected) return true;
-    showToastAction("还没有配置 AI", "去配置", () => switchView("settings"));
+    showToastAction(I18N.t("ai.aiIsNotConfiguredYet"), I18N.t("settings.configure"), () => switchView("settings"));
     return false;
   } catch (_) { return true; /* 判定本身失败不误拦，交给后端报错 */ }
 }
@@ -4681,7 +4713,7 @@ async function loadSettings() {
     const cfg = await invoke("get_ai_config");
     $("ai-base").value = cfg.base_url || "";
     $("ai-model").value = cfg.model || "";
-    $("ai-key").placeholder = cfg.has_key ? "已配置（留空不修改）" : "sk-…";
+    $("ai-key").placeholder = cfg.has_key ? I18N.t("settings.configuredLeaveBlankToKeep") : "sk-…";
     $("ai-temp").value = cfg.temperature ?? 0.7;
     $("ai-temp-val").textContent = Number($("ai-temp").value).toFixed(1);
     $("ai-max-tokens").value = cfg.max_tokens ?? "";
@@ -4705,41 +4737,45 @@ async function loadNotifySetting() {
 }
 $("notify-toggle").addEventListener("change", async () => {
   try { await invoke("set_sys_notify", { on: $("notify-toggle").checked }); }
-  catch (e) { showToast("设置失败：" + e); }
+  catch (e) { showToast(I18N.t("settings.failedToSaveSettings") + e); }
 });
 async function loadGatewaySettings() {
   try {
     const g = await invoke("get_gateway_settings");
     $("proxy-allow-toggle").checked = !!g.proxy_allow;
-    $("proxy-stats").textContent = `${g.proxy_count} 次 · 约 ${g.proxy_tokens} tokens`;
+    $("proxy-stats").textContent = I18N.t("common.timesAboutTokens", { proxy_count: g.proxy_count, proxy_tokens: g.proxy_tokens });
     $("local-api-toggle").checked = !!g.local_enabled;
     $("local-api-addr").textContent = g.local_addr;
     $("local-api-status").textContent = g.local_enabled
-      ? (g.local_running ? "运行中" : "启动失败（端口可能被占用）")
-      : "未开启";
+      ? (g.local_running ? I18N.t("common.running") : I18N.t("common.failedToStartThePortMayBeInUse"))
+      : I18N.t("common.off");
     // ㉚ AI 页顶栏的本地 API 入口做成状态胶囊：一眼看出开/关
     const apiBtn = $("btn-local-api");
-    apiBtn.textContent = g.local_enabled ? "本地 API · 开" : "本地 API · 关";
+    apiBtn.textContent = g.local_enabled ? I18N.t("settings.localApiOn") : I18N.t("settings.localApiOff");
     apiBtn.classList.toggle("api-on", !!g.local_enabled);
     // ㉙ 可用模型一行：数据取网关现成的 gateway_model() 与连接状态，
     // 三态口径——本机真实模型名 / 经对方转发（占位名）/ 暂无可用模型
     const modelEl = $("local-api-model");
-    if (!g.local_enabled) modelEl.textContent = "开启后显示";
-    else if (g.model && g.model !== "bluelink-proxy") modelEl.textContent = `${g.model}（本机）`;
-    else if (g.connected) modelEl.textContent = "bluelink-proxy（经对方设备 AI 转发）";
-    else modelEl.textContent = "暂无可用模型（本机未配置 AI，且未连接设备）";
-    $("local-api-key").placeholder = g.local_has_key ? "已设置（留空不修改）" : "可留空";
+    if (!g.local_enabled) modelEl.textContent = I18N.t("common.shownAfterEnabling");
+    else if (g.model && g.model !== "bluelink-proxy") modelEl.textContent = I18N.t("common.local", { model: g.model });
+    else if (g.connected) modelEl.textContent = I18N.t("ai.bluelinkProxyViaThePeerSAi");
+    else modelEl.textContent = I18N.t("ai.noModelAvailableLocalAiIsNotConfiguredAndNoDeviceIsConnected");
+    $("local-api-key").placeholder = g.local_has_key ? I18N.t("settings.setLeaveBlankToKeep") : I18N.t("common.optional");
     $("btn-local-api-clear").classList.toggle("hidden", !g.local_has_key);
   } catch (_) { /* 忽略 */ }
 }
 function clipStatusText(v) {
-  if (!v || !v.local) return "未开启（双方都开启后才会同步）";
-  if (!v.connected) return "已开启，等待连接";
-  if (!v.peer) return "对方未开启";
-  return "已同步";
+  if (!v || !v.local) return I18N.t("settings.offSyncStartsOnlyWhenBothSidesEnableIt");
+  if (!v.connected) return I18N.t("conn.onWaitingForAConnection");
+  if (!v.peer) return I18N.t("conn.theOtherSideHasNotEnabledIt");
+  return I18N.t("settings.synced");
 }
-const CLIP_MODE_LABEL = { auto: "自动", manual: "手动" };
-const CLIP_COUNT_LABEL = { 1: "最新 1 条", 2: "最新 2 条", 3: "最新 3 条", 5: "最新 5 条" };
+function clipModeLabel(mode) {
+  return { auto: I18N.t("common.automatic"), manual: I18N.t("common.manual") }[mode] || I18N.t("common.automatic");
+}
+function clipCountLabel(n) {
+  return { 1: I18N.t("common.latest1"), 2: I18N.t("common.latest2"), 3: I18N.t("common.latest3"), 5: I18N.t("common.latest5") }[n] || I18N.t("common.latest1");
+}
 let clipView = { mode: "auto", count: 1, hotkey: "Ctrl+Alt+V", auto_max_kb: 64, manual_max_kb: 64 };
 async function loadClipboardSync() {
   try {
@@ -4748,8 +4784,8 @@ async function loadClipboardSync() {
     $("clip-sync-toggle").checked = !!v.local;
     $("clip-force-toggle").checked = !!v.force;
     $("clip-sync-status").textContent = clipStatusText(v);
-    $("clip-mode-btn").textContent = `${CLIP_MODE_LABEL[v.mode] || "自动"} ▾`;
-    $("clip-count-btn").textContent = `${CLIP_COUNT_LABEL[v.count] || CLIP_COUNT_LABEL[1]} ▾`;
+    $("clip-mode-btn").textContent = `${clipModeLabel(v.mode)} ▾`;
+    $("clip-count-btn").textContent = `${clipCountLabel(v.count)} ▾`;
     clipAutoMaxKb = v.auto_max_kb || 64;
     clipManualMaxKb = v.manual_max_kb || 64;
     renderClipAutoMax();
@@ -4757,8 +4793,8 @@ async function loadClipboardSync() {
     const manual = v.mode === "manual";
     $("clip-hotkey-row").classList.toggle("hidden", !manual);
     $("clip-mode-hint").textContent = manual
-      ? "手动：复制的东西先攒着，按快捷键（或点下面的「立即同步一次」）才发给对方。"
-      : "自动：这边一复制，那边马上就能粘贴。";
+      ? I18N.t("settings.manualCopiedContentIsHeldHereAndOnlySentToTheOtherSideWhenYou")
+      : I18N.t("common.automaticAsSoonAsYouCopyHereTheOtherSideCanPasteIt");
     // 快捷键未生效提示：手动方式且同步已开、但这个组合键没注册上
     $("clip-hotkey-warn").classList.toggle("hidden", !(manual && v.local && !v.hotkey_registered));
     const hk = $("clip-hotkey-input");
@@ -4769,9 +4805,9 @@ let lastStorageStats = null; // 上次统计结果：进设置页先画它，不
 async function loadStorageStats() {
   if (lastStorageStats) paintStorageStats(lastStorageStats);
   else {
-    $("store-chat").textContent = "计算中…";
-    $("store-files").textContent = "计算中…";
-    $("store-cache").textContent = "计算中…";
+    $("store-chat").textContent = I18N.t("common.calculating");
+    $("store-files").textContent = I18N.t("common.calculating");
+    $("store-cache").textContent = I18N.t("common.calculating");
   }
   try {
     const s = await invoke("storage_stats");
@@ -4781,8 +4817,8 @@ async function loadStorageStats() {
 }
 function paintStorageStats(s) {
   // 都是固定行内的 textContent 回填，不新增/删除节点，不引发布局跳动
-  $("store-chat").textContent = `${fmtSize(s.chat_bytes)} · ${s.chat_count} 条`;
-  $("store-files").textContent = `${fmtSize(s.files_bytes)} · ${s.files_count} 个`;
+  $("store-chat").textContent = I18N.t("common.messages", { v: fmtSize(s.chat_bytes), chat_count: s.chat_count });
+  $("store-files").textContent = I18N.t("common.files", { v: fmtSize(s.files_bytes), files_count: s.files_count });
   $("store-cache").textContent = fmtSize(s.cache_bytes);
   $("store-dir").textContent = s.download_dir || "-";
   $("store-dir").title = s.download_dir || "";
@@ -4794,25 +4830,25 @@ $("store-log-change").addEventListener("click", async () => {
     const path = await window.__TAURI__.dialog.open({ multiple: false, directory: true });
     if (!path) return;
     const eff = await invoke("set_log_dir", { path });
-    showToast("日志目录已改为：" + eff);
+    showToast(I18N.t("settings.logFolderChangedTo") + eff);
     lastStorageStats = null;
     loadStorageStats();
-  } catch (e) { showToast("更改日志目录失败：" + e); }
+  } catch (e) { showToast(I18N.t("settings.failedToChangeTheLogFolder") + e); }
 });
 $("store-log-reset").addEventListener("click", async () => {
   try {
     const eff = await invoke("set_log_dir", { path: null });
-    showToast("日志目录已恢复默认：" + eff);
+    showToast(I18N.t("settings.logFolderRestoredToDefault") + eff);
     lastStorageStats = null;
     loadStorageStats();
-  } catch (e) { showToast("恢复默认失败：" + e); }
+  } catch (e) { showToast(I18N.t("common.failedToRestoreTheDefault") + e); }
 });
 $("store-dir-change").addEventListener("click", async () => {
   try {
     const path = await window.__TAURI__.dialog.open({ multiple: false, directory: true });
     if (!path) return;
     const eff = await invoke("set_download_dir", { path });
-    showToast("保存目录已改为：" + eff);
+    showToast(I18N.t("settings.saveFolderChangedTo") + eff);
     // ⑤ v1.0.2：改完立即同步两处显示与身份缓存——旧版只刷了存储区
     // 的 loadStorageStats()，本机信息卡的 #set-dl 要切页重进设置页
     // 跑 loadSettings() 才更新（用户实报）。
@@ -4821,23 +4857,23 @@ $("store-dir-change").addEventListener("click", async () => {
     $("store-dir").textContent = eff;
     $("store-dir").title = eff;
     loadStorageStats();
-  } catch (e) { showToast("更改保存目录失败：" + e); }
+  } catch (e) { showToast(I18N.t("settings.failedToChangeTheSaveFolder") + humanizeWsaError(e)); }
 });
 $("store-dir-reset").addEventListener("click", async () => {
   try {
     const eff = await invoke("set_download_dir", { path: null });
-    showToast("保存目录已恢复默认：" + eff);
+    showToast(I18N.t("settings.saveFolderRestoredToDefault") + eff);
     // ⑤ v1.0.2：同上，恢复默认也要同步两处显示与身份缓存。
     if (state.identity) state.identity.download_dir = eff;
     $("set-dl").textContent = eff;
     $("store-dir").textContent = eff;
     $("store-dir").title = eff;
     loadStorageStats();
-  } catch (e) { showToast("恢复默认失败：" + e); }
+  } catch (e) { showToast(I18N.t("common.failedToRestoreTheDefault") + e); }
 });
 $("store-log-open").addEventListener("click", async () => {
   try { await invoke("open_log_dir"); }
-  catch (e) { showToast("打开日志目录失败：" + e); }
+  catch (e) { showToast(I18N.t("settings.failedToOpenTheLogFolder") + e); }
 });
 $("ai-temp").addEventListener("input", () => {
   $("ai-temp-val").textContent = Number($("ai-temp").value).toFixed(1);
@@ -4854,12 +4890,12 @@ $("btn-ai-save").addEventListener("click", async () => {
     systemPrompt: $("ai-prompt").value,
   });
   $("ai-key").value = "";
-  $("ai-test-result").textContent = "已保存";
+  $("ai-test-result").textContent = I18N.t("file.saved");
   updateAiState();
   loadGatewaySettings(); // ㉙ AI 配置保存后刷新可用模型一行
 });
 $("btn-ai-test").addEventListener("click", async () => {
-  $("ai-test-result").textContent = "测试中…";
+  $("ai-test-result").textContent = I18N.t("common.testing");
   try {
     // ③ 用表单当前值直测（v2.6.1）：改了地址/模型/密钥不必先保存。
     // 密钥框留空 = 沿用已保存的密钥（表单从不回显明文），后端同口径。
@@ -4868,21 +4904,21 @@ $("btn-ai-test").addEventListener("click", async () => {
       apiKey: $("ai-key").value.trim(),
       model: $("ai-model").value.trim(),
     });
-  } catch (e) { $("ai-test-result").textContent = String(e); }
+  } catch (e) { $("ai-test-result").textContent = humanizeWsaError(e); }
 });
 $("proxy-allow-toggle").addEventListener("change", async (e) => {
   await invoke("set_proxy_allow", { on: e.target.checked });
-  showToast(e.target.checked ? "已允许连接设备借用本机 AI" : "已关闭 AI 转发");
+  showToast(e.target.checked ? I18N.t("ai.connectedDevicesMayNowUseThisDeviceSAi") : I18N.t("ai.aiForwardingOff"));
   loadGatewaySettings();
 });
 $("clip-sync-toggle").addEventListener("change", async (e) => {
   await invoke("set_clipboard_sync", { on: e.target.checked });
-  showToast(e.target.checked ? "剪贴板同步已开启（对方也开启后生效）" : "剪贴板同步已关闭");
+  showToast(e.target.checked ? I18N.t("settings.clipboardSyncOnTakesEffectOnceTheOtherSideEnablesItToo") : I18N.t("settings.clipboardSyncOff"));
   loadClipboardSync();
 });
 $("clip-force-toggle").addEventListener("change", async (e) => {
   await invoke("set_clipboard_force_sync", { on: e.target.checked });
-  showToast(e.target.checked ? "占用时强制同步已开启（占用时 5 秒内持续重试）" : "占用时强制同步已关闭");
+  showToast(e.target.checked ? I18N.t("settings.forceSyncWhileBusyIsOnRetriesFor5SecondsWhileBusy") : I18N.t("settings.forceSyncWhileBusyIsOff"));
   loadClipboardSync();
 });
 // ---------- 剪贴板同步方式/条数自绘下拉（与默认AI 来源同款实现：
@@ -4920,19 +4956,19 @@ function setupMenuDropdown(btnId, menuId, options, getCurrent, onPick) {
   });
 }
 setupMenuDropdown("clip-mode-btn", "clip-mode-menu",
-  [["auto", "自动"], ["manual", "手动"]],
+  [["auto", I18N.t("common.automatic")], ["manual", I18N.t("common.manual")]],
   () => clipView.mode,
   async (v) => {
     await invoke("set_clipboard_sync_mode", { mode: v }).catch(() => {});
-    showToast(v === "manual" ? "已改成手动同步：复制的东西先攒着，按快捷键才发给对方" : "已改成自动同步：复制了马上发给对方");
+    showToast(v === "manual" ? I18N.t("settings.switchedToManualSyncCopiedContentIsHeldAndOnlySentWhenYouPress") : I18N.t("settings.switchedToAutomaticSyncCopiedContentIsSentImmediately"));
     loadClipboardSync();
   });
 setupMenuDropdown("clip-count-btn", "clip-count-menu",
-  [[1, "最新 1 条"], [2, "最新 2 条"], [3, "最新 3 条"], [5, "最新 5 条"]],
+  [[1, I18N.t("common.latest1")], [2, I18N.t("common.latest2")], [3, I18N.t("common.latest3")], [5, I18N.t("common.latest5")]],
   () => clipView.count,
   async (v) => {
     await invoke("set_clipboard_sync_count", { count: v }).catch(() => {});
-    showToast(`每次同步条数已设为：最新 ${v} 条`);
+    showToast(I18N.t("settings.syncCountSetToLatestItems", { v: v }));
     loadClipboardSync();
   });
 // ---------- 剪贴板同步上限：自动/手动各一份（QA 268 追加） ----------
@@ -4944,8 +4980,8 @@ const CLIP_MAX_PRESETS = [16, 32, 64, 128, 256, 512, 1024, 2048];
 let clipAutoMaxKb = 64;
 let clipManualMaxKb = 64;
 function clipMaxLabel(kb) {
-  if (kb === 64) return "64 KB（默认）";
-  if (kb === 2048) return "2048 KB（2MB）";
+  if (kb === 64) return I18N.t("common.n64KbDefault");
+  if (kb === 2048) return I18N.t("common.n2048Kb2Mb");
   return kb + " KB";
 }
 function renderClipMax(prefix, kb) {
@@ -4961,11 +4997,11 @@ function setupClipMax(prefix, cmd, name, getKb, applyKb) {
     try {
       await invoke(cmd, { kb });
       applyKb(kb);
-      showToast(`${name}已设为 ${kb} KB`);
-    } catch (e) { showToast(`保存${name}失败：` + e); }
+      showToast(I18N.t("common.setToKb", { name: name, kb: kb }));
+    } catch (e) { showToast(I18N.t("file.failedToSave", { name: name }) + e); }
   };
   setupMenuDropdown(prefix + "-btn", prefix + "-menu",
-    [...CLIP_MAX_PRESETS.map((n) => [n, clipMaxLabel(n)]), ["custom", "自定义…"]],
+    [...CLIP_MAX_PRESETS.map((n) => [n, clipMaxLabel(n)]), ["custom", I18N.t("common.custom")]],
     () => (CLIP_MAX_PRESETS.includes(getKb()) ? getKb() : "custom"),
     async (v) => {
       if (v === "custom") {
@@ -4980,7 +5016,7 @@ function setupClipMax(prefix, cmd, name, getKb, applyKb) {
     });
   $(prefix + "-save").addEventListener("click", async () => {
     const raw = Number($(prefix + "-input").value);
-    if (!Number.isInteger(raw)) { showToast("请输入 16–2048 之间的整数（KB）"); return; }
+    if (!Number.isInteger(raw)) { showToast(I18N.t("common.enterAnIntegerBetween16And2048Kb")); return; }
     const n = Math.min(2048, Math.max(16, raw));
     $(prefix + "-input").value = n;
     await save(n);
@@ -4989,9 +5025,9 @@ function setupClipMax(prefix, cmd, name, getKb, applyKb) {
     if (e.key === "Enter") { e.preventDefault(); $(prefix + "-save").click(); }
   });
 }
-setupClipMax("clip-auto-max", "set_clipboard_auto_max_kb", "自动同步上限",
+setupClipMax("clip-auto-max", "set_clipboard_auto_max_kb", I18N.t("settings.automaticSyncLimit"),
   () => clipAutoMaxKb, (kb) => { clipAutoMaxKb = kb; renderClipAutoMax(); });
-setupClipMax("clip-manual-max", "set_clipboard_manual_max_kb", "手动同步上限",
+setupClipMax("clip-manual-max", "set_clipboard_manual_max_kb", I18N.t("settings.manualSyncLimit"),
   () => clipManualMaxKb, (kb) => { clipManualMaxKb = kb; renderClipManualMax(); });
 // ---------- 开发者模式：经典蓝牙发送切片偏好（QA 266） ----------
 // 存后端设置 classic_send_slice："default"（8KB）/ "mtu"（跟随协商
@@ -5001,9 +5037,9 @@ setupClipMax("clip-manual-max", "set_clipboard_manual_max_kb", "手动同步上�
 let slicePref = "default";
 const SLICE_PRESETS = ["1024", "2048", "4096", "16384", "32768", "65536"];
 function slicePrefLabel(v) {
-  if (v === "mtu") return "跟随协商帧长";
-  if (v === "default") return "8192（默认）";
-  if (v === "65536") return "65536（整帧）";
+  if (v === "mtu") return I18N.t("common.followNegotiatedFrameSize");
+  if (v === "default") return I18N.t("common.n8192Default");
+  if (v === "65536") return I18N.t("common.n65536WholeFrame");
   return String(v);
 }
 function sliceMenuCurrent() {
@@ -5026,14 +5062,14 @@ async function saveSlicePref(v) {
     await invoke("set_send_slice_pref", { pref: v });
     slicePref = v;
     renderSlicePref();
-    showToast("发送切片已设为 " + slicePrefLabel(v) + "，下一次连接生效");
-  } catch (e) { showToast("保存发送切片失败：" + e); }
+    showToast(I18N.t("settings.sendSliceSizeSetTo") + slicePrefLabel(v) + I18N.t("conn.itTakesEffectOnTheNextConnection"));
+  } catch (e) { showToast(I18N.t("settings.failedToSaveTheSendSliceSize") + e); }
 }
 setupMenuDropdown("slice-mode-btn", "slice-mode-menu",
-  [["default", "8192（默认）"], ["mtu", "跟随协商帧长"],
+  [["default", I18N.t("common.n8192Default")], ["mtu", I18N.t("common.followNegotiatedFrameSize")],
    ["1024", "1024"], ["2048", "2048"], ["4096", "4096"],
-   ["16384", "16384"], ["32768", "32768"], ["65536", "65536（整帧）"],
-   ["custom", "自定义…"]],
+   ["16384", "16384"], ["32768", "32768"], ["65536", I18N.t("common.n65536WholeFrame")],
+   ["custom", I18N.t("common.custom")]],
   () => sliceMenuCurrent(),
   async (v) => {
     if (v === "custom") {
@@ -5048,7 +5084,7 @@ setupMenuDropdown("slice-mode-btn", "slice-mode-menu",
   });
 $("slice-custom-save").addEventListener("click", async () => {
   const raw = Number($("slice-custom-input").value);
-  if (!Number.isInteger(raw)) { showToast("请输入 512–65536 之间的整数"); return; }
+  if (!Number.isInteger(raw)) { showToast(I18N.t("common.enterAnIntegerBetween512And65536")); return; }
   const n = Math.min(65536, Math.max(512, raw));
   $("slice-custom-input").value = n;
   await saveSlicePref(String(n));
@@ -5062,7 +5098,7 @@ async function refreshDevMtu() {
   if (!el) return;
   try {
     const v = await invoke("get_classic_mtu");
-    el.textContent = v ? v + " 字节" : "—（未连接）";
+    el.textContent = v ? v + I18N.t("settings.bytes") : I18N.t("conn.notConnectedDash");
   } catch { el.textContent = "—"; }
 }
 // ---------- 输入框发送/换行键（v1.0.4 复测 #4，用户拍板自由录制）
@@ -5132,9 +5168,9 @@ function handleComposerKey(e, el, sendFn) {
 /** 占位提示与设置页录制框回显，跟当前设置保持一致。 */
 function paintComposerKeyHints() {
   const ci = $("input");
-  if (ci) ci.placeholder = `输入消息，${composerKeys.send} 发送，${composerKeys.newline} 换行`;
+  if (ci) ci.placeholder = I18N.t("chat.typeAMessageToSendForANewLine", { send: composerKeys.send, newline: composerKeys.newline });
   const ai = $("ai-input");
-  if (ai) ai.placeholder = `向 AI 提问，${composerKeys.send} 发送，${composerKeys.newline} 换行`;
+  if (ai) ai.placeholder = I18N.t("ai.askAiAQuestionToSendForANewLine", { send: composerKeys.send, newline: composerKeys.newline });
   const sk = $("send-key-input");
   if (sk && document.activeElement !== sk) sk.value = composerKeys.send;
   const nk = $("newline-key-input");
@@ -5153,7 +5189,7 @@ function wireComposerKeyRecorder(input, which) {
   input.addEventListener("focus", () => {
     recording = true;
     input.classList.add("recording");
-    input.value = "请按下组合键…";
+    input.value = I18N.t("common.pressAKeyCombination");
   });
   input.addEventListener("blur", () => {
     recording = false;
@@ -5167,18 +5203,18 @@ function wireComposerKeyRecorder(input, which) {
     if (e.key === "Escape") { input.blur(); return; }
     if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return; // 只按了修饰键，等主键
     if (e.key !== "Enter") {
-      showToast("只能设回车键的组合（如 Enter、Shift+Enter、Ctrl+Enter）");
+      showToast(I18N.t("common.onlyCombinationsBasedOnEnterAreAllowedEGEnterShiftEnterCtrlEnter"));
       return;
     }
     const combo = keyEventCombo(e);
     const other = which === "send" ? composerKeys.newline : composerKeys.send;
     if (combo === other) {
-      showToast("发送键和换行键不能相同");
+      showToast(I18N.t("file.theSendKeyAndTheNewlineKeyCannotBeTheSame"));
       return;
     }
     composerKeys[which] = combo;
     saveComposerKeys();
-    showToast(which === "send" ? `发送键已设为 ${combo}` : `换行键已设为 ${combo}`);
+    showToast(which === "send" ? I18N.t("file.sendKeySetTo", { combo: combo }) : I18N.t("common.newlineKeySetTo", { combo: combo }));
     input.blur();
   });
 }
@@ -5187,7 +5223,7 @@ wireComposerKeyRecorder($("newline-key-input"), "newline");
 $("composer-keys-reset")?.addEventListener("click", () => {
   composerKeys = { ...COMPOSER_KEY_DEFAULTS };
   saveComposerKeys();
-  showToast("发送/换行键已恢复默认：Enter 发送、Shift+Enter 换行");
+  showToast(I18N.t("file.sendNewlineKeysRestoredToDefaultEnterToSendShiftEnterForANewLine"));
 });
 paintComposerKeyHints();
 
@@ -5199,7 +5235,7 @@ const clipHotkeyInput = $("clip-hotkey-input");
 clipHotkeyInput.addEventListener("focus", () => {
   clipHotkeyRecording = true;
   clipHotkeyInput.classList.add("recording");
-  clipHotkeyInput.value = "请按下组合键…";
+  clipHotkeyInput.value = I18N.t("common.pressAKeyCombination");
 });
 clipHotkeyInput.addEventListener("blur", () => {
   clipHotkeyRecording = false;
@@ -5212,7 +5248,7 @@ clipHotkeyInput.addEventListener("keydown", async (e) => {
   if (e.key === "Escape") { clipHotkeyInput.blur(); return; }
   if (["Control", "Alt", "Shift", "Meta"].includes(e.key)) return; // 只按了修饰键，等主键
   if (!e.ctrlKey && !e.altKey && !e.metaKey) {
-    showToast("快捷键要带上 Ctrl 或 Alt 一起按，不然会跟平时打字冲突");
+    showToast(I18N.t("settings.theShortcutMustIncludeCtrlOrAltOrItWillConflictWithNormalTyping"));
     return;
   }
   const parts = [];
@@ -5227,30 +5263,30 @@ clipHotkeyInput.addEventListener("keydown", async (e) => {
   const combo = parts.join("+");
   try {
     await invoke("set_clipboard_sync_hotkey", { hotkey: combo });
-    showToast(`手动同步快捷键已设为 ${combo}`);
-  } catch (err) { showToast(String(err)); }
+    showToast(I18N.t("settings.manualSyncShortcutSetTo", { combo: combo }));
+  } catch (err) { showToast(humanizeWsaError(err)); }
   clipHotkeyInput.blur();
 });
 $("clip-hotkey-reset").addEventListener("click", async () => {
   try {
     await invoke("set_clipboard_sync_hotkey", { hotkey: "Ctrl+Alt+V" });
-    showToast("快捷键已恢复默认：Ctrl+Alt+V");
-  } catch (err) { showToast(String(err)); }
+    showToast(I18N.t("settings.shortcutRestoredToDefaultCtrlAltV"));
+  } catch (err) { showToast(humanizeWsaError(err)); }
   loadClipboardSync();
 });
 // ---------- 立即同步一次（按钮与全局快捷键共用结果口径） ----------
 function clipManualResultToast(v) {
   if (!v) return;
-  if (v.kind === "sent") showToast(v.count > 1 ? `已把最近 ${v.count} 条同步给对方` : "已同步给对方");
-  else if (v.kind === "not_connected") showToast("还没连接设备，先连上再同步");
-  else if (v.kind === "local_off") showToast("本机剪贴板同步还没开启");
-  else if (v.kind === "peer_off") showToast("对方还没开启剪贴板同步");
-  else if (v.kind === "empty") showToast("还没有可同步的内容，先复制点东西");
-  else if (v.kind === "occupied") showToast("剪贴板正被其他程序占用，这次没读到新内容，稍后再试");
+  if (v.kind === "sent") showToast(v.count > 1 ? I18N.t("settings.syncedTheLatestItemsToTheOtherSide", { count: v.count }) : I18N.t("settings.syncedToTheOtherSide"));
+  else if (v.kind === "not_connected") showToast(I18N.t("settings.noDeviceConnectedYetConnectFirstThenSync"));
+  else if (v.kind === "local_off") showToast(I18N.t("settings.clipboardSyncIsNotEnabledOnThisDevice"));
+  else if (v.kind === "peer_off") showToast(I18N.t("settings.theOtherSideHasNotEnabledClipboardSync"));
+  else if (v.kind === "empty") showToast(I18N.t("settings.nothingToSyncYetCopySomethingFirst"));
+  else if (v.kind === "occupied") showToast(I18N.t("settings.theClipboardIsBusyWithAnotherProgramNoNewContentWasReadThisTime"));
 }
 $("btn-clip-sync-now").addEventListener("click", async () => {
   try { clipManualResultToast(await invoke("sync_clipboard_now")); }
-  catch (e) { showToast("同步失败：" + e); }
+  catch (e) { showToast(I18N.t("settings.syncFailed") + e); }
 });
 $("local-api-toggle").addEventListener("change", async (e) => {
   await invoke("set_local_api", { enabled: e.target.checked, key: null });
@@ -5259,28 +5295,28 @@ $("local-api-toggle").addEventListener("change", async (e) => {
 $("btn-copy-api-addr").addEventListener("click", () => {
   navigator.clipboard
     .writeText($("local-api-addr").textContent)
-    .then(() => showToast("接口地址已复制"));
+    .then(() => showToast(I18N.t("settings.apiAddressCopied")));
 });
 $("btn-local-api-save").addEventListener("click", async () => {
   const v = $("local-api-key").value;
   if (!v) {
-    $("local-api-result").textContent = "密钥为空，未修改（清除请用清除按钮）";
+    $("local-api-result").textContent = I18N.t("settings.theKeyIsEmptyAndWasNotChangedUseTheClearButtonToRemoveIt");
     return;
   }
   await invoke("set_local_api", { enabled: $("local-api-toggle").checked, key: v });
   $("local-api-key").value = "";
-  $("local-api-result").textContent = "密钥已保存";
+  $("local-api-result").textContent = I18N.t("settings.keySaved");
   loadGatewaySettings();
 });
 $("btn-local-api-clear").addEventListener("click", async () => {
   await invoke("set_local_api", { enabled: $("local-api-toggle").checked, key: "" });
-  $("local-api-result").textContent = "密钥已清除";
+  $("local-api-result").textContent = I18N.t("settings.keyCleared");
   loadGatewaySettings();
 });
 $("btn-clean-cache").addEventListener("click", async () => {
   const freed = await invoke("clean_cache");
   $("store-result").textContent =
-    freed > 0 ? `已清理缓存，释放 ${fmtSize(freed)}` : "没有可清理的缓存";
+    freed > 0 ? I18N.t("settings.cacheClearedFreed", { v: fmtSize(freed) }) : I18N.t("settings.noCacheToClear");
   loadStorageStats();
 });
 // #14 清空聊天记录可选范围（v2.6.5）：先选范围（近 24 小时/近 7 天/
@@ -5290,22 +5326,19 @@ $("btn-clean-cache").addEventListener("click", async () => {
 // 且只删所选范围内消息关联的、位于应用下载目录里的实体文件——后端
 // 命令带 deleteFiles 参数执行，前端只传开关）；单会话清空（AI 会话
 // 菜单的「清空聊天记录」）复用同一对话框（会话模式），口径一致。
-const CLEAR_RANGES = {
-  "24h": "近 24 小时",
-  "7d": "近 7 天",
-  "30d": "近 30 天",
-  "all": "全部时间",
-};
+function clearRangeLabel(range) {
+  return { "24h": I18N.t("common.last24Hours"), "7d": I18N.t("common.last7Days"), "30d": I18N.t("common.last30Days"), "all": I18N.t("common.allTime") }[range] || range;
+}
 let clearMode = { kind: "range" }; // 或 { kind: "conversation", convId, title }
 /** 打开清空对话框：range=设置页按范围清；conversation=只清指定 AI 会话。
  * 勾选每次打开都复位为不勾（默认不删文件，用户每回显式决定）。 */
 function openClearModal(mode) {
   clearMode = mode;
   const conv = mode.kind === "conversation";
-  $("clear-title").textContent = conv ? `清空「${mode.title}」的聊天记录` : "清空聊天记录";
+  $("clear-title").textContent = conv ? I18N.t("chat.clearChatHistoryOf", { title: mode.title }) : I18N.t("chat.clearChatHistory");
   $("clear-desc").textContent = conv
-    ? "只清除本会话的消息，会话本身保留。此操作不可恢复。"
-    : "只清除所选范围内的消息，范围外的记录不动。此操作不可恢复。";
+    ? I18N.t("chat.onlyThisConversationSMessagesAreClearedTheConversationItselfIs")
+    : I18N.t("chat.onlyMessagesWithinTheSelectedRangeAreClearedRecordsOutsideThe");
   document.querySelector("#clear-modal .clear-range-list").classList.toggle("hidden", conv);
   $("clear-conv-go").classList.toggle("hidden", !conv);
   $("clear-delete-files").checked = false;
@@ -5314,14 +5347,14 @@ function openClearModal(mode) {
 /** 二次确认文案里的删文件说明（按当前模式写清作用域）。 */
 function clearFilesSuffix() {
   if (!$("clear-delete-files").checked) return "";
-  const scope = clearMode.kind === "conversation" ? "本会话消息关联的" : "所选范围内消息关联的";
-  return `已勾选「同时删除相关文件」：${scope}、应用下载目录里的文件也会一并删除，目录外的文件不受影响。`;
+  const scope = clearMode.kind === "conversation" ? I18N.t("chat.filesLinkedToThisConversationSMessages") : I18N.t("chat.filesLinkedToMessagesInTheSelectedRange");
+  return I18N.t("update.alsoDeleteRelatedFilesIsCheckedAndFilesInTheAppDownloadFolder", { scope: scope });
 }
 $("btn-clear-history").addEventListener("click", () => {
   // 流式进行中不许清（第三方评审采纳）：清完重拉会把正在写的流式
   // 气泡从文档上摘掉，后续分片写进脱离文档的节点、状态错乱
   if (state.aiGenerating || chatAiBusy || state.streamEl) {
-    showToast("AI 正在回复中，请等回复完成后再清空");
+    showToast(I18N.t("ai.aiIsStillReplyingWaitForItToFinishBeforeClearing"));
     return;
   }
   openClearModal({ kind: "range" });
@@ -5336,14 +5369,14 @@ document.querySelectorAll("#clear-modal .clear-range").forEach((b) => {
     const deleteFiles = $("clear-delete-files").checked;
     $("clear-modal").classList.add("hidden");
     const ok = await showConfirm(
-      `确定要清空${CLEAR_RANGES[range]}的聊天记录吗？范围内的消息、彩签归属、收藏与置顶都会一并清除，范围外的记录不受影响，此操作不可恢复。${clearFilesSuffix()}`,
-      "清空"
+      I18N.t("tag.clearTheChatHistoryOfMessagesInRangeAlongWithTheirTagsFavorites", { v: clearRangeLabel(range), v1: clearFilesSuffix() }),
+      I18N.t("chat.clear")
     );
     if (!ok) return;
     try {
       const r = await invoke("clear_chat_history", { range, deleteFiles });
-      const filesNote = r.files_deleted ? `，并删除 ${r.files_deleted} 个相关文件` : "";
-      $("store-result").textContent = `已清空 ${r.messages} 条聊天记录（${CLEAR_RANGES[range]}）${filesNote}`;
+      const filesNote = r.files_deleted ? I18N.t("file.andDeletedRelatedFiles", { files_deleted: r.files_deleted }) : "";
+      $("store-result").textContent = I18N.t("chat.clearedChatMessages2", { messages: r.messages, v: clearRangeLabel(range), filesNote: filesNote });
       // 列表按当前会话重新拉取（范围清理后旧渲染集必然过期）
       state.renderedChat.clear();
       state.renderedAi.clear();
@@ -5351,8 +5384,8 @@ document.querySelectorAll("#clear-modal .clear-range").forEach((b) => {
       await loadAiMessages();
       refreshRibbon();
       loadStorageStats();
-      showToast(`已清空 ${r.messages} 条聊天记录${filesNote}`);
-    } catch (e) { showToast("清空失败：" + e); }
+      showToast(I18N.t("chat.clearedChatMessages", { messages: r.messages, filesNote: filesNote }));
+    } catch (e) { showToast(I18N.t("chat.failedToClear") + e); }
   });
 });
 // 会话模式：只清指定 AI 会话（菜单入口复用同一对话框与同一勾选）
@@ -5361,37 +5394,37 @@ $("clear-conv-go").addEventListener("click", async () => {
   // 与菜单入口同一守卫：执行瞬间仍在生成就拦下（清完重拉会把正在写的
   // 流式气泡从文档上摘掉；旧版菜单两步武装在第二下时复查，本处等效）
   if (state.aiGenerating || chatAiBusy || state.streamEl) {
-    showToast("AI 正在回复中，请等回复完成后再清空");
+    showToast(I18N.t("ai.aiIsStillReplyingWaitForItToFinishBeforeClearing"));
     return;
   }
   const { convId } = clearMode;
   const deleteFiles = $("clear-delete-files").checked;
   $("clear-modal").classList.add("hidden");
   const ok = await showConfirm(
-    `确定要清空「${clearMode.title}」的聊天记录吗？本会话的消息、彩签归属、收藏与置顶都会一并清除，会话本身保留，此操作不可恢复。${clearFilesSuffix()}`,
-    "清空"
+    I18N.t("tag.clearTheChatHistoryOfThisConversationSMessagesAlongWithTheirTags", { title: clearMode.title, v: clearFilesSuffix() }),
+    I18N.t("chat.clear")
   );
   if (!ok) return;
   try {
     const r = await invoke("clear_ai_conversation_messages", { conversationId: convId, deleteFiles });
-    const filesNote = r.files_deleted ? `，并删除 ${r.files_deleted} 个相关文件` : "";
+    const filesNote = r.files_deleted ? I18N.t("file.andDeletedRelatedFiles", { files_deleted: r.files_deleted }) : "";
     if (state.aiConvId === convId) {
       state.renderedAi.clear();
       await loadAiMessages();
       refreshPinBar();
     }
-    showToast(`已清空 ${r.messages} 条聊天记录${filesNote}`);
-  } catch (e) { showToast("清空失败：" + e); }
+    showToast(I18N.t("chat.clearedChatMessages", { messages: r.messages, filesNote: filesNote }));
+  } catch (e) { showToast(I18N.t("chat.failedToClear") + e); }
 });
 
 // ---------- 导出 ----------
 /** 导出当前设备会话为 Markdown 文本文件（路径由保存对话框选定）。 */
 async function exportCurrentConv() {
-  if (!state.peerConvId) { showToast("还没有可导出的会话"); return; }
+  if (!state.peerConvId) { showToast(I18N.t("chat.noConversationToExportYet")); return; }
   const msgs = await invoke("list_messages", { conversationId: state.peerConvId, limit: 1000 });
-  const lines = ["# BlueLink 聊天记录", "", `导出时间：${new Date().toLocaleString("zh-CN")}`, ""];
+  const lines = [I18N.t("chat.bluelinkChatHistory"), "", I18N.t("chat.exported", { v: new Date().toLocaleString("zh-CN") }), ""];
   for (const m of msgs) {
-    const who = m.sender === "me" ? "我" : "对方";
+    const who = m.sender === "me" ? I18N.t("common.me") : I18N.t("conn.peer");
     // #11：导出同样按类型写——图片组清单 JSON 不许原样进导出文件
     const body = m.kind === "text" ? m.body : msgSummary(m, 200);
     lines.push(`- [${fmtDay(m.created_at)} ${fmtTime(m.created_at)}] ${who}：${body}`);
@@ -5400,19 +5433,19 @@ async function exportCurrentConv() {
   if (!path) return;
   await invoke("save_text_file", { path, content: lines.join("\n") });
 }
-$("btn-export").addEventListener("click", () => exportCurrentConv().catch((e) => showToast("导出失败：" + e)));
+$("btn-export").addEventListener("click", () => exportCurrentConv().catch((e) => showToast(I18N.t("chat.exportFailed") + e)));
 
 // ---------- 命令面板（Ctrl+K） ----------
 const paletteState = { items: [], sel: 0 };
 async function refreshPalette(q) {
   const items = [];
-  for (const [v, label] of [["chat", "聊天"], ["ai", "AI 对话"], ["tags", "标签总览"], ["favorites", "收藏"], ["settings", "设置"]])
-    items.push({ label: `打开：${label}`, run: () => { if (v === "chat") goChat(); else switchView(v); } });
-  if (state.connected) items.push({ label: "断开连接", run: () => $("btn-disconnect").click() });
-  if (state.peerConvId) items.push({ label: "导出当前会话", run: () => exportCurrentConv() });
+  for (const [v, label] of [["chat", I18N.t("common.chat")], ["ai", I18N.t("ai.aiChat")], ["tags", I18N.t("common.tagsOverview")], ["favorites", I18N.t("tag.favorite")], ["settings", I18N.t("settings.settings")]])
+    items.push({ label: I18N.t("common.open2", { label: label }), run: () => { if (v === "chat") goChat(); else switchView(v); } });
+  if (state.connected) items.push({ label: I18N.t("conn.disconnect2"), run: () => $("btn-disconnect").click() });
+  if (state.peerConvId) items.push({ label: I18N.t("chat.exportCurrentConversation"), run: () => exportCurrentConv() });
   try {
     for (const c of await invoke("list_categories"))
-      items.push({ label: `分类：${c.name}（${c.count} 条）`, run: () => { switchView("tags"); openCategoryDrawer(c.color); } });
+      items.push({ label: I18N.t("tag.categoryMessages", { name: c.name, count: c.count }), run: () => { switchView("tags"); openCategoryDrawer(c.color); } });
   } catch (_) { /* 忽略 */ }
   paletteState.items = items.filter((it) => !q || it.label.includes(q));
   paletteState.sel = 0;
@@ -5504,7 +5537,7 @@ async function wireEvents() {
     $("connect-status").textContent = state.connected ? "" : $("connect-status").textContent;
     // 连接页的已连接卡与胶囊：连上时已连接卡替换本机设备卡，断开时恢复
     if (state.connected) {
-      $("connected-name").textContent = state.peerName || "对方设备";
+      $("connected-name").textContent = state.peerName || I18N.t("conn.peerDevice");
       $("connected-sub").textContent = state.connectTransport ? transportName(state.connectTransport) : "";
       $("connected-card").classList.remove("hidden");
       $("my-card").classList.add("hidden");
@@ -5673,7 +5706,7 @@ async function wireEvents() {
   await listen("clipboard_manual_result", (e) => clipManualResultToast(e.payload));
   // 快捷键注册失败（被其他程序占用）：弹提示 + 刷新设置页未生效标记
   await listen("clipboard_hotkey_error", (e) => {
-    showToast(String(e.payload || "快捷键注册失败"));
+    showToast(humanizeWsaError(e.payload || I18N.t("settings.failedToRegisterTheShortcut")));
     loadClipboardSync();
   });
   await listen("reconnect_state", (e) => {
@@ -5683,29 +5716,29 @@ async function wireEvents() {
       state.linkState = "reconnecting"; // #17：重连中顶栏断开钮保留（可取消）
       syncOfflineUI();
       banner.classList.remove("hidden");
-      $("reconnect-text").textContent = `与 ${v.peer_name || "对方"} 的连接中断，正在自动重连…`;
+      $("reconnect-text").textContent = I18N.t("conn.connectionToWasLostReconnectingAutomatically", { v: v.peer_name || I18N.t("conn.peer") });
     } else if (v.state === "connected") {
       banner.classList.add("hidden");
-      showToast(`已自动重连到 ${v.peer_name || "对方"}`);
+      showToast(I18N.t("common.reconnectedToAutomatically", { v: v.peer_name || I18N.t("conn.peer") }));
     } else if (v.state === "background") {
       // QA 311：前台 180 秒耗尽转后台低频重连（每 60 秒一拨，
       // 无固定总上限）——横幅保持显示，不弹失败 toast。
       state.linkState = "reconnecting";
       syncOfflineUI();
       banner.classList.remove("hidden");
-      $("reconnect-text").textContent = `与 ${v.peer_name || "对方"} 的连接中断，对方暂时无响应，正在后台重连…`;
+      $("reconnect-text").textContent = I18N.t("conn.connectionToWasLostTheOtherSideIsNotRespondingForNowReconnecting", { v: v.peer_name || I18N.t("conn.peer") });
     } else if (v.state === "gave_up") {
       // 防御分支：服务层 QA 311 起不再发 gave_up（改发 background），
       // 旧后端/旧事件仍到时按原口径处理。
       state.linkState = "off";
       syncOfflineUI();
       banner.classList.add("hidden");
-      showToast(`自动重连失败：未能恢复与 ${v.peer_name || "对方"} 的连接，请手动重连`);
+      showToast(I18N.t("conn.automaticReconnectFailedCouldNotRestoreTheConnectionToPlease", { v: v.peer_name || I18N.t("conn.peer") }));
     }
   });
   await listen("clipboard_synced", (e) => {
-    const kind = e.payload && e.payload.kind === "image" ? "图片" : "文字";
-    $("clip-sync-status").textContent = `已同步（刚刚收到${kind}）`;
+    const kind = e.payload && e.payload.kind === "image" ? I18N.t("file.image") : I18N.t("common.text");
+    $("clip-sync-status").textContent = I18N.t("settings.syncedJustReceived", { kind: kind });
   });
   // #2（v2.6.6）：传输事件一律先记账（state.transfers 权威账）再
   // 按账绘制；气泡不在场（还没渲染/已重渲染）不丢事件，气泡迟建
@@ -5805,6 +5838,67 @@ document.querySelectorAll("#theme-seg button").forEach((b) =>
     applyTheme(b.dataset.themeSet);
   }));
 
+// ---------- 语言（QA 323）：选项由注册表动态生成，新增语言只需加资源
+// 文件并在 index.html 注册一行 <script>；偏好存 localStorage["bl-locale"]，
+// 切换后 setLocale 持久化并经 onLocaleChange 全界面重绘。
+function paintLocaleSeg() {
+  document.querySelectorAll("#locale-seg button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.localeSet === I18N.getLocale()));
+}
+function buildLocaleSeg() {
+  const seg = $("locale-seg");
+  if (!seg) return;
+  seg.innerHTML = "";
+  for (const { code, name } of I18N.supported()) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.dataset.localeSet = code;
+    b.textContent = name;
+    b.addEventListener("click", () => I18N.setLocale(code));
+    seg.appendChild(b);
+  }
+  paintLocaleSeg();
+}
+
+// 语言切换后全界面重绘（QA 323）：静态文案由 setLocale 已回填；
+// 这里重绘所有 JS 渲染的动态文案（状态、列表、消息、设置值、弹窗标题）。
+async function rerenderAll() {
+  I18N.applyStatic(document);
+  paintLocaleSeg();
+  paintComposerKeyHints();
+  applyAside();
+  syncPeerHead();
+  refreshBtState();
+  updateStepsCard(!!state.lastPeer);
+  loadConversations();
+  refreshRibbon();
+  if (state.view === "chat") loadChatMessages();
+  else if (state.view === "ai") { loadAiConversations(); loadAiMessages(); }
+  else if (state.view === "tags") loadCategoryList();
+  else if (state.view === "favorites") loadFavList();
+  else if (state.view === "settings") loadSettings();
+  refreshPinBar();
+  renderSlicePref();
+  renderClipAutoMax();
+  renderClipManualMax();
+  updateAiState();
+  syncTransportSeg();
+  loadGatewaySettings();
+  loadClipboardSync();
+  if (lastStorageStats) paintStorageStats(lastStorageStats);
+  paintTitlePinBtn(winPinned);
+  try { const w = tbWindow(); if (w) paintMaxBtn(await w.isMaximized()); } catch (_) { /* 忽略 */ }
+  if (drawerOpen && drawerColor !== null) openCategoryDrawer(drawerColor);
+  if (!$("clear-modal").classList.contains("hidden")) {
+    const checked = $("clear-delete-files").checked;
+    openClearModal(clearMode);
+    $("clear-delete-files").checked = checked;
+  }
+  if (updPhase === "found" && updFound) presentUpdateFound(updFound.version, updFound.notes, updFound.viaRelay);
+  else if (updPhase === "downloaded") updSetStatus(I18N.t("update.newVersionDownloadedWaitingToInstall"));
+  else if (updPhase === "downloading") updSetStatus(I18N.t(relayCtx ? "update.updatingViaTheBluetoothRelay" : "update.downloadingTheNewVersion"));
+}
+
 // ---------- 软件更新（v2.5.2）：仅手动触发，平时绝不自动联网检查 ----------
 // 流程：点「检查更新」→ 查 GitHub 已发布版 latest.json（草稿不会被推送）→
 // 已是最新给明确提示；发现新版弹窗（版本号+说明全文渲染）→「立即更新」下载
@@ -5812,6 +5906,7 @@ document.querySelectorAll("#theme-seg button").forEach((b) =>
 // 下载完成再确认 → 安装并自动重启。签名校验由 updater 插件按公钥执行。
 let updHandle = null;   // check() 返回的 Update 对象
 let updPhase = "idle";  // idle | found | downloading | downloaded | installing
+let updFound = null;    // 最近一次发现的新版（版本+说明+是否中继，供语言切换后重绘更新框）
 let updAbandoned = false;
 // 中继更新上下文（经蓝牙对端代下安装包）：非空时更新框走中继流程，
 // 与直连的 updHandle 互斥。reqId/transferId 用于对账传输事件，
@@ -5862,18 +5957,18 @@ function friendlyUpdError(e) {
   // 文件 → 网络。原文由调用方记进运行日志备查。
   // ③ 签名/内容校验失败：更新文件下到了但验不过——单独说清。
   if (/signature|verify|invalid.*(sig|content)|checksum/i.test(s)) {
-    return "更新文件校验没有通过，已取消更新。请稍后再试；如果反复出现，请反馈这个问题。";
+    return I18N.t("update.theUpdateFileFailedVerificationSoTheUpdateWasCancelledPleaseTry");
   }
   // ② 服务器通了但没有更新文件：当前正式版发布时还没有附带更新
   // 文件（latest.json），检查更新暂时用不了——不是你的网络问题。
   if (/valid release JSON|release JSON|404|not found/i.test(s)) {
-    return "当前正式版还没有包含更新文件，暂时无法通过应用内更新。等下一个正式版发布后即可使用。";
+    return I18N.t("update.theCurrentReleaseDoesNotIncludeAnUpdateFileYetSoInAppUpdateIs");
   }
   // ① 连不上服务器：只说网络。
   if (/network|error sending request|dns|connect|timed out|timeout|unreachable|offline/i.test(s)) {
-    return "连不上更新服务器，请检查网络后重试。";
+    return I18N.t("update.couldNotReachTheUpdateServerCheckYourNetworkAndTryAgain");
   }
-  return s.slice(0, 80) || "未知错误";
+  return s.slice(0, 80) || I18N.t("common.unknownError");
 }
 
 /** 版本号比较：a 比 b 新返回 true（按点分数字段逐段比，缺段补 0）。 */
@@ -5899,21 +5994,22 @@ function isNetworkUpdError(e) {
  * viaRelay 时状态行按用户定案只写「正在通过蓝牙通道中继更新」。 */
 function presentUpdateFound(version, notes, viaRelay) {
   updPhase = "found";
+  updFound = { version: version, notes: notes, viaRelay: viaRelay };
   updAbandoned = false;
-  $("update-title").textContent = `发现新版本 v${version}`;
+  $("update-title").textContent = I18N.t("update.newVersionVFound", { version: version });
   const notesEl = $("update-notes");
   // 说明全文呈现（Markdown 子集渲染，见 renderReleaseNotes），不再截断
   const n = (notes || "").trim();
   if (n) notesEl.innerHTML = renderReleaseNotes(n);
-  else notesEl.textContent = "（此版本未附更新说明）";
+  else notesEl.textContent = I18N.t("update.noReleaseNotesForThisVersion");
   notesEl.scrollTop = 0;
   $("update-progress-wrap").classList.add("hidden");
-  $("update-action").textContent = "立即更新";
+  $("update-action").textContent = I18N.t("update.updateNow");
   $("update-action").disabled = false;
-  $("update-cancel").textContent = "以后再说";
+  $("update-cancel").textContent = I18N.t("common.later");
   $("update-cancel").disabled = false;
   $("update-modal").classList.remove("hidden");
-  updSetStatus(viaRelay ? "正在通过蓝牙通道中继更新" : `发现新版本 v${version}`);
+  updSetStatus(viaRelay ? I18N.t("update.updatingViaTheBluetoothRelay") : I18N.t("update.newVersionVFound", { version: version }));
 }
 
 /** 直连失败后的中继分流（用户定案）：连着对端且对端支持中继 →
@@ -5922,30 +6018,30 @@ async function relayCheckFallback() {
   let st = null;
   try { st = await invoke("relay_update_status"); } catch (_) { /* 状态拿不到按未连接处理 */ }
   if (!st || !st.connected) {
-    updSetStatus("检查失败，请稍后再试");
-    showToast("检查更新失败：无网络且未连接对端，无法检查更新；连接外网机后可通过蓝牙中继更新");
+    updSetStatus(I18N.t("common.checkFailedPleaseTryAgainLater"));
+    showToast(I18N.t("update.failedToCheckForUpdatesNoNetworkAndNoPeerConnectedSoTheUpdate"));
     return;
   }
   if (!st.peer_relay) {
-    updSetStatus("检查失败，请稍后再试");
-    showToast("对端版本过旧，不支持中继更新");
+    updSetStatus(I18N.t("common.checkFailedPleaseTryAgainLater"));
+    showToast(I18N.t("update.thePeerSVersionIsTooOldAndDoesNotSupportRelayUpdates"));
     return;
   }
-  updSetStatus("正在通过蓝牙通道中继更新");
+  updSetStatus(I18N.t("update.updatingViaTheBluetoothRelay"));
   let info;
   try {
     info = await invoke("relay_update_check");
   } catch (e) {
-    updSetStatus("检查失败，请稍后再试");
+    updSetStatus(I18N.t("common.checkFailedPleaseTryAgainLater"));
     invoke("log_frontend", { msg: "中继检查更新失败：" + String((e && e.message) || e || "") }).catch(() => {});
-    showToast("中继检查更新失败：" + String((e && e.message) || e || "").slice(0, 80));
+    showToast(I18N.t("update.failedToCheckForUpdatesViaRelay") + String((e && e.message) || e || "").slice(0, 80));
     return;
   }
   let cur = "";
   try { cur = await window.__TAURI__.app.getVersion(); } catch (_) { /* 拿不到版本按有新版呈现，不误判已最新 */ }
   if (cur && !isNewerVersion(info.version, cur)) {
-    updSetStatus("已是最新版本");
-    showToast("已是最新版本");
+    updSetStatus(I18N.t("update.alreadyOnTheLatestVersion"));
+    showToast(I18N.t("update.alreadyOnTheLatestVersion"));
     return;
   }
   relayCtx = {
@@ -5970,12 +6066,12 @@ async function relayUpdateAction() {
     updPhase = "downloading";
     ctx.abandoned = false;
     $("update-action").disabled = true;
-    $("update-cancel").textContent = "取消";
+    $("update-cancel").textContent = I18N.t("common.cancel");
     $("update-cancel").disabled = false;
     $("update-progress-wrap").classList.remove("hidden");
     $("update-progress-bar").style.transform = "scaleX(0)";
-    $("update-progress-text").textContent = "正在通过蓝牙通道中继更新…";
-    updSetStatus("正在通过蓝牙通道中继更新");
+    $("update-progress-text").textContent = I18N.t("update.updatingViaTheBluetoothRelay2");
+    updSetStatus(I18N.t("update.updatingViaTheBluetoothRelay"));
     try {
       // 此调用等对端下完包并开始回传才返回（对端下载慢时这里久等，
       // 界面文案已写明走蓝牙中继，不会让用户误以为卡死）
@@ -5988,8 +6084,8 @@ async function relayUpdateAction() {
         relayCtx = null;
         updPhase = "idle";
         $("update-modal").classList.add("hidden");
-        updSetStatus("检查失败，请稍后再试");
-        showToast("对端取回的更新版本与所示版本不一致，已取消更新");
+        updSetStatus(I18N.t("common.checkFailedPleaseTryAgainLater"));
+        showToast(I18N.t("update.theVersionFetchedFromThePeerDoesNotMatchTheOneShownTheUpdateWas"));
         return;
       }
       // 验签改用与包同一次快照的签名（防两次请求间发布变化错位）
@@ -6004,13 +6100,13 @@ async function relayUpdateAction() {
       updPhase = "found";
       $("update-action").disabled = false;
       $("update-progress-wrap").classList.add("hidden");
-      showToast("中继下载失败：" + String((e && e.message) || e || "").slice(0, 80));
+      showToast(I18N.t("update.relayDownloadFailed") + String((e && e.message) || e || "").slice(0, 80));
     }
   } else if (updPhase === "downloaded") {
     updPhase = "installing";
     $("update-action").disabled = true;
     $("update-cancel").disabled = true;
-    $("update-action").textContent = "正在安装…";
+    $("update-action").textContent = I18N.t("common.installing");
     try {
       await invoke("install_update_package", { path: ctx.path, signature: ctx.signature, expectedVersion: ctx.version });
       // 成功时本进程随即退出，不会走到这里之后
@@ -6018,8 +6114,8 @@ async function relayUpdateAction() {
       updPhase = "downloaded";
       $("update-action").disabled = false;
       $("update-cancel").disabled = false;
-      $("update-action").textContent = "安装并重启";
-      showToast("安装失败：" + String((e && e.message) || e || "").slice(0, 80));
+      $("update-action").textContent = I18N.t("update.installAndRestart");
+      showToast(I18N.t("common.installationFailed") + String((e && e.message) || e || "").slice(0, 80));
     }
   }
 }
@@ -6040,7 +6136,7 @@ function relayOnProgress(transferId, msgId, received, total) {
   if (total > 0) {
     const pct = Math.min(100, Math.round((received / total) * 100));
     $("update-progress-bar").style.transform = `scaleX(${pct / 100})`;
-    $("update-progress-text").textContent = `正在通过蓝牙通道中继更新… ${pct}%`;
+    $("update-progress-text").textContent = I18N.t("update.updatingViaTheBluetoothRelay3", { pct: pct });
   }
 }
 
@@ -6055,12 +6151,12 @@ function relayOnState(transferId, msgId, tstate) {
   relayCtx.transferId = transferId;
   if (updPhase !== "downloading") return;
   if (tstate === "verifying") {
-    $("update-progress-text").textContent = "正在校验更新包…";
+    $("update-progress-text").textContent = I18N.t("update.verifyingTheUpdatePackage");
   } else if (tstate === "verify_failed" || tstate === "save_failed" || tstate === "cancelled") {
     updPhase = "found";
     $("update-action").disabled = false;
     $("update-progress-wrap").classList.add("hidden");
-    showToast(tstate === "cancelled" ? "中继传输已取消" : tstate === "save_failed" ? "更新包保存失败，已保留已传部分，重试将续传" : "中继传输校验失败，请重试");
+    showToast(tstate === "cancelled" ? I18N.t("file.relayTransferCancelled") : tstate === "save_failed" ? I18N.t("update.failedToSaveTheUpdatePackageThePartAlreadyReceivedIsKeptAnd") : I18N.t("file.relayTransferVerificationFailedPleaseRetry"));
   }
 }
 
@@ -6075,7 +6171,7 @@ async function relayOnPackageReady(p) {
   }
   if (updPhase !== "downloading") return;
   ctx.path = p.path;
-  $("update-progress-text").textContent = "正在校验更新包签名…";
+  $("update-progress-text").textContent = I18N.t("update.verifyingTheUpdatePackageSignature");
   try {
     await invoke("verify_update_package", { path: p.path, signature: ctx.signature, expectedVersion: ctx.version });
   } catch (err) {
@@ -6083,21 +6179,21 @@ async function relayOnPackageReady(p) {
     relayCtx = null;
     updPhase = "idle";
     $("update-modal").classList.add("hidden");
-    updSetStatus("更新包签名校验未通过，已取消更新");
+    updSetStatus(I18N.t("update.theUpdatePackageSignatureFailedVerificationTheUpdateWasCancelled"));
     invoke("log_frontend", { msg: "中继更新包验签失败：" + String((err && err.message) || err || "") }).catch(() => {});
-    showToast("更新包签名校验未通过，已取消更新");
+    showToast(I18N.t("update.theUpdatePackageSignatureFailedVerificationTheUpdateWasCancelled"));
     return;
   }
   if (relayCtx !== ctx || ctx.abandoned) return;
   updPhase = "downloaded";
-  $("update-title").textContent = "下载完成";
-  $("update-notes").textContent = "新版本已通过蓝牙中继接收并校验通过。点「安装并重启」将自动完成安装并重新打开 BlueLink。";
+  $("update-title").textContent = I18N.t("update.downloadComplete");
+  $("update-notes").textContent = I18N.t("update.theNewVersionWasReceivedViaTheBluetoothRelayAndVerifiedClick");
   $("update-progress-wrap").classList.add("hidden");
-  $("update-action").textContent = "安装并重启";
+  $("update-action").textContent = I18N.t("update.installAndRestart");
   $("update-action").disabled = false;
-  $("update-cancel").textContent = "以后再说";
+  $("update-cancel").textContent = I18N.t("common.later");
   $("update-cancel").disabled = false;
-  updSetStatus("新版本已下载，待安装");
+  updSetStatus(I18N.t("update.newVersionDownloadedWaitingToInstall"));
 }
 
 /** QA 284：插件流程发现安装目录不可写时切换到自取包流程（所示
@@ -6123,12 +6219,12 @@ async function directUpdateAction() {
     updPhase = "downloading";
     ctx.abandoned = false;
     $("update-action").disabled = true;
-    $("update-cancel").textContent = "取消";
+    $("update-cancel").textContent = I18N.t("common.cancel");
     $("update-cancel").disabled = false;
     $("update-progress-wrap").classList.remove("hidden");
     $("update-progress-bar").style.transform = "scaleX(0)";
-    $("update-progress-text").textContent = "正在下载…";
-    updSetStatus("正在下载新版本");
+    $("update-progress-text").textContent = I18N.t("update.downloading");
+    updSetStatus(I18N.t("update.downloadingTheNewVersion"));
     let res;
     try {
       res = await invoke("direct_update_fetch");
@@ -6137,7 +6233,7 @@ async function directUpdateAction() {
       updPhase = "found";
       $("update-action").disabled = false;
       $("update-progress-wrap").classList.add("hidden");
-      showToast("下载失败：" + String((e && e.message) || e || "").slice(0, 80));
+      showToast(I18N.t("update.downloadFailed") + String((e && e.message) || e || "").slice(0, 80));
       return;
     }
     if (directCtx !== ctx || ctx.abandoned) {
@@ -6151,13 +6247,13 @@ async function directUpdateAction() {
       directCtx = null;
       updPhase = "idle";
       $("update-modal").classList.add("hidden");
-      updSetStatus("检查失败，请稍后再试");
-      showToast("取回的更新版本与所示版本不一致，已取消更新");
+      updSetStatus(I18N.t("common.checkFailedPleaseTryAgainLater"));
+      showToast(I18N.t("update.theFetchedUpdateVersionDoesNotMatchTheOneShownTheUpdateWas"));
       return;
     }
     ctx.path = res.path;
     ctx.signature = res.signature;
-    $("update-progress-text").textContent = "正在校验更新包签名…";
+    $("update-progress-text").textContent = I18N.t("update.verifyingTheUpdatePackageSignature");
     try {
       await invoke("verify_update_package", { path: ctx.path, signature: ctx.signature, expectedVersion: ctx.version });
     } catch (err) {
@@ -6165,26 +6261,26 @@ async function directUpdateAction() {
       directCtx = null;
       updPhase = "idle";
       $("update-modal").classList.add("hidden");
-      updSetStatus("更新包签名校验未通过，已取消更新");
+      updSetStatus(I18N.t("update.theUpdatePackageSignatureFailedVerificationTheUpdateWasCancelled"));
       invoke("log_frontend", { msg: "直连自取包验签失败：" + String((err && err.message) || err || "") }).catch(() => {});
-      showToast("更新包签名校验未通过，已取消更新");
+      showToast(I18N.t("update.theUpdatePackageSignatureFailedVerificationTheUpdateWasCancelled"));
       return;
     }
     if (directCtx !== ctx || ctx.abandoned) return;
     updPhase = "downloaded";
-    $("update-title").textContent = "下载完成";
-    $("update-notes").textContent = "新版本已下载并校验通过。点「安装并重启」将自动完成安装（会弹出一次系统管理员授权）并重新打开 BlueLink。";
+    $("update-title").textContent = I18N.t("update.downloadComplete");
+    $("update-notes").textContent = I18N.t("update.theNewVersionWasDownloadedAndVerifiedClickInstallAndRestartTo");
     $("update-progress-wrap").classList.add("hidden");
-    $("update-action").textContent = "安装并重启";
+    $("update-action").textContent = I18N.t("update.installAndRestart");
     $("update-action").disabled = false;
-    $("update-cancel").textContent = "以后再说";
+    $("update-cancel").textContent = I18N.t("common.later");
     $("update-cancel").disabled = false;
-    updSetStatus("新版本已下载，待安装");
+    updSetStatus(I18N.t("update.newVersionDownloadedWaitingToInstall"));
   } else if (updPhase === "downloaded") {
     updPhase = "installing";
     $("update-action").disabled = true;
     $("update-cancel").disabled = true;
-    $("update-action").textContent = "正在安装…";
+    $("update-action").textContent = I18N.t("common.installing");
     try {
       await invoke("install_update_package", { path: ctx.path, signature: ctx.signature, expectedVersion: ctx.version });
       // 成功时本进程随即退出，不会走到这里之后
@@ -6192,8 +6288,8 @@ async function directUpdateAction() {
       updPhase = "downloaded";
       $("update-action").disabled = false;
       $("update-cancel").disabled = false;
-      $("update-action").textContent = "安装并重启";
-      showToast("安装失败：" + String((e && e.message) || e || "").slice(0, 80));
+      $("update-action").textContent = I18N.t("update.installAndRestart");
+      showToast(I18N.t("common.installationFailed") + String((e && e.message) || e || "").slice(0, 80));
     }
   }
 }
@@ -6209,9 +6305,9 @@ if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen)
     if (total > 0) {
       const pct = Math.min(100, Math.round((got / total) * 100));
       $("update-progress-bar").style.transform = `scaleX(${pct / 100})`;
-      $("update-progress-text").textContent = `正在下载… ${pct}%`;
+      $("update-progress-text").textContent = I18N.t("update.downloading2", { pct: pct });
     } else {
-      $("update-progress-text").textContent = `正在下载… ${Math.round(got / 1024)} KB`;
+      $("update-progress-text").textContent = I18N.t("update.downloadingKb", { v: Math.round(got / 1024) });
     }
   }).catch(() => {});
 }
@@ -6220,14 +6316,14 @@ $("btn-check-update").addEventListener("click", async () => {
   const btn = $("btn-check-update");
   if (btn.disabled) return;
   btn.disabled = true;
-  updSetStatus("正在检查更新…");
+  updSetStatus(I18N.t("update.checkingForUpdates"));
   try {
     const updater = window.__TAURI__.updater;
-    if (!updater || !updater.check) throw new Error("更新组件不可用");
+    if (!updater || !updater.check) throw new Error(I18N.t("update.theUpdateComponentIsUnavailable"));
     const update = await updater.check();
     if (!update) {
-      updSetStatus("已是最新版本");
-      showToast("已是最新版本");
+      updSetStatus(I18N.t("update.alreadyOnTheLatestVersion"));
+      showToast(I18N.t("update.alreadyOnTheLatestVersion"));
       return;
     }
     updHandle = update;
@@ -6242,8 +6338,8 @@ $("btn-check-update").addEventListener("click", async () => {
     if (isNetworkUpdError(e)) {
       await relayCheckFallback();
     } else {
-      updSetStatus("检查失败，请稍后再试");
-      showToast("检查更新失败：" + friendlyUpdError(e));
+      updSetStatus(I18N.t("common.checkFailedPleaseTryAgainLater"));
+      showToast(I18N.t("update.failedToCheckForUpdates") + friendlyUpdError(e));
     }
   } finally {
     btn.disabled = false;
@@ -6254,15 +6350,15 @@ $("btn-check-update").addEventListener("click", async () => {
 // 路径，成败都走统一 toast，不静默）
 $("author-email").addEventListener("dblclick", async (e) => {
   const text = e.currentTarget.textContent.trim();
-  try { await navigator.clipboard.writeText(text); showToast("邮箱已复制"); }
-  catch (_) { showToast("复制失败：当前系统剪贴板不可用"); }
+  try { await navigator.clipboard.writeText(text); showToast(I18N.t("common.emailAddressCopied")); }
+  catch (_) { showToast(I18N.t("settings.copyFailedTheSystemClipboardIsUnavailable")); }
 });
 
 // ② 设置页「项目」地址：点开走系统浏览器（后端 open_url 只放行 http/https）
 $("project-link").addEventListener("click", async (e) => {
   e.preventDefault();
   try { await invoke("open_external_url", { url: "https://github.com/123zpc/BlueLink-Refactor" }); }
-  catch (err) { showToast("打开失败：" + err); }
+  catch (err) { showToast(I18N.t("common.failedToOpen") + humanizeWsaError(err)); }
 });
 
 $("update-cancel").addEventListener("click", () => {
@@ -6270,8 +6366,8 @@ $("update-cancel").addEventListener("click", () => {
     // 自取包取消：下载是单次调用掐不断，只置放弃标记——调用返回后
     // directUpdateAction 会发现上下文已弃、清掉无主包不安装
     directCtx.abandoned = true;
-    if (updPhase === "downloading") updSetStatus("已取消更新");
-    if (updPhase === "found") updSetStatus("仅手动检查，不会自动联网");
+    if (updPhase === "downloading") updSetStatus(I18N.t("update.updateCancelled"));
+    if (updPhase === "found") updSetStatus(I18N.t("common.manualCheckOnlyItWillNotGoOnlineAutomatically"));
     directCtx = null;
     $("update-modal").classList.add("hidden");
     return;
@@ -6284,14 +6380,14 @@ $("update-cancel").addEventListener("click", () => {
     if (updPhase === "downloading" && relayCtx.transferId) {
       invoke("cancel_transfer", { transferId: relayCtx.transferId, msgId: relayCtx.msgId || "" }).catch(() => {});
     }
-    if (updPhase === "downloading") updSetStatus("已取消更新");
-    if (updPhase === "found") updSetStatus("仅手动检查，不会自动联网");
+    if (updPhase === "downloading") updSetStatus(I18N.t("update.updateCancelled"));
+    if (updPhase === "found") updSetStatus(I18N.t("common.manualCheckOnlyItWillNotGoOnlineAutomatically"));
     relayCtx = null;
     $("update-modal").classList.add("hidden");
     return;
   }
-  if (updPhase === "downloading") { updAbandoned = true; updSetStatus("已取消更新"); }
-  if (updPhase === "found") updSetStatus("仅手动检查，不会自动联网");
+  if (updPhase === "downloading") { updAbandoned = true; updSetStatus(I18N.t("update.updateCancelled")); }
+  if (updPhase === "found") updSetStatus(I18N.t("common.manualCheckOnlyItWillNotGoOnlineAutomatically"));
   $("update-modal").classList.add("hidden");
 });
 
@@ -6308,12 +6404,12 @@ $("update-action").addEventListener("click", async () => {
     updPhase = "downloading";
     updAbandoned = false;
     $("update-action").disabled = true;
-    $("update-cancel").textContent = "取消";
+    $("update-cancel").textContent = I18N.t("common.cancel");
     $("update-progress-wrap").classList.remove("hidden");
     const bar = $("update-progress-bar");
     const text = $("update-progress-text");
     bar.style.transform = "scaleX(0)";
-    text.textContent = "正在下载…";
+    text.textContent = I18N.t("update.downloading");
     let total = 0;
     let got = 0;
     try {
@@ -6324,9 +6420,9 @@ $("update-action").addEventListener("click", async () => {
           if (total > 0) {
             const pct = Math.min(100, Math.round((got / total) * 100));
             bar.style.transform = `scaleX(${pct / 100})`;
-            text.textContent = `正在下载… ${pct}%`;
+            text.textContent = I18N.t("update.downloading2", { pct: pct });
           } else {
-            text.textContent = `正在下载… ${Math.round(got / 1024)} KB`;
+            text.textContent = I18N.t("update.downloadingKb", { v: Math.round(got / 1024) });
           }
         }
       });
@@ -6334,23 +6430,23 @@ $("update-action").addEventListener("click", async () => {
       updPhase = "found";
       $("update-action").disabled = false;
       $("update-progress-wrap").classList.add("hidden");
-      showToast("下载失败：" + friendlyUpdError(e));
+      showToast(I18N.t("update.downloadFailed") + friendlyUpdError(e));
       return;
     }
     if (updAbandoned) { updPhase = "idle"; updHandle = null; return; }
     updPhase = "downloaded";
-    $("update-title").textContent = "下载完成";
-    $("update-notes").textContent = "新版本已下载完成。点「安装并重启」将自动完成安装并重新打开 BlueLink。";
+    $("update-title").textContent = I18N.t("update.downloadComplete");
+    $("update-notes").textContent = I18N.t("update.theNewVersionHasFinishedDownloadingClickInstallAndRestartTo");
     $("update-progress-wrap").classList.add("hidden");
-    $("update-action").textContent = "安装并重启";
+    $("update-action").textContent = I18N.t("update.installAndRestart");
     $("update-action").disabled = false;
-    $("update-cancel").textContent = "以后再说";
-    updSetStatus("新版本已下载，待安装");
+    $("update-cancel").textContent = I18N.t("common.later");
+    updSetStatus(I18N.t("update.newVersionDownloadedWaitingToInstall"));
   } else if (updPhase === "downloaded") {
     updPhase = "installing";
     $("update-action").disabled = true;
     $("update-cancel").disabled = true;
-    $("update-action").textContent = "正在安装…";
+    $("update-action").textContent = I18N.t("common.installing");
     try {
       await updHandle.install();
       await invoke("restart_app");
@@ -6358,8 +6454,8 @@ $("update-action").addEventListener("click", async () => {
       updPhase = "downloaded";
       $("update-action").disabled = false;
       $("update-cancel").disabled = false;
-      $("update-action").textContent = "安装并重启";
-      showToast("安装失败：" + friendlyUpdError(e));
+      $("update-action").textContent = I18N.t("update.installAndRestart");
+      showToast(I18N.t("common.installationFailed") + friendlyUpdError(e));
     }
   }
 });
@@ -6385,13 +6481,13 @@ function paintTitlePinBtn(on) {
   const b = $("tb-pin");
   if (!b) return;
   b.classList.toggle("on", !!on);
-  b.title = on ? "取消窗口置顶" : "窗口置顶";
+  b.title = on ? I18N.t("tag.unpinWindow") : I18N.t("tag.pinWindow");
 }
 function paintMaxBtn(maxed) {
   const b = $("tb-max");
   if (!b) return;
   b.querySelector("use").setAttribute("href", maxed ? "#i-win-restore" : "#i-win-max");
-  b.title = maxed ? "还原" : "最大化";
+  b.title = maxed ? I18N.t("window.restore") : I18N.t("window.maximize");
 }
 // QA 317：窗口接口失败要报出来，不许静默吞掉——v1.2.8 的图钉/最小化/
 // 最大化/关闭全灭就是 catch (_) {} 把 ACL 拒绝吞了，用户只看到按钮
@@ -6410,11 +6506,11 @@ async function setWinPinned(on) {
       winPinned = prev;
       localStorage.setItem("bl-always-on-top", winPinned ? "1" : "0");
       paintTitlePinBtn(winPinned);
-      showToast("窗口置顶失败：" + winErrText(e));
+      showToast(I18N.t("tag.failedToPinTheWindow") + winErrText(e));
       return;
     }
   }
-  showToast(winPinned ? "窗口已置顶" : "已取消窗口置顶");
+  showToast(winPinned ? I18N.t("tag.windowPinned") : I18N.t("tag.windowUnpinned"));
 }
 async function initTitlebar() {
   winPinned = localStorage.getItem("bl-always-on-top") === "1";
@@ -6429,7 +6525,7 @@ async function initTitlebar() {
         winPinned = false;
         localStorage.setItem("bl-always-on-top", "0");
         paintTitlePinBtn(false);
-        showToast("恢复窗口置顶失败：" + winErrText(e));
+        showToast(I18N.t("tag.failedToRestoreTheWindowPin") + winErrText(e));
       }
     }
     try { paintMaxBtn(await win.isMaximized()); } catch (_) { /* 忽略 */ }
@@ -6440,18 +6536,24 @@ async function initTitlebar() {
     } catch (_) { /* 忽略 */ }
   }
   $("tb-pin").addEventListener("click", () => setWinPinned(!winPinned));
-  $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast("最小化失败：" + winErrText(e)); } });
+  $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); } });
   const toggleMax = async () => {
     const w = tbWindow(); if (!w) return;
-    try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (e) { showToast("最大化失败：" + winErrText(e)); }
+    try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (e) { showToast(I18N.t("window.failedToMaximize") + winErrText(e)); }
   };
   $("tb-max").addEventListener("click", toggleMax);
-  $("tb-close").addEventListener("click", async () => { try { await tbWindow()?.close(); } catch (e) { showToast("关闭窗口失败：" + winErrText(e)); } });
+  $("tb-close").addEventListener("click", async () => { try { await tbWindow()?.close(); } catch (e) { showToast(I18N.t("window.failedToCloseTheWindow") + winErrText(e)); } });
   $("titlebar-drag").addEventListener("dblclick", toggleMax);
 }
 
 // ---------- 启动 ----------
 (async function init() {
+  // QA 323：语言偏好先行（无保存值默认中文），静态文案按偏好回填；
+  // 切换语言时经 onLocaleChange 走 rerenderAll 全界面重绘。
+  I18N.initLocale();
+  buildLocaleSeg();
+  I18N.applyStatic(document);
+  I18N.onLocaleChange(rerenderAll);
   // 启动预置（#10 评审补强）：显式主题先同步写下属性再走 applyTheme
   // 的窗口同步流程，避免深色偏好下首屏先亮一下浅色（窗口标题栏的
   // 同步在 applyTheme 里紧随其后、启动有闪屏页遮挡，不可感知）
@@ -6492,10 +6594,10 @@ async function initTitlebar() {
         if (state.view === "ai") {
           // v1.0.1：在 AI 页放下 → 进 AI 文本附件队列（只收文本文件）
           const added = await stageAiFilePaths(p.paths || []);
-          if (added) showToast(`已添加 ${added} 个文本附件，点发送键随问题发给 AI`);
+          if (added) showToast(I18N.t("ai.addedTextAttachmentsPressTheSendKeyToSendThemWithTheQuestionToAi", { added: added }));
         } else {
           const added = await stageFilePaths(p.paths || []);
-          if (added) showToast(`已添加 ${added} 个文件，点发送键发送`);
+          if (added) showToast(I18N.t("file.addedFilesPressTheSendKeyToSendThem", { added: added }));
         }
       } else {
         $("drop-overlay").classList.add("hidden");
@@ -6643,9 +6745,9 @@ function buildGroupBubble(bubble, m, row) {
         <img class="gstack-img hidden" alt="" draggable="false">
         <div class="gstack-ph">${iconUse("i-file", "ico ico-28")}<span class="gstack-ph-name"></span></div>
       </div>
-      <span class="gstack-count" title="共 ${items.length} 张">${items.length} 张</span>
-      <button class="gstack-nav prev" title="上一张"><svg class="ico ico-16"><use href="#i-chevron-left"/></svg></button>
-      <button class="gstack-nav next" title="下一张"><svg class="ico ico-16"><use href="#i-chevron-right"/></svg></button>
+      <span class="gstack-count" title="${I18N.t("common.imagesTotal", { length: items.length })}">${I18N.t("common.images", { length: items.length })}</span>
+      <button class="gstack-nav prev" title="${I18N.t("common.previous")}"><svg class="ico ico-16"><use href="#i-chevron-left"/></svg></button>
+      <button class="gstack-nav next" title="${I18N.t("common.next")}"><svg class="ico ico-16"><use href="#i-chevron-right"/></svg></button>
     </div>
     `;
   bubble._gidx = 0;
@@ -6750,7 +6852,7 @@ function buildGroupBubble(bubble, m, row) {
     bubble.querySelectorAll(".gstack-nav").forEach((el) =>
       el.classList.toggle("hidden", items.length < 2));
     const countEl = bubble.querySelector(".gstack-count");
-    if (countEl) countEl.title = `共 ${items.length} 张`;
+    if (countEl) countEl.title = I18N.t("common.imagesTotal", { length: items.length });
     showCard();
   };
   showCard();
@@ -6764,7 +6866,7 @@ function buildGroupBubble(bubble, m, row) {
     const f = files && files[target];
     if (files && !(f && f.exists)) {
       const got = files.filter((x) => x && x.exists).length;
-      showToast(`图片接收中（${got}/${items.length}），接收完成后可查看`);
+      showToast(I18N.t("file.receivingImagesYouCanViewThemOnceReceivingFinishes", { got: got, length: items.length }));
       return;
     }
     bubble._gidx = target;
@@ -6787,7 +6889,7 @@ function buildGroupBubble(bubble, m, row) {
       await invoke("resend_message", { messageId: m.id });
       row.remove();
       state.renderedChat.delete(m.id);
-    } catch (err) { showToast("重发失败：" + err); }
+    } catch (err) { showToast(I18N.t("file.failedToResend") + err); }
   };
   if (bubble._txNote) bubble._txNote._retryBtn.addEventListener("click", doResend);
   // #8 圆环点击：传输/校验中 = 整组取消；失败 = 重发整组
@@ -6798,8 +6900,8 @@ function buildGroupBubble(bubble, m, row) {
     const mode = bubble._txRing.dataset.mode;
     if (mode === "failed") {
       // QA 240：接收侧点失败环给明确提示，不许装死（QA 239 补）
-      if (m.sender !== "me") { showToast("这是对方发送的图片组，无法重发，请让对方重新发送"); return; }
-      if (await showConfirm(`重新发送整组 ${items.length} 张图片？`, "重发整组")) await doResend();
+      if (m.sender !== "me") { showToast(I18N.t("conn.thisImageGroupWasSentByTheOtherSideAndCannotBeResentAskThemTo")); return; }
+      if (await showConfirm(I18N.t("file.resendTheWholeGroupOfImages", { length: items.length }), I18N.t("file.resendGroup"))) await doResend();
       return;
     }
     if (mode !== "progress" && mode !== "verify" && mode !== "queue") return;
@@ -6881,7 +6983,7 @@ function paintGroupRing(b, gid, replay) {
   if (total > 0 && settled >= total) {
     if (failed > 0) {
       paintTxRing(b, "failed");
-      paintTxNote(b, vfailed > 0 ? "有图片校验失败，文件不完整" : (txMine(b) ? "有图片传输失败" : "有图片接收失败"), true);
+      paintTxNote(b, vfailed > 0 ? I18N.t("file.someImagesFailedVerificationTheFilesAreIncomplete") : (txMine(b) ? I18N.t("file.someImagesFailedToTransfer") : I18N.t("file.someImagesFailedToReceive")), true);
     } else if (done === total) {
       completeTxRing(b, replay);
       paintTxNote(b, "", false);
@@ -6891,12 +6993,12 @@ function paintGroupRing(b, gid, replay) {
       let ctext;
       if (peerCancelled > 0) {
         ctext = txMine(b)
-          ? (done > 0 ? `对方已取消接收，已发送 ${done} / ${total} 张` : "对方已取消接收")
-          : (done > 0 ? `对方已取消发送，已接收 ${done} / ${total} 张` : "对方已取消发送");
+          ? (done > 0 ? I18N.t("conn.theOtherSideCancelledReceivingImagesSent", { done: done, total: total }) : I18N.t("conn.theOtherSideCancelledReceiving"))
+          : (done > 0 ? I18N.t("conn.theOtherSideCancelledSendingImagesReceived", { done: done, total: total }) : I18N.t("conn.theOtherSideCancelledSending"));
       } else if (!txMine(b)) {
-        ctext = done > 0 ? `已取消接收，已接收 ${done} / ${total} 张` : "已取消接收";
+        ctext = done > 0 ? I18N.t("file.receivingCancelledImagesReceived", { done: done, total: total }) : I18N.t("file.receivingCancelled");
       } else {
-        ctext = done > 0 ? `已完成 ${done} / ${total} 张，其余已取消` : "已取消";
+        ctext = done > 0 ? I18N.t("common.completedImagesTheRestWereCancelled", { done: done, total: total }) : I18N.t("common.cancelled");
       }
       paintTxNote(b, ctext, true);
     }
@@ -6914,7 +7016,7 @@ function paintGroupRing(b, gid, replay) {
   } else {
     paintTxRing(b, "progress", t ? Math.floor((r / t) * 100) : 0);
   }
-  paintTxNote(b, done > 0 ? `已完成 ${done} / ${total} 张` : "", false);
+  paintTxNote(b, done > 0 ? I18N.t("common.completedImages", { done: done, total: total }) : "", false);
 }
 
 /** 图片组右键菜单：查看、保存全部（按序 1、2、3…落到所选文件夹）、
@@ -6924,22 +7026,22 @@ function openGroupMenu(m, x, y) {
   const items = parseManifest(m.body);
   menu.innerHTML = "";
   const entries = [
-    ["查看图片", async () => {
+    [I18N.t("file.viewImages"), async () => {
       const files = await groupFilesOf(m.id);
       openImageViewer(items.map((it, i) => ({
         name: it.name,
         path: files[i] && files[i].exists ? files[i].path : null,
       })), 0);
     }],
-    ["保存全部图片…", async () => {
+    [I18N.t("file.saveAllImages"), async () => {
       const dir = await window.__TAURI__.dialog.open({ directory: true, multiple: false });
       if (!dir) return;
       const [ok, total] = await invoke("save_group_images", { messageId: m.id, dir });
-      showToast(`已保存 ${ok} / ${total} 张图片到所选文件夹`);
+      showToast(I18N.t("file.savedImagesToTheSelectedFolder", { ok: ok, total: total }));
     }],
-    [state.favIds.has(m.id) ? "取消收藏" : "收藏", () => toggleMark(m.id, "favorite")],
-    [state.pinIds.has(m.id) ? "取消置顶" : "置顶", () => toggleMark(m.id, "pin")],
-    ["删除记录", async () => {
+    [state.favIds.has(m.id) ? I18N.t("tag.removeFromFavorites") : I18N.t("tag.favorite"), () => toggleMark(m.id, "favorite")],
+    [state.pinIds.has(m.id) ? I18N.t("tag.unpin") : I18N.t("tag.pin"), () => toggleMark(m.id, "pin")],
+    [I18N.t("common.deleteRecord"), async () => {
       await invoke("delete_message", { messageId: m.id });
       const row = document.querySelector(`[data-mid="${m.id}"]`);
       if (row) {
@@ -6947,16 +7049,16 @@ function openGroupMenu(m, x, y) {
         state.renderedChat.delete(m.id);
         state.renderedAi.delete(m.id);
       }
-      showToast("记录已删除（文件本体保留）");
+      showToast(I18N.t("file.recordDeletedTheFileItselfIsKept"));
     }],
   ];
   for (const [label, fn] of entries) {
     const b = document.createElement("button");
     b.textContent = label;
-    if (label === "删除记录") b.className = "fm-danger";
+    if (label === I18N.t("common.deleteRecord")) b.className = "fm-danger";
     b.addEventListener("click", async () => {
       menu.classList.add("hidden");
-      try { await fn(); } catch (e) { showToast("操作失败：" + e); }
+      try { await fn(); } catch (e) { showToast(I18N.t("common.operationFailed") + e); }
     });
     menu.appendChild(b);
   }
@@ -6991,7 +7093,7 @@ async function attachImagePhoto(bubble, messageId) {
   const wrap = document.createElement("div");
   wrap.className = "img-wrap";
   wrap.innerHTML = `<img class="img-photo" alt="" draggable="false">
-    <div class="img-fail hidden"><span class="img-fail-name"></span><span class="img-fail-text">校验失败，文件不完整</span></div>`;
+    <div class="img-fail hidden"><span class="img-fail-name"></span><span class="img-fail-text">${I18N.t("file.verificationFailedTheFileIsIncomplete")}</span></div>`;
   bubble.insertBefore(wrap, bubble.firstChild);
   bubble._imgWrap = wrap;
   wrap.querySelector(".img-fail-name").textContent = info.name || "";
@@ -7026,7 +7128,7 @@ async function openFileSmart(m, x, y) {
   if (VIDEO_EXTS.includes(ext) || AUDIO_EXTS.includes(ext)) { openMediaViewer(info, ext); return; }
   if (ext === "pdf" || OFFICE_EXTS.includes(ext)) {
     try { await invoke("open_file", { path: info.path }); }
-    catch (e) { showToast("打开失败：" + e); }
+    catch (e) { showToast(I18N.t("common.failedToOpen") + humanizeWsaError(e)); }
     return;
   }
   openFileMenu(m.id, x, y);
@@ -7085,7 +7187,7 @@ async function openImageViewer(items, idx) {
   IV.idx = Math.max(0, Math.min(idx || 0, IV.items.length - 1));
   showViewer(
     "image",
-    IV.items.length > 1 ? `图片组 · 共 ${IV.items.length} 张` : (IV.items[0] ? IV.items[0].name : "图片"),
+    IV.items.length > 1 ? I18N.t("file.imageGroupImages", { length: IV.items.length }) : (IV.items[0] ? IV.items[0].name : I18N.t("file.image")),
     ""
   );
   await ivShow();
@@ -7097,13 +7199,13 @@ async function ivShow() {
   $("viewer-img-prev").classList.toggle("hidden", IV.items.length <= 1);
   $("viewer-img-next").classList.toggle("hidden", IV.items.length <= 1);
   $("viewer-sub").textContent = it ? it.name : "";
-  $("viewer-title").textContent = IV.items.length > 1 ? `图片组 · 共 ${IV.items.length} 张` : (it ? it.name : "图片");
+  $("viewer-title").textContent = IV.items.length > 1 ? I18N.t("file.imageGroupImages", { length: IV.items.length }) : (it ? it.name : I18N.t("file.image"));
   IV.rot = 0; IV.tx = 0; IV.ty = 0; IV.scale = 1;
   img.removeAttribute("src");
-  if (!it || !it.path) { $("vi-zoom").textContent = "文件未就绪（尚未接收完成或已被移动）"; return; }
+  if (!it || !it.path) { $("vi-zoom").textContent = I18N.t("viewer.fileNotReadyReceivingMayNotHaveFinishedOrItWasMoved"); return; }
   $("vi-zoom").textContent = "";
   try { img.src = await assetUrl(it.path); }
-  catch (_) { $("vi-zoom").textContent = "图片加载失败"; }
+  catch (_) { $("vi-zoom").textContent = I18N.t("viewer.failedToLoadTheImage"); }
 }
 function ivFit() {
   const stage = $("viewer-img-stage");
@@ -7141,11 +7243,11 @@ $("viewer-img-next").addEventListener("click", () => ivStep(1));
 // 原生通道（按路径读图→解码→arboard 写图），不依赖浏览器剪贴板 API
 $("vi-copy").addEventListener("click", async () => {
   const it = IV.items[IV.idx];
-  if (!it || !it.path) { showToast("图片文件未就绪，无法复制"); return; }
+  if (!it || !it.path) { showToast(I18N.t("viewer.theImageFileIsNotReadyAndCannotBeCopied")); return; }
   try {
     const size = await invoke("copy_image_clipboard", { path: it.path });
-    showToast(`图片已复制到剪贴板（${size}）`);
-  } catch (e) { showToast(String(e)); }
+    showToast(I18N.t("viewer.imageCopiedToClipboard", { size: size }));
+  } catch (e) { showToast(humanizeWsaError(e)); }
 });
 {
   const stage = $("viewer-img-stage");
@@ -7202,7 +7304,7 @@ for (const id of ["viewer-video", "viewer-audio"]) {
 $("viewer-media-open").addEventListener("click", async () => {
   if (mediaPath) {
     try { await invoke("open_file", { path: mediaPath }); }
-    catch (e) { showToast("打开失败：" + e); }
+    catch (e) { showToast(I18N.t("common.failedToOpen") + humanizeWsaError(e)); }
   }
 });
 
@@ -7302,7 +7404,7 @@ function utf8DamageCount(bytes) {
 }
 
 async function openTextViewer(info, msgId) {
-  showViewer("text", info.name, "加载中…");
+  showViewer("text", info.name, I18N.t("viewer.loading"));
   tvReset();
   TV.name = info.name;
   // #8：记住来源消息 id——查看器改名要落到这条消息的文件身份上；
@@ -7319,15 +7421,15 @@ async function openTextViewer(info, msgId) {
     if (msg.startsWith("TOO_LARGE")) {
       // #9：超 100MB 的文本也不许回退系统打开（脚本类会变执行）——
       // 只在文件夹中定位，明示原因。
-      showToast("文件过大（超过 100 MB），已在文件夹中定位，请用专业工具查看");
+      showToast(I18N.t("viewer.theFileIsTooLargeOver100MbItHasBeenLocatedInTheFolderPleaseUseA"));
       try { await invoke("reveal_file", { path: info.path }); } catch (_) { /* 忽略 */ }
     } else {
-      showToast("打开失败：" + msg);
+      showToast(I18N.t("common.failedToOpen") + humanizeWsaError(msg));
     }
     return;
   }
   TV.degraded = !!data.degraded;
-  if (TV.degraded) showToast("文件较大，已以纯文本模式打开（关闭语法高亮）");
+  if (TV.degraded) showToast(I18N.t("viewer.theFileIsLargeItWasOpenedInPlainTextModeSyntaxHighlightingOff"));
   const dec = decodeTextBytes(base64ToBytes(data.base64));
   TV.origText = dec.text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   TV.encoding = dec.enc;
@@ -7815,10 +7917,10 @@ function tvKeys(e) {
 }
 
 function tvStatus() {
-  const parts = [`共 ${TV.lines.length} 行`, `编码 ${TV.encoding}`];
+  const parts = [I18N.t("common.linesTotal", { length: TV.lines.length }), I18N.t("viewer.encoding", { encoding: TV.encoding })];
   const s = normSel();
   if (s && (s.a.l !== s.f.l || s.a.c !== s.f.c)) {
-    parts.push(`已选 ${TV.starts[s.f.l] + s.f.c - (TV.starts[s.a.l] + s.a.c)} 字`);
+    parts.push(I18N.t("viewer.charactersSelected", { v: TV.starts[s.f.l] + s.f.c - (TV.starts[s.a.l] + s.a.c) }));
   }
   $("viewer-status").textContent = parts.join(" · ");
 }
@@ -7849,7 +7951,7 @@ function tvFindRun() {
     }
   }
   $("viewer-find-count").textContent = q
-    ? (TV.findHits.length ? `共 ${TV.findHits.length} 处` : "无结果")
+    ? (TV.findHits.length ? I18N.t("common.matches2", { length: TV.findHits.length }) : I18N.t("viewer.noResults"))
     : "";
   tvRender();
 }
@@ -7864,7 +7966,7 @@ function tvFindJump(dir) {
   TV.sel = { a: { l, c }, f: { l, c: c + TV.findQ.length } };
   const sc = $("viewer-scroll");
   sc.scrollTop = Math.max(0, l * TV_LINE_H - sc.clientHeight / 2);
-  $("viewer-find-count").textContent = `${TV.findPos + 1} / ${TV.findHits.length} 处`;
+  $("viewer-find-count").textContent = I18N.t("common.matches", { v: TV.findPos + 1, length: TV.findHits.length });
   tvRender();
   tvStatus();
 }
@@ -7878,11 +7980,9 @@ $("viewer-find-prev").addEventListener("click", () => tvFindJump(-1));
 $("viewer-find-next").addEventListener("click", () => tvFindJump(1));
 
 // ---------- 格式化快捷处理（显示层，原文不动） ----------
-const TV_FMT_LABEL = {
-  jsonPretty: "JSON 美化", jsonMin: "JSON 压缩", xmlPretty: "XML 美化",
-  reindent: "代码整理缩进", b64enc: "Base64 编码", b64dec: "Base64 解码",
-  urlEnc: "URL 编码", urlDec: "URL 解码", tsConv: "时间戳转换",
-};
+function tvFmtLabel(kind) {
+  return { jsonPretty: I18N.t("viewer.beautifyJson"), jsonMin: I18N.t("viewer.minifyJson"), xmlPretty: I18N.t("viewer.beautifyXml"), reindent: I18N.t("common.reindentCode"), b64enc: I18N.t("viewer.base64Encode"), b64dec: I18N.t("viewer.base64Decode"), urlEnc: I18N.t("viewer.urlEncode"), urlDec: I18N.t("common.urlDecode"), tsConv: I18N.t("viewer.convertTimestamp") }[kind] || kind;
+}
 // ---------- 格式化菜单（v1.0.1 合并）：按语言格式化 + 全部快捷处理 ----------
 // 原三件（「格式化」钮 /「格式化处理…」下拉 /「执行」钮）合一为自绘下拉：
 // 「执行」钮的唯一职责就是把下拉选中项交给 tvApplyTransform、没有独立
@@ -7898,14 +7998,15 @@ function openViewerFmtMenu() {
     b.addEventListener("click", () => { closeViewerFmtMenu(); fn(); });
     menu.appendChild(b);
   };
-  addItem(`按语言格式化（${TV_LANG_LABEL[TV.lang] || "通用整理"}）`, () => {
+  addItem(I18N.t("viewer.formatByLanguage", { v: tvLangLabel(TV.lang) }), () => {
     if (!TV.origText && !TV.text) return;
     tvFormatByLang();
   });
   const sep = document.createElement("div");
   sep.className = "fmt-sep";
   menu.appendChild(sep);
-  for (const [kind, label] of Object.entries(TV_FMT_LABEL)) {
+  for (const kind of ["jsonPretty", "jsonMin", "xmlPretty", "reindent", "b64enc", "b64dec", "urlEnc", "urlDec", "tsConv"]) {
+    const label = tvFmtLabel(kind);
     addItem(label, () => tvApplyTransform(kind));
   }
   menu.classList.remove("hidden");
@@ -7978,15 +8079,17 @@ $("viewer-rename-ok").addEventListener("click", async () => {
     // 聊天气泡上的文件名同步（同一条消息可能同时在列表里）
     const fn = document.querySelector(`[data-mid="${TV.msgId}"] .file-name`);
     if (fn) fn.textContent = finalName;
-    showToast(`已改名为「${finalName}」`);
+    showToast(I18N.t("common.renamedTo", { finalName: finalName }));
   } catch (e) {
-    showToast("改名失败：" + e);
+    showToast(I18N.t("common.failedToRename") + e);
   }
 });
 
 // ---------- #7 按语言格式化（v2.6.6，全轻量自研、只改显示） ----------
 // 入口已并入格式化菜单（见上方 openViewerFmtMenu 第一项），此处只留实现。
-const TV_LANG_LABEL = { py: "Python", js: "JavaScript", c: "Java/C 家族", sql: "SQL", ms: "MagicAPI", json: "JSON" };
+function tvLangLabel(lang) {
+  return { py: "Python", js: "JavaScript", c: I18N.t("common.javaCFamily"), sql: "SQL", ms: "MagicAPI", json: "JSON" }[lang] || I18N.t("common.generalCleanup");
+}
 function tvFormatByLang() {
   const src = TV.origText;
   const lang = TV.lang;
@@ -8008,11 +8111,11 @@ function tvFormatByLang() {
     TV.transformed = "format";
     tvSetText(out);
     $("viewer-banner-text").textContent =
-      `已应用「格式化（${TV_LANG_LABEL[lang] || "通用整理"}）」——显示层处理，原文未修改`;
+      I18N.t("viewer.appliedFormatDisplayOnlyTheOriginalTextWasNotChanged", { v: tvLangLabel(lang) });
     $("viewer-banner").classList.remove("hidden");
     $("viewer-banner-copy").onclick = () => copyText(TV.text);
   } catch (e) {
-    showToast(`格式化失败：${String((e && e.message) || e).slice(0, 80)}`);
+    showToast(I18N.t("viewer.formattingFailed", { v: String((e && e.message) || e).slice(0, 80) }));
   }
 }
 /** 轻量整理：去行尾空白、连续空行压到至多 1 行、去首尾空行。
@@ -8094,14 +8197,14 @@ function tvApplyTransform(kind) {
       // 优先看选区里的数字，没有就找全文第一个 10/13 位时间戳
       const selTxt = tvSelText();
       const m = (selTxt && /\d{10,13}/.exec(selTxt)) || /\d{10,13}/.exec(src);
-      if (!m) { showToast("没有找到时间戳（10 或 13 位数字）"); return; }
+      if (!m) { showToast(I18N.t("viewer.noTimestampFoundA10Or13DigitNumber")); return; }
       let v = Number(m[0]);
       if (m[0].length === 10) v *= 1000;
       const d = new Date(v);
-      if (isNaN(d.getTime())) { showToast("时间戳超出可表示范围"); return; }
-      const out = `${m[0]} → ${fmtDateTime(d)}（本地时间）`;
+      if (isNaN(d.getTime())) { showToast(I18N.t("viewer.theTimestampIsOutOfRange")); return; }
+      const out = I18N.t("common.localTime", { v: m[0], v1: fmtDateTime(d) });
       TV.transformed = kind;
-      $("viewer-banner-text").textContent = `时间戳转换：${out}（原文未修改）`;
+      $("viewer-banner-text").textContent = I18N.t("viewer.timestampConvertedOriginalTextNotChanged", { out: out });
       $("viewer-banner").classList.remove("hidden");
       $("viewer-banner-copy").onclick = () => copyText(out);
       return;
@@ -8126,11 +8229,11 @@ function tvApplyTransform(kind) {
       tvRender();
     }
     $("viewer-banner-text").textContent =
-      `已应用「${TV_FMT_LABEL[kind]}」——显示层处理，原文未修改`;
+      I18N.t("common.appliedDisplayOnlyTheOriginalTextWasNotChanged", { v: tvFmtLabel(kind) });
     $("viewer-banner").classList.remove("hidden");
     $("viewer-banner-copy").onclick = () => copyText(TV.text);
   } catch (e) {
-    showToast(`处理失败：${String((e && e.message) || e).slice(0, 80)}`);
+    showToast(I18N.t("common.processingFailed", { v: String((e && e.message) || e).slice(0, 80) }));
   }
 }
 function xmlPretty(src) {

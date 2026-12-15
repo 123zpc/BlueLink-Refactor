@@ -30,13 +30,13 @@
 <div id="titlebar">
   <div id="titlebar-drag" data-tauri-drag-region="deep"><span class="tb-title">BlueLink</span></div>
   <div class="tb-btns">
-    <button id="tb-pin" class="tb-btn" title="窗口置顶"><svg class="ico ico-16"><use href="#i-pin"/></svg></button>
-    <button id="tb-min" class="tb-btn" title="最小化"><svg class="ico ico-16"><use href="#i-win-min"/></svg></button>
-    <button id="tb-max" class="tb-btn" title="最大化"><svg class="ico ico-16"><use href="#i-win-max"/></svg></button>
-    <button id="tb-close" class="tb-btn tb-close" title="关闭"><svg class="ico ico-16"><use href="#i-x"/></svg></button>
+    <button data-i18n-title="tag.pinWindow" id="tb-pin" class="tb-btn" title="窗口置顶"><svg class="ico ico-16"><use href="#i-pin"/></svg></button>
+    <button data-i18n-title="window.minimize" id="tb-min" class="tb-btn" title="最小化"><svg class="ico ico-16"><use href="#i-win-min"/></svg></button>
+    <button data-i18n-title="window.maximize" id="tb-max" class="tb-btn" title="最大化"><svg class="ico ico-16"><use href="#i-win-max"/></svg></button>
+    <button data-i18n-title="common.close" id="tb-close" class="tb-btn tb-close" title="关闭"><svg class="ico ico-16"><use href="#i-x"/></svg></button>
   </div>
 </div>
-<div id="splash"><div class="sp-logo"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div><div class="sp-name">BlueLink</div><div class="sp-sub"><span class="sp-spin"></span>正在启动…</div></div>
+<div id="splash"><div class="sp-logo"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div><div class="sp-name">BlueLink</div><div data-i18n="common.starting" class="sp-sub"><span class="sp-spin"></span>正在启动…</div></div>
 <!-- SVG 图标集（线性图标，24 视图框，描边风格，全应用统一） -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <defs>
@@ -78,17 +78,17 @@
   </defs>
 </svg>
 
-<div id="reconnect-banner" class="hidden"><span class="rb-dot"></span><span id="reconnect-text">连接中断，正在重连…</span><button id="reconnect-stop">停止重连</button></div>
+<div id="reconnect-banner" class="hidden"><span class="rb-dot"></span><span data-i18n="conn.connectionLostReconnecting" id="reconnect-text">连接中断，正在重连…</span><button data-i18n="common.stopReconnecting" id="reconnect-stop">停止重连</button></div>
 <div id="app">
   <!-- 一级导航 -->
   <nav id="nav">
-    <div class="nav-logo" id="nav-logo" title="BlueLink：左链节是本机，右链节是链接的机器"><svg viewBox="0 0 48 48" class="logo-mark"><g class="ring-me"><rect x="9" y="18.25" width="21" height="11.5" rx="5.75" transform="rotate(-45 19.5 24)"/></g><g class="ring-peer"><rect x="18" y="18.25" width="21" height="11.5" rx="5.75" transform="rotate(-45 28.5 24)"/></g></svg></div>
-    <button class="nav-item active" data-view="chat" title="聊天"><svg class="ico"><use href="#i-chat"/></svg><span>聊天</span><span id="nav-conn-dot" class="nav-dot" title="连接状态"></span></button>
-    <button class="nav-item" data-view="ai" title="AI 助手"><svg class="ico"><use href="#i-bot"/></svg><span>AI</span></button>
-    <button class="nav-item" data-view="tags" title="彩签"><svg class="ico"><use href="#i-tag"/></svg><span>彩签</span></button>
-    <button class="nav-item" data-view="favorites" title="收藏"><svg class="ico"><use href="#i-star"/></svg><span>收藏</span></button>
+    <div data-i18n-title="common.bluelinkTheLeftLinkIsThisDeviceTheRightLinkIsTheConnectedMachine" class="nav-logo" id="nav-logo" title="BlueLink：左链节是本机，右链节是链接的机器"><svg viewBox="0 0 48 48" class="logo-mark"><g class="ring-me"><rect x="9" y="18.25" width="21" height="11.5" rx="5.75" transform="rotate(-45 19.5 24)"/></g><g class="ring-peer"><rect x="18" y="18.25" width="21" height="11.5" rx="5.75" transform="rotate(-45 28.5 24)"/></g></svg></div>
+    <button data-i18n-title="common.chat" class="nav-item active" data-view="chat" title="聊天"><svg class="ico"><use href="#i-chat"/></svg><span data-i18n="common.chat">聊天</span><span data-i18n-title="conn.connectionStatus" id="nav-conn-dot" class="nav-dot" title="连接状态"></span></button>
+    <button data-i18n-title="ai.aiAssistant" class="nav-item" data-view="ai" title="AI 助手"><svg class="ico"><use href="#i-bot"/></svg><span>AI</span></button>
+    <button data-i18n-title="tag.tag" class="nav-item" data-view="tags" title="彩签"><svg class="ico"><use href="#i-tag"/></svg><span data-i18n="tag.tag">彩签</span></button>
+    <button data-i18n-title="tag.favorite" class="nav-item" data-view="favorites" title="收藏"><svg class="ico"><use href="#i-star"/></svg><span data-i18n="tag.favorite">收藏</span></button>
     <div class="nav-spacer"></div>
-    <button class="nav-item" data-view="settings" title="设置"><svg class="ico"><use href="#i-sliders"/></svg><span>设置</span></button>
+    <button data-i18n-title="settings.settings" class="nav-item" data-view="settings" title="设置"><svg class="ico"><use href="#i-sliders"/></svg><span data-i18n="settings.settings">设置</span></button>
   </nav>
 
   <!-- 列表区（QA 300：transform 平移抽屉，窄窗覆盖、宽窗推动聊天区） -->
@@ -96,7 +96,7 @@
     <div class="aside-head">
       <div class="search-box">
         <svg class="ico ico-16"><use href="#i-search"/></svg>
-        <input id="search-input" autocomplete="off" type="text" placeholder="搜索消息">
+        <input data-i18n-ph="chat.searchMessages" id="search-input" autocomplete="off" type="text" placeholder="搜索消息">
       </div>
     </div>
     <div id="search-results" class="hidden"></div>
@@ -104,7 +104,7 @@
   </aside>
 
   <!-- 会话列表悬浮开关：浮在左导航/列表与内容区的分界线上（不占布局），唯一的展开/收起入口，聊天页与连接页出现（v2.6.4 入口模型定版） -->
-  <button id="btn-aside-float" class="hidden" title="展开会话列表">
+  <button data-i18n-title="chat.expandConversationList" id="btn-aside-float" class="hidden" title="展开会话列表">
     <svg class="ico ico-16 float-ico-open"><use href="#i-chevrons-right"/></svg>
     <svg class="ico ico-16 float-ico-close hidden"><use href="#i-chevrons-left"/></svg>
   </button>
@@ -117,58 +117,58 @@
       <div class="connect-wrap">
         <div class="connect-head">
           <div class="head-left">
-            <h1>连接</h1>
+            <h1 data-i18n="conn.connect">连接</h1>
           </div>
-          <div class="capsule"><span id="capsule-dot" class="status-dot"></span><span id="capsule-text">正在检测蓝牙…</span></div>
+          <div class="capsule"><span id="capsule-dot" class="status-dot"></span><span data-i18n="conn.detectingBluetooth" id="capsule-text">正在检测蓝牙…</span></div>
         </div>
         <div class="connect-cols">
           <!-- 左栏：设备列表面板 -->
           <div class="device-panel panel-card">
             <div class="device-panel-head">
-              <b>附近的设备</b>
+              <b data-i18n="conn.nearbyDevices">附近的设备</b>
               <span id="device-count" class="muted small"></span>
               <span class="flex-spacer"></span>
-              <button id="btn-scan" class="btn primary small-btn">扫描</button>
+              <button data-i18n="conn.scan" id="btn-scan" class="btn primary small-btn">扫描</button>
             </div>
             <div id="bt-device-list"></div>
             <div id="bt-empty-state" class="hidden">
               <span class="empty-ico icon-tile"><svg class="ico ico-28"><use href="#i-bt"/></svg></span>
-              <div class="empty-title">没有发现附近的设备</div>
-              <p class="muted small">确认对方已打开 BlueLink 并开启蓝牙</p>
-              <button id="btn-rescan" class="btn primary">重新扫描</button>
+              <div data-i18n="conn.noNearbyDevicesFound" class="empty-title">没有发现附近的设备</div>
+              <p data-i18n="conn.makeSureTheOtherSideHasBluelinkOpenAndBluetoothOn" class="muted small">确认对方已打开 BlueLink 并开启蓝牙</p>
+              <button data-i18n="conn.scanAgain" id="btn-rescan" class="btn primary">重新扫描</button>
             </div>
             <p id="bt-empty" class="muted small"></p>
             <p id="connect-status" class="muted small"></p>
             <p id="connect-error" class="error-text"></p>
-            <p class="panel-foot muted small">连接方式：点选一台设备，在右侧输入对方的连接码即可连接。</p>
+            <p data-i18n="conn.howToConnectPickADeviceThenEnterThePeerSConnectionCodeOnTheRight" class="panel-foot muted small">连接方式：点选一台设备，在右侧输入对方的连接码即可连接。</p>
           </div>
 
           <!-- 右栏：信息卡滚动列（超高栏内滚动；末卡吃剩余高度） -->
           <div class="connect-side">
             <!-- 开发者卡：仅开发者模式显示（传输切换 + 局域网测试入口） -->
             <div id="dev-card" class="side-card panel-card hidden">
-              <div class="side-card-title">开发者模式</div>
+              <div data-i18n="common.developerMode" class="side-card-title">开发者模式</div>
               <div id="bt-transport-row">
                 <div class="seg-group">
-                  <button id="seg-classic" class="seg-btn">经典蓝牙</button>
+                  <button data-i18n="conn.classicBluetooth" id="seg-classic" class="seg-btn">经典蓝牙</button>
                   <button id="seg-ble" class="seg-btn">BLE</button>
                   <button id="seg-simpleble" class="seg-btn">SimpleBLE</button>
                 </div>
-                <p class="muted small">切换后列表按所选方式扫描。经典蓝牙与老版本同款：速度快，首次连接时系统可能弹出配对确认，点允许即可；BLE 免配对，但传输较慢。SimpleBLE 是第三套 BLE 实现（实验）：未编译进本版本时选了也会如实回落经典蓝牙；切换到 SimpleBLE 后需重启应用，本机才会被对方发现。</p>
+                <p data-i18n="update.afterSwitchingTheListScansWithTheSelectedTransportClassic" class="muted small">切换后列表按所选方式扫描。经典蓝牙与老版本同款：速度快，首次连接时系统可能弹出配对确认，点允许即可；BLE 免配对，但传输较慢。SimpleBLE 是第三套 BLE 实现（实验）：未编译进本版本时选了也会如实回落经典蓝牙；切换到 SimpleBLE 后需重启应用，本机才会被对方发现。</p>
               </div>
               <div class="side-divider"></div>
-              <button id="btn-lan-toggle" class="lan-row"><span>局域网测试</span><span class="muted" id="lan-toggle-label">进入 ›</span></button>
+              <button id="btn-lan-toggle" class="lan-row"><span data-i18n="common.lanTest">局域网测试</span><span data-i18n="common.enter" class="muted" id="lan-toggle-label">进入 ›</span></button>
               <div id="dev-lan-section" class="hidden">
                 <div class="connect-actions">
-                  <button id="btn-listen" class="btn small-btn">等待连接（TCP）</button>
-                  <span class="muted small">或输入对方地址发起连接</span>
+                  <button data-i18n="conn.waitingForAConnectionTcp" id="btn-listen" class="btn small-btn">等待连接（TCP）</button>
+                  <span data-i18n="conn.orEnterThePeerSAddressToConnect" class="muted small">或输入对方地址发起连接</span>
                 </div>
                 <div class="connect-form">
-                  <input class="text-input wide" id="peer-addr" autocomplete="off" type="text" placeholder="对方地址，如 192.168.1.10:7800">
-                  <input class="text-input wide" id="peer-code" autocomplete="off" type="text" placeholder="对方连接码（6 位）" maxlength="7">
+                  <input data-i18n-ph="conn.peerAddressEG1921681107800" class="text-input wide" id="peer-addr" autocomplete="off" type="text" placeholder="对方地址，如 192.168.1.10:7800">
+                  <input data-i18n-ph="conn.peerConnectionCode6Digits" class="text-input wide" id="peer-code" autocomplete="off" type="text" placeholder="对方连接码（6 位）" maxlength="7">
                   <div class="card-btns">
-                    <button id="btn-connect" class="btn small-btn">发起连接</button>
-                    <button id="btn-lan-cancel" class="btn small-btn hidden">取消</button>
+                    <button data-i18n="conn.connect2" id="btn-connect" class="btn small-btn">发起连接</button>
+                    <button data-i18n="common.cancel" id="btn-lan-cancel" class="btn small-btn hidden">取消</button>
                   </div>
                 </div>
               </div>
@@ -176,70 +176,70 @@
 
             <!-- 已连接卡：连接成功后替换本机设备卡的位置 -->
             <div id="connected-card" class="side-card panel-card hidden">
-              <div class="side-card-title">已连接</div>
+              <div data-i18n="conn.connected" class="side-card-title">已连接</div>
               <div id="connected-name" class="side-name">—</div>
               <div id="connected-sub" class="muted small"></div>
               <div class="card-btns">
-                <button id="btn-goto-chat" class="btn primary">进入聊天</button>
-                <button id="btn-connected-disconnect" class="btn text-btn">断开</button>
+                <button data-i18n="common.goToChat" id="btn-goto-chat" class="btn primary">进入聊天</button>
+                <button data-i18n="conn.disconnect" id="btn-connected-disconnect" class="btn text-btn">断开</button>
               </div>
             </div>
 
             <!-- 输码卡：点设备后出现在本机设备卡正上方（本机卡保持可见），输入对方连接码 -->
             <div id="bt-code-card" class="side-card panel-card hidden">
               <div class="side-card-title strong" id="code-card-title">连接到</div>
-              <input class="text-input wide" id="bt-peer-code" autocomplete="off" type="text" placeholder="输入对方的连接码" maxlength="7" inputmode="numeric">
+              <input data-i18n-ph="conn.enterThePeerSConnectionCode" class="text-input wide" id="bt-peer-code" autocomplete="off" type="text" placeholder="输入对方的连接码" maxlength="7" inputmode="numeric">
               <p id="code-error" class="error-text hidden"></p>
               <div class="card-btns">
-                <button id="btn-bt-connect" class="btn primary">连接</button>
-                <button id="btn-bt-cancel" class="btn text-btn">取消</button>
+                <button data-i18n="conn.connect" id="btn-bt-connect" class="btn primary">连接</button>
+                <button data-i18n="common.cancel" id="btn-bt-cancel" class="btn text-btn">取消</button>
               </div>
-              <p class="muted small">输入对方设备屏幕上显示的连接码</p>
+              <p data-i18n="conn.enterTheConnectionCodeShownOnTheOtherDeviceSScreen" class="muted small">输入对方设备屏幕上显示的连接码</p>
             </div>
 
             <!-- 本机设备卡：设备名 + 大号连接码 -->
             <div id="my-card" class="side-card panel-card">
-              <div class="side-card-title">本机设备</div>
+              <div data-i18n="conn.thisDevice" class="side-card-title">本机设备</div>
               <div id="my-name" class="side-name">-</div>
               <div id="my-code" class="my-code-big sel-val">--- ---</div>
-              <p class="muted small">对方连接本机时需要输入这个连接码</p>
+              <p data-i18n="conn.theOtherSideNeedsThisConnectionCodeToConnectToThisDevice" class="muted small">对方连接本机时需要输入这个连接码</p>
             </div>
 
             <!-- 上次连接卡：记住上次成功连上的设备，点一下直接重连，不必重新扫描/输入 -->
             <div id="last-peer" class="side-card panel-card hidden">
-              <div class="side-card-title">上次连接</div>
+              <div data-i18n="conn.lastConnected" class="side-card-title">上次连接</div>
               <div id="last-peer-name" class="side-name">—</div>
               <div id="last-peer-sub" class="muted small"></div>
               <div class="card-btns">
-                <button id="last-peer-connect" class="btn primary">连接</button>
-                <button id="last-peer-clear" class="btn text-btn">清除</button>
+                <button data-i18n="conn.connect" id="last-peer-connect" class="btn primary">连接</button>
+                <button data-i18n="common.clear" id="last-peer-clear" class="btn text-btn">清除</button>
               </div>
               <p id="last-peer-status" class="muted small"></p>
             </div>
 
             <!-- 连接状态卡：各传输的服务状态（人话文案，异常时带说明） -->
             <div class="side-card panel-card" id="status-card">
-              <div class="side-card-title">连接状态</div>
-              <div id="status-lines"><p class="muted small">正在检测蓝牙…</p></div>
+              <div data-i18n="conn.connectionStatus" class="side-card-title">连接状态</div>
+              <div id="status-lines"><p data-i18n="conn.detectingBluetooth" class="muted small">正在检测蓝牙…</p></div>
             </div>
 
             <!-- 连接步骤卡（末卡）：吃掉右栏剩余高度，内容排到卡底；
                  没有上次连接记录时换成详细指南版（教对方怎么连本机） -->
             <div class="side-card steps-card panel-card" id="steps-card">
-              <div class="side-card-title">连接步骤</div>
+              <div data-i18n="conn.connectionSteps" class="side-card-title">连接步骤</div>
               <div id="steps-short" class="steps-list">
-                <div class="step-row"><span class="step-num">1</span><span>对方打开 BlueLink 并点扫描</span></div>
-                <div class="step-row"><span class="step-num">2</span><span>在列表里找到并点本机</span></div>
-                <div class="step-row"><span class="step-num">3</span><span>输入本机连接码</span></div>
+                <div class="step-row"><span class="step-num">1</span><span data-i18n="conn.theOtherSideOpensBluelinkAndTapsScan">对方打开 BlueLink 并点扫描</span></div>
+                <div class="step-row"><span class="step-num">2</span><span data-i18n="common.findAndTapThisDeviceInTheList">在列表里找到并点本机</span></div>
+                <div class="step-row"><span class="step-num">3</span><span data-i18n="conn.enterThisDeviceSConnectionCode">输入本机连接码</span></div>
               </div>
               <div id="steps-guide" class="steps-list hidden">
-                <div class="step-row"><span class="step-num">1</span><div><div class="step-title">让对方打开 BlueLink</div><p class="muted small">对方在他的电脑上打开 BlueLink，进入连接页点「扫描」</p></div></div>
-                <div class="step-row"><span class="step-num">2</span><div><div class="step-title">找到这台电脑</div><p class="muted small">对方在设备列表里找到 <span id="guide-my-name">本机</span>，点「连接」</p></div></div>
-                <div class="step-row"><span class="step-num">3</span><div><div class="step-title">输入本机连接码</div><p class="muted small">对方输入上方本机设备卡里的大号连接码，即可完成连接</p></div></div>
+                <div class="step-row"><span class="step-num">1</span><div><div data-i18n="conn.askTheOtherSideToOpenBluelink" class="step-title">让对方打开 BlueLink</div><p data-i18n="conn.theOtherSideOpensBluelinkOnTheirComputerGoesToTheConnectPageAnd" class="muted small">对方在他的电脑上打开 BlueLink，进入连接页点「扫描」</p></div></div>
+                <div class="step-row"><span class="step-num">2</span><div><div data-i18n="common.findThisComputer" class="step-title">找到这台电脑</div><p class="muted small"><span data-i18n="conn.theOtherSideFinds">对方在设备列表里找到</span> <span id="guide-my-name">本机</span><span data-i18n="conn.thenTapsConnect">，点「连接」</span></p></div></div>
+                <div class="step-row"><span class="step-num">3</span><div><div data-i18n="conn.enterThisDeviceSConnectionCode" class="step-title">输入本机连接码</div><p data-i18n="conn.theOtherSideEntersTheLargeConnectionCodeOnTheLocalDeviceCard" class="muted small">对方输入上方本机设备卡里的大号连接码，即可完成连接</p></div></div>
               </div>
               <div class="steps-foot">
                 <div class="side-divider"></div>
-                <p class="muted small" id="steps-tip">提示：对方连不上时，先确认两边蓝牙都已开启</p>
+                <p data-i18n="conn.tipIfTheOtherSideCannotConnectFirstMakeSureBluetoothIsOnAtBoth" class="muted small" id="steps-tip">提示：对方连不上时，先确认两边蓝牙都已开启</p>
               </div>
             </div>
           </div>
@@ -251,12 +251,12 @@
     <section id="chat-view" class="hidden">
       <header class="chat-head">
         <div class="head-peer">
-          <span id="peer-name" class="chat-title">未连接</span>
-          <span id="peer-state" class="peer-state"><span id="peer-dot" class="status-dot"></span><span id="peer-state-text">离线</span></span>
+          <span data-i18n="conn.notConnected" id="peer-name" class="chat-title">未连接</span>
+          <span id="peer-state" class="peer-state"><span id="peer-dot" class="status-dot"></span><span data-i18n="common.offline" id="peer-state-text">离线</span></span>
         </div>
         <div class="head-actions">
-          <button id="btn-export" class="icon-btn" title="导出聊天记录"><svg class="ico"><use href="#i-download"/></svg></button>
-          <button id="btn-disconnect" class="danger-text-btn" title="断开连接">断开</button>
+          <button data-i18n-title="chat.exportChatHistory" id="btn-export" class="icon-btn" title="导出聊天记录"><svg class="ico"><use href="#i-download"/></svg></button>
+          <button data-i18n="conn.disconnect" data-i18n-title="conn.disconnect2" id="btn-disconnect" class="danger-text-btn" title="断开连接">断开</button>
         </div>
       </header>
       <div id="pin-bar" class="hidden"></div>
@@ -264,20 +264,20 @@
       <div id="messages"></div>
       <div id="tag-ribbon"></div>
       <div id="ribbon-list" class="panel-card pop-panel hidden"></div>
-      <button id="back-to-reply" class="btn small-btn hidden">回到回复</button>
-      <button id="btn-bottom" class="btn small-btn hidden">↓ 回到底部</button>
+      <button data-i18n="common.backToReply" id="back-to-reply" class="btn small-btn hidden">回到回复</button>
+      <button data-i18n="common.backToBottom" id="btn-bottom" class="btn small-btn hidden">↓ 回到底部</button>
       <div id="date-rail"></div>
-      <div id="typing-hint" class="muted small hidden">对方正在输入…</div>
+      <div data-i18n="conn.theOtherSideIsTyping" id="typing-hint" class="muted small hidden">对方正在输入…</div>
       <div id="composer">
         <div id="attach-bar" class="hidden">
           <div id="attach-head">
             <span id="attach-count"></span>
             <div id="attach-group-row" class="hidden">
               <label class="switch"><input type="checkbox" id="attach-group-toggle" checked><span class="switch-track"></span></label>
-              <span id="attach-group-label">合并为图片组发送</span>
+              <span data-i18n="file.sendAsAnImageGroup" id="attach-group-label">合并为图片组发送</span>
             </div>
             <span class="flex-spacer"></span>
-            <button id="attach-clear" class="btn small-btn">清空</button>
+            <button data-i18n="chat.clear" id="attach-clear" class="btn small-btn">清空</button>
           </div>
           <div id="attach-list"></div>
         </div>
@@ -286,14 +286,14 @@
         <div id="ai-pick" class="panel-card pop-panel hidden"></div>
         <div id="doc-bar" class="hidden">
           <span id="doc-bar-text"></span>
-          <button id="doc-bar-cancel" class="btn small-btn">仍按文本发送</button>
+          <button data-i18n="file.sendAsTextInstead" id="doc-bar-cancel" class="btn small-btn">仍按文本发送</button>
         </div>
         <div class="composer-row composer-card">
-          <button id="btn-file" class="icon-btn" title="发送文件"><svg class="ico"><use href="#i-clip"/></svg></button>
+          <button data-i18n-title="file.sendFile" id="btn-file" class="icon-btn" title="发送文件"><svg class="ico"><use href="#i-clip"/></svg></button>
           <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
-          <button id="btn-send" class="send-round" title="发送"><svg class="ico ico-16"><use href="#i-arrow-up"/></svg></button>
+          <button data-i18n-title="file.send" id="btn-send" class="send-round" title="发送"><svg class="ico ico-16"><use href="#i-arrow-up"/></svg></button>
         </div>
-        <div id="offline-band" class="hidden"><span>当前未连接，只能查看记录</span><button id="btn-go-connect" class="btn small-btn">去连接</button></div>
+        <div id="offline-band" class="hidden"><span data-i18n="conn.notConnectedYouCanOnlyViewHistory">当前未连接，只能查看记录</span><button data-i18n="conn.goToConnect" id="btn-go-connect" class="btn small-btn">去连接</button></div>
       </div>
     </section>
 
@@ -301,251 +301,255 @@
     <section id="ai-view" class="hidden">
       <header class="chat-head">
         <div class="head-peer">
-          <span class="chat-title" id="ai-title">AI 助手</span>
-          <span id="ai-state" class="muted small ai-state-inline">本机配置优先，未配置时经对方电脑代理</span>
+          <span data-i18n="ai.aiAssistant" class="chat-title" id="ai-title">AI 助手</span>
+          <span data-i18n="settings.localSetupFirstRelayedViaThePeerSComputerWhenNotConfigured" id="ai-state" class="muted small ai-state-inline">本机配置优先，未配置时经对方电脑代理</span>
         </div>
         <div class="head-actions">
-          <label class="muted small ai-source-label">默认AI
+          <label data-i18n="ai.defaultAi" class="muted small ai-source-label">默认AI
             <span id="ai-source-wrap">
-              <button id="ai-source-btn" class="btn small-btn" type="button" title="默认 AI 来源">自动 ▾</button>
+              <button data-i18n="common.automaticMenu" data-i18n-title="ai.defaultAiSource" id="ai-source-btn" class="btn small-btn" type="button" title="默认 AI 来源">自动 ▾</button>
               <span id="ai-source-menu" class="menu-dropdown hidden"></span>
             </span>
           </label>
-          <button id="btn-local-api" class="btn small-btn">本地 API</button>
-          <button id="btn-ai-stop" class="btn small-btn hidden"><svg class="ico ico-14"><use href="#i-stop"/></svg>停止</button>
+          <button data-i18n="settings.localApi" id="btn-local-api" class="btn small-btn">本地 API</button>
+          <button data-i18n="common.stop" id="btn-ai-stop" class="btn small-btn hidden"><svg class="ico ico-14"><use href="#i-stop"/></svg>停止</button>
         </div>
       </header>
-      <div id="ai-conv-bar"><div id="ai-conv-list"></div><button id="btn-ai-new-conv" class="btn small-btn">＋ 新建会话</button></div>
+      <div id="ai-conv-bar"><div id="ai-conv-list"></div><button data-i18n="chat.newConversation" id="btn-ai-new-conv" class="btn small-btn">＋ 新建会话</button></div>
       <div id="ai-pin-bar" class="hidden"></div>
       <div id="ai-pin-list" class="panel-card pop-panel hidden"></div>
       <div id="ai-messages"></div>
-      <button id="btn-ai-bottom" class="hidden" title="回到最新">回到最新</button>
-      <div id="ai-think-note" class="hidden">当前接口不支持思考模式开关，本次已忽略该设置</div>
-      <div id="ai-quote-bar" class="hidden"><span id="ai-quote-text"></span><button id="ai-quote-x" class="ghost" title="取消引用">×</button></div>
+      <button data-i18n="common.backToLatest" data-i18n-title="common.backToLatest" id="btn-ai-bottom" class="hidden" title="回到最新">回到最新</button>
+      <div data-i18n="settings.theCurrentApiDoesNotSupportTheThinkingModeSwitchThisSettingWas" id="ai-think-note" class="hidden">当前接口不支持思考模式开关，本次已忽略该设置</div>
+      <div id="ai-quote-bar" class="hidden"><span id="ai-quote-text"></span><button data-i18n-title="chat.cancelQuote" id="ai-quote-x" class="ghost" title="取消引用">×</button></div>
       <div id="ai-composer">
         <div id="ai-attach-bar" class="hidden">
           <div id="ai-attach-head">
             <span id="ai-attach-count"></span>
             <span class="flex-spacer"></span>
-            <button id="ai-attach-clear" class="btn small-btn">清空</button>
+            <button data-i18n="chat.clear" id="ai-attach-clear" class="btn small-btn">清空</button>
           </div>
           <div id="ai-attach-list"></div>
         </div>
         <div class="composer-row composer-card">
-          <button id="btn-ai-file" class="icon-btn" title="添加文本附件（只支持文本文件）"><svg class="ico"><use href="#i-clip"/></svg></button>
-          <label id="ai-thinking-wrap" title="开启后请 AI 先思考再回答（仅 DeepSeek 等支持的接口生效）"><input type="checkbox" id="ai-thinking">思考</label>
+          <button data-i18n-title="file.addTextAttachmentsTextFilesOnly" id="btn-ai-file" class="icon-btn" title="添加文本附件（只支持文本文件）"><svg class="ico"><use href="#i-clip"/></svg></button>
+          <label data-i18n="common.think" data-i18n-title="ai.whenOnAskAiToThinkBeforeAnsweringOnlyWorksWithApisThatSupportIt" id="ai-thinking-wrap" title="开启后请 AI 先思考再回答（仅 DeepSeek 等支持的接口生效）"><input type="checkbox" id="ai-thinking">思考</label>
           <textarea id="ai-input" rows="1" placeholder="向 AI 提问，Enter 发送，Shift+Enter 换行"></textarea>
-          <button id="btn-ai-send" class="send-round" title="发送"><svg class="ico ico-16"><use href="#i-arrow-up"/></svg></button>
+          <button data-i18n-title="file.send" id="btn-ai-send" class="send-round" title="发送"><svg class="ico ico-16"><use href="#i-arrow-up"/></svg></button>
         </div>
       </div>
     </section>
 
     <!-- 占位页（标签/收藏在列表区与抽屉呈现） -->
     <section id="tags-view" class="hidden">
-      <div class="page-head"><h2>彩签</h2><p class="muted small">按颜色分类归档的消息，与会话无关。点一个分类查看全部条目。</p></div>
+      <div class="page-head"><h2 data-i18n="tag.tag">彩签</h2><p data-i18n="tag.messagesFiledByColorIndependentOfConversationsTapACategoryToSee" class="muted small">按颜色分类归档的消息，与会话无关。点一个分类查看全部条目。</p></div>
       <div id="tag-list" class="page-list"></div>
     </section>
     <section id="fav-view" class="hidden">
-      <div class="page-head"><h2>收藏</h2><p class="muted small">收藏的消息，与会话无关。点任意一条定位到原消息。</p></div>
+      <div class="page-head"><h2 data-i18n="tag.favorite">收藏</h2><p data-i18n="tag.favoritedMessagesIndependentOfConversationsTapAnyItemToJumpToThe" class="muted small">收藏的消息，与会话无关。点任意一条定位到原消息。</p></div>
       <div id="fav-list" class="page-list"></div>
     </section>
 
     <!-- 设置页 -->
     <section id="settings-view" class="hidden">
-      <header class="chat-head"><div class="chat-title">设置</div></header>
+      <header class="chat-head"><div data-i18n="settings.settings" class="chat-title">设置</div></header>
       <div class="settings-body">
        <div class="settings-inner">
-        <h3>外观</h3>
+        <h3 data-i18n="common.appearance">外观</h3>
         <div class="setting-row">
-          <span>主题</span>
+          <span data-i18n="settings.theme">主题</span>
           <div class="seg" id="theme-seg">
-            <button type="button" data-theme-set="light"><svg class="ico ico-14"><use href="#i-sun"/></svg>浅色</button>
-            <button type="button" data-theme-set="dark"><svg class="ico ico-14"><use href="#i-moon"/></svg>深色</button>
-            <button type="button" data-theme-set="system">跟随系统</button>
+            <button data-i18n="common.light" type="button" data-theme-set="light"><svg class="ico ico-14"><use href="#i-sun"/></svg>浅色</button>
+            <button data-i18n="common.dark" type="button" data-theme-set="dark"><svg class="ico ico-14"><use href="#i-moon"/></svg>深色</button>
+            <button data-i18n="common.followSystem" type="button" data-theme-set="system">跟随系统</button>
           </div>
         </div>
-        <h3>输入框</h3>
         <div class="setting-row">
-          <span>发送键</span>
+          <span data-i18n="settings.language">语言</span>
+          <div class="seg" id="locale-seg"></div>
+        </div>
+        <h3 data-i18n="common.inputBox">输入框</h3>
+        <div class="setting-row">
+          <span data-i18n="file.sendKey">发送键</span>
           <span class="row-gap">
-            <input id="send-key-input" class="text-input panel key-rec" type="text" readonly value="Enter" title="点一下，再按下想用的组合键">
+            <input data-i18n-title="common.clickThenPressTheCombinationYouWant" id="send-key-input" class="text-input panel key-rec" type="text" readonly value="Enter" title="点一下，再按下想用的组合键">
           </span>
         </div>
         <div class="setting-row">
-          <span>换行键</span>
+          <span data-i18n="common.newlineKey">换行键</span>
           <span class="row-gap">
-            <input id="newline-key-input" class="text-input panel key-rec" type="text" readonly value="Shift+Enter" title="点一下，再按下想用的组合键">
+            <input data-i18n-title="common.clickThenPressTheCombinationYouWant" id="newline-key-input" class="text-input panel key-rec" type="text" readonly value="Shift+Enter" title="点一下，再按下想用的组合键">
           </span>
         </div>
         <div class="setting-row">
-          <span>恢复默认</span>
-          <button id="composer-keys-reset" class="btn small-btn" type="button">恢复默认</button>
+          <span data-i18n="common.restoreDefaults">恢复默认</span>
+          <button data-i18n="common.restoreDefaults" id="composer-keys-reset" class="btn small-btn" type="button">恢复默认</button>
         </div>
-        <p class="muted small">在聊天和 AI 输入框里生效。只能设回车键的组合（如 Enter、Shift+Enter、Ctrl+Enter），发送键和换行键不能相同。</p>
-        <h3>本机</h3>
-        <div class="setting-row"><span>设备名称</span><b id="set-name" class="sel-val">-</b></div>
-        <div class="setting-row"><span>连接码</span><b id="set-code" class="sel-val">-</b></div>
-        <div class="setting-row"><span>下载目录</span><span id="set-dl" class="muted small sel-val">-</span></div>
+        <p data-i18n="ai.appliesInTheChatAndAiInputBoxesOnlyCombinationsBasedOnEnterAre" class="muted small">在聊天和 AI 输入框里生效。只能设回车键的组合（如 Enter、Shift+Enter、Ctrl+Enter），发送键和换行键不能相同。</p>
+        <h3 data-i18n="common.thisDevice">本机</h3>
+        <div class="setting-row"><span data-i18n="conn.deviceName">设备名称</span><b id="set-name" class="sel-val">-</b></div>
+        <div class="setting-row"><span data-i18n="conn.connectionCode">连接码</span><b id="set-code" class="sel-val">-</b></div>
+        <div class="setting-row"><span data-i18n="update.downloadFolder">下载目录</span><span id="set-dl" class="muted small sel-val">-</span></div>
         <div class="setting-row">
-          <span>系统通知</span>
+          <span data-i18n="common.systemNotifications">系统通知</span>
           <label class="switch"><input type="checkbox" id="notify-toggle" checked><span class="switch-track"></span></label>
         </div>
-        <p class="muted small">收到对方新消息时，若窗口不在前台（托盘/最小化/失焦）弹系统通知；正看着应用时不弹。默认开启。</p>
-        <h3>AI 接口（OpenAI 兼容）</h3>
-        <label class="field">接口地址<input class="text-input wide on-panel" id="ai-base" autocomplete="off" type="text" placeholder="https://api.openai.com/v1"></label>
-        <label class="field">密钥<input class="text-input wide on-panel" id="ai-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
-        <label class="field">模型<input class="text-input wide on-panel" id="ai-model" autocomplete="off" type="text" placeholder="如 gpt-4o-mini"></label>
+        <p data-i18n="window.whenANewMessageArrivesFromTheOtherSideAndTheWindowIsNotInThe" class="muted small">收到对方新消息时，若窗口不在前台（托盘/最小化/失焦）弹系统通知；正看着应用时不弹。默认开启。</p>
+        <h3 data-i18n="ai.aiApiOpenaiCompatible">AI 接口（OpenAI 兼容）</h3>
+        <label data-i18n="settings.apiAddress" class="field">接口地址<input class="text-input wide on-panel" id="ai-base" autocomplete="off" type="text" placeholder="https://api.openai.com/v1"></label>
+        <label data-i18n="settings.key" class="field">密钥<input data-i18n-ph="common.leaveBlankToKeepUnchanged" class="text-input wide on-panel" id="ai-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
+        <label data-i18n="common.model" class="field">模型<input data-i18n-ph="common.eGGpt4oMini" class="text-input wide on-panel" id="ai-model" autocomplete="off" type="text" placeholder="如 gpt-4o-mini"></label>
         <div class="setting-row">
-          <span>温度 <b id="ai-temp-val">0.7</b></span>
+          <span data-i18n="common.temperature">温度 <b id="ai-temp-val">0.7</b></span>
           <input id="ai-temp" type="range" min="0" max="2" step="0.1" value="0.7" class="range-input">
         </div>
-        <label class="field">最大回复长度（tokens，留空不限）<input class="text-input wide on-panel" id="ai-max-tokens" autocomplete="off" type="text" inputmode="numeric" placeholder="不限"></label>
-        <label class="field">系统提示词<textarea class="text-input" id="ai-prompt" rows="2" placeholder="如：你是一个简洁的助手，回答尽量短"></textarea></label>
+        <label data-i18n="common.maxReplyLengthTokensBlankForUnlimited" class="field">最大回复长度（tokens，留空不限）<input data-i18n-ph="common.unlimited" class="text-input wide on-panel" id="ai-max-tokens" autocomplete="off" type="text" inputmode="numeric" placeholder="不限"></label>
+        <label data-i18n="common.systemPrompt" class="field">系统提示词<textarea data-i18n-ph="common.eGYouAreAConciseAssistantKeepAnswersShort" class="text-input" id="ai-prompt" rows="2" placeholder="如：你是一个简洁的助手，回答尽量短"></textarea></label>
         <div class="setting-row">
-          <span>流式输出</span>
+          <span data-i18n="common.streamingOutput">流式输出</span>
           <label class="switch"><input type="checkbox" id="ai-stream" checked><span class="switch-track"></span></label>
         </div>
         <div class="row-gap">
-          <button id="btn-ai-save" class="btn primary">保存</button>
-          <button id="btn-ai-test" class="btn">测试连接</button>
+          <button data-i18n="file.save" id="btn-ai-save" class="btn primary">保存</button>
+          <button data-i18n="conn.testConnection" id="btn-ai-test" class="btn">测试连接</button>
           <span id="ai-test-result" class="muted small sel-val"></span>
         </div>
-        <h3 id="local-api-section">本地 API 服务</h3>
-        <p class="muted small">在本机开放 OpenAI 兼容接口，供本机其他软件调用；请求经蓝牙由已连接设备转发到它的 AI（对方需开启「AI 转发」），或用本机配置直连。只监听本机回环地址，不对外。</p>
+        <h3 data-i18n="settings.localApiService" id="local-api-section">本地 API 服务</h3>
+        <p data-i18n="ai.exposesAnOpenaiCompatibleApiOnThisMachineForOtherLocalSoftware" class="muted small">在本机开放 OpenAI 兼容接口，供本机其他软件调用；请求经蓝牙由已连接设备转发到它的 AI（对方需开启「AI 转发」），或用本机配置直连。只监听本机回环地址，不对外。</p>
         <div class="setting-row">
-          <span>本地 API 服务</span>
+          <span data-i18n="settings.localApiService">本地 API 服务</span>
           <label class="switch"><input type="checkbox" id="local-api-toggle"><span class="switch-track"></span></label>
         </div>
         <div class="setting-row">
-          <span>接口地址</span>
+          <span data-i18n="settings.apiAddress">接口地址</span>
           <span><code id="local-api-addr">http://127.0.0.1:8321/v1</code>
-          <button id="btn-copy-api-addr" class="btn small-btn">复制</button></span>
+          <button data-i18n="common.copy" id="btn-copy-api-addr" class="btn small-btn">复制</button></span>
         </div>
-        <div class="setting-row"><span>服务状态</span><span id="local-api-status" class="muted small sel-val">未开启</span></div>
-        <div class="setting-row"><span>可用模型</span><span id="local-api-model" class="muted small sel-val">开启后显示</span></div>
-        <label class="field">本机访问密钥（可空，设置后调用需带此密钥）<input class="text-input wide on-panel" id="local-api-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
+        <div class="setting-row"><span data-i18n="common.serviceStatus">服务状态</span><span data-i18n="common.off" id="local-api-status" class="muted small sel-val">未开启</span></div>
+        <div class="setting-row"><span data-i18n="common.availableModels">可用模型</span><span data-i18n="common.shownAfterEnabling" id="local-api-model" class="muted small sel-val">开启后显示</span></div>
+        <label data-i18n="settings.localAccessKeyOptionalCallsMustIncludeItOnceSet" class="field">本机访问密钥（可空，设置后调用需带此密钥）<input data-i18n-ph="common.leaveBlankToKeepUnchanged" class="text-input wide on-panel" id="local-api-key" autocomplete="off" type="password" placeholder="留空表示不修改"></label>
         <div class="row-gap">
-          <button id="btn-local-api-save" class="btn">保存密钥</button>
-          <button id="btn-local-api-clear" class="btn hidden">清除密钥</button>
+          <button data-i18n="settings.saveKey" id="btn-local-api-save" class="btn">保存密钥</button>
+          <button data-i18n="settings.clearKey" id="btn-local-api-clear" class="btn hidden">清除密钥</button>
           <span id="local-api-result" class="muted small sel-val"></span>
         </div>
-        <h3>AI 转发</h3>
-        <p class="muted small">允许已连接的设备借用本机配置的 AI 接口（花的是本机密钥额度，默认关闭）。</p>
+        <h3 data-i18n="ai.aiForwarding">AI 转发</h3>
+        <p data-i18n="ai.allowConnectedDevicesToUseThisDeviceSAiSetupItSpendsThisDeviceS" class="muted small">允许已连接的设备借用本机配置的 AI 接口（花的是本机密钥额度，默认关闭）。</p>
         <div class="setting-row">
-          <span>允许已连接设备借用本机 AI</span>
+          <span data-i18n="ai.allowConnectedDevicesToUseThisDeviceSAi">允许已连接设备借用本机 AI</span>
           <label class="switch"><input type="checkbox" id="proxy-allow-toggle"><span class="switch-track"></span></label>
         </div>
-        <div class="setting-row"><span>今日已转发</span><span id="proxy-stats" class="muted small sel-val">0 次 · 约 0 tokens</span></div>
-        <h3>剪贴板同步</h3>
-        <p class="muted small">开启后与已连接的设备双向同步剪贴板（文字与图片）：在一台上复制，另一台就能直接粘贴。必须双方都开启才生效；自动与手动的同步上限可调，默认均为 64KB。默认关闭，关闭时不会读取你的剪贴板。</p>
+        <div class="setting-row"><span data-i18n="common.forwardedToday">今日已转发</span><span data-i18n="common.n0TimesAbout0Tokens" id="proxy-stats" class="muted small sel-val">0 次 · 约 0 tokens</span></div>
+        <h3 data-i18n="settings.clipboardSync">剪贴板同步</h3>
+        <p data-i18n="settings.whenOnTheClipboardTextAndImagesSyncsBothWaysWithTheConnected" class="muted small">开启后与已连接的设备双向同步剪贴板（文字与图片）：在一台上复制，另一台就能直接粘贴。必须双方都开启才生效；自动与手动的同步上限可调，默认均为 64KB。默认关闭，关闭时不会读取你的剪贴板。</p>
         <div class="setting-row">
-          <span>剪贴板同步</span>
+          <span data-i18n="settings.clipboardSync">剪贴板同步</span>
           <label class="switch"><input type="checkbox" id="clip-sync-toggle"><span class="switch-track"></span></label>
         </div>
-        <div class="setting-row"><span>同步状态</span><span id="clip-sync-status" class="muted small sel-val">未开启</span></div>
+        <div class="setting-row"><span data-i18n="settings.syncStatus">同步状态</span><span data-i18n="common.off" id="clip-sync-status" class="muted small sel-val">未开启</span></div>
         <div class="setting-row">
-          <span>同步方式</span>
+          <span data-i18n="settings.syncMode">同步方式</span>
           <span id="clip-mode-wrap">
-            <button id="clip-mode-btn" class="btn small-btn" type="button">自动 ▾</button>
+            <button data-i18n="common.automaticMenu" id="clip-mode-btn" class="btn small-btn" type="button">自动 ▾</button>
             <span id="clip-mode-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
-        <p class="muted small" id="clip-mode-hint">自动：这边一复制，那边马上就能粘贴。</p>
+        <p data-i18n="common.automaticAsSoonAsYouCopyHereTheOtherSideCanPasteIt" class="muted small" id="clip-mode-hint">自动：这边一复制，那边马上就能粘贴。</p>
         <div class="setting-row">
-          <span>每次同步条数</span>
+          <span data-i18n="settings.itemsPerSync">每次同步条数</span>
           <span id="clip-count-wrap">
-            <button id="clip-count-btn" class="btn small-btn" type="button">最新 1 条 ▾</button>
+            <button data-i18n="common.latest1Menu" id="clip-count-btn" class="btn small-btn" type="button">最新 1 条 ▾</button>
             <span id="clip-count-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
-        <p class="muted small">条数是什么意思：比如选了「最新 2 条」，你最近复制的两段内容会按先后顺序发给对方，对方那边最后停在最新的一段；要是对方电脑开着 Windows 剪贴板历史（按 Win+V 能看），先发的那段也能在历史里找到。</p>
+        <p data-i18n="settings.whatTheCountMeansIfYouPickLatest2TheLastTwoCopiedItemsAreSentIn" class="muted small">条数是什么意思：比如选了「最新 2 条」，你最近复制的两段内容会按先后顺序发给对方，对方那边最后停在最新的一段；要是对方电脑开着 Windows 剪贴板历史（按 Win+V 能看），先发的那段也能在历史里找到。</p>
         <div class="setting-row">
-          <span>自动同步上限</span>
+          <span data-i18n="settings.automaticSyncLimit">自动同步上限</span>
           <span id="clip-auto-max-wrap">
             <button id="clip-auto-max-btn" class="btn small-btn" type="button">64 KB ▾</button>
             <span id="clip-auto-max-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
         <div class="setting-row hidden" id="clip-auto-max-custom-row">
-          <span>自定义自动上限（KB）</span>
+          <span data-i18n="common.customAutomaticLimitKb">自定义自动上限（KB）</span>
           <span class="row-gap">
             <input class="text-input panel" id="clip-auto-max-input" type="number" min="16" max="2048" step="1">
-            <button id="clip-auto-max-save" class="btn small-btn" type="button">保存</button>
+            <button data-i18n="file.save" id="clip-auto-max-save" class="btn small-btn" type="button">保存</button>
           </span>
         </div>
         <div class="setting-row">
-          <span>手动同步上限</span>
+          <span data-i18n="settings.manualSyncLimit">手动同步上限</span>
           <span id="clip-manual-max-wrap">
             <button id="clip-manual-max-btn" class="btn small-btn" type="button">64 KB ▾</button>
             <span id="clip-manual-max-menu" class="menu-dropdown hidden"></span>
           </span>
         </div>
         <div class="setting-row hidden" id="clip-manual-max-custom-row">
-          <span>自定义手动上限（KB）</span>
+          <span data-i18n="common.customManualLimitKb">自定义手动上限（KB）</span>
           <span class="row-gap">
             <input class="text-input panel" id="clip-manual-max-input" type="number" min="16" max="2048" step="1">
-            <button id="clip-manual-max-save" class="btn small-btn" type="button">保存</button>
+            <button data-i18n="file.save" id="clip-manual-max-save" class="btn small-btn" type="button">保存</button>
           </span>
         </div>
         <div class="setting-row">
-          <span>占用时强制同步</span>
+          <span data-i18n="settings.forceSyncWhileBusy">占用时强制同步</span>
           <label class="switch"><input type="checkbox" id="clip-force-toggle"><span class="switch-track"></span></label>
         </div>
-        <p class="muted small">开启后，剪贴板被其他程序占用时不再立刻放弃：5 秒内持续重试，对方一松手就完成同步。只抢剪贴板的使用空隙，不会影响占用它的程序本身。</p>
+        <p data-i18n="settings.whenOnABusyClipboardNoLongerMeansGivingUpAtOnceItKeepsRetrying" class="muted small">开启后，剪贴板被其他程序占用时不再立刻放弃：5 秒内持续重试，对方一松手就完成同步。只抢剪贴板的使用空隙，不会影响占用它的程序本身。</p>
         <div class="setting-row hidden" id="clip-hotkey-row">
-          <span>手动同步快捷键</span>
+          <span data-i18n="settings.manualSyncShortcut">手动同步快捷键</span>
           <span class="row-gap">
-            <input class="text-input panel" id="clip-hotkey-input" type="text" readonly value="Ctrl+Alt+V" title="点一下，再按下想用的组合键">
-            <button id="clip-hotkey-reset" class="btn small-btn" type="button">恢复默认</button>
+            <input data-i18n-title="common.clickThenPressTheCombinationYouWant" class="text-input panel" id="clip-hotkey-input" type="text" readonly value="Ctrl+Alt+V" title="点一下，再按下想用的组合键">
+            <button data-i18n="common.restoreDefaults" id="clip-hotkey-reset" class="btn small-btn" type="button">恢复默认</button>
           </span>
         </div>
-        <p class="muted small hidden sel-val" id="clip-hotkey-warn">快捷键没注册上，可能被其他程序占用了。换一个组合键，或者用下面的「立即同步一次」。</p>
+        <p data-i18n="settings.theShortcutCouldNotBeRegisteredItMayBeInUseByAnotherProgramTryA" class="muted small hidden sel-val" id="clip-hotkey-warn">快捷键没注册上，可能被其他程序占用了。换一个组合键，或者用下面的「立即同步一次」。</p>
         <div class="setting-row">
-          <span>手动同步一次</span>
-          <button id="btn-clip-sync-now" class="btn small-btn" type="button">立即同步一次</button>
+          <span data-i18n="settings.manualSync">手动同步一次</span>
+          <button data-i18n="settings.syncOnceNow" id="btn-clip-sync-now" class="btn small-btn" type="button">立即同步一次</button>
         </div>
-        <h3>存储</h3>
-        <div class="setting-row"><span>聊天记录</span><span id="store-chat" class="muted small sel-val">-</span></div>
-        <div class="setting-row"><span>接收文件</span><span id="store-files" class="muted small sel-val">-</span></div>
-        <div class="setting-row"><span>缓存（未完成的传输）</span><span id="store-cache" class="muted small sel-val">-</span></div>
-        <div class="setting-row"><span>接收文件保存目录</span><span class="row-gap"><span id="store-dir" class="muted small path-text sel-val">-</span><button id="store-dir-change" class="btn small-btn">更改…</button><button id="store-dir-reset" class="btn small-btn">恢复默认</button></span></div>
-        <div class="setting-row"><span>运行日志</span><span class="row-gap"><span id="store-log" class="muted small path-text sel-val">-</span><button id="store-log-change" class="btn small-btn">更改…</button><button id="store-log-reset" class="btn small-btn">恢复默认</button><button id="store-log-open" class="btn small-btn">打开日志目录</button></span></div>
+        <h3 data-i18n="common.storage">存储</h3>
+        <div class="setting-row"><span data-i18n="chat.chatHistory">聊天记录</span><span id="store-chat" class="muted small sel-val">-</span></div>
+        <div class="setting-row"><span data-i18n="file.receivedFiles">接收文件</span><span id="store-files" class="muted small sel-val">-</span></div>
+        <div class="setting-row"><span data-i18n="settings.cacheUnfinishedTransfers">缓存（未完成的传输）</span><span id="store-cache" class="muted small sel-val">-</span></div>
+        <div class="setting-row"><span data-i18n="settings.receivedFileSaveFolder">接收文件保存目录</span><span class="row-gap"><span id="store-dir" class="muted small path-text sel-val">-</span><button data-i18n="common.change" id="store-dir-change" class="btn small-btn">更改…</button><button data-i18n="common.restoreDefaults" id="store-dir-reset" class="btn small-btn">恢复默认</button></span></div>
+        <div class="setting-row"><span data-i18n="common.runtimeLog">运行日志</span><span class="row-gap"><span id="store-log" class="muted small path-text sel-val">-</span><button data-i18n="common.change" id="store-log-change" class="btn small-btn">更改…</button><button data-i18n="common.restoreDefaults" id="store-log-reset" class="btn small-btn">恢复默认</button><button data-i18n="settings.openLogFolder" id="store-log-open" class="btn small-btn">打开日志目录</button></span></div>
         <div class="row-gap">
-          <button id="btn-clean-cache" class="btn">清理缓存</button>
-          <button id="btn-clear-history" class="btn danger-btn">清空聊天记录</button>
+          <button data-i18n="settings.clearCache" id="btn-clean-cache" class="btn">清理缓存</button>
+          <button data-i18n="chat.clearChatHistory" id="btn-clear-history" class="btn danger-btn">清空聊天记录</button>
           <span id="store-result" class="muted small sel-val"></span>
         </div>
-        <h3>开发者</h3>
+        <h3 data-i18n="common.developer">开发者</h3>
         <div class="setting-row hidden" id="dev-mode-row">
-          <span>开发者模式</span>
-          <span class="muted small sel-val">已开启</span>
+          <span data-i18n="common.developerMode">开发者模式</span>
+          <span data-i18n="common.on" class="muted small sel-val">已开启</span>
         </div>
         <div id="dev-slice-block" class="hidden">
-          <div class="setting-row"><span>当前连接协商 MTU</span><b id="dev-mtu" class="sel-val">—</b></div>
+          <div class="setting-row"><span data-i18n="conn.negotiatedMtuOfTheCurrentConnection">当前连接协商 MTU</span><b id="dev-mtu" class="sel-val">—</b></div>
           <div class="setting-row">
-            <span>经典蓝牙发送切片</span>
+            <span data-i18n="settings.classicBluetoothSendSlice">经典蓝牙发送切片</span>
             <span id="slice-mode-wrap">
-              <button id="slice-mode-btn" class="btn small-btn" type="button">8192（默认） ▾</button>
+              <button data-i18n="common.n8192DefaultMenu" id="slice-mode-btn" class="btn small-btn" type="button">8192（默认） ▾</button>
               <span id="slice-mode-menu" class="menu-dropdown wide hidden"></span>
             </span>
           </div>
           <div class="setting-row hidden" id="slice-custom-row">
-            <span>自定义切片（字节）</span>
+            <span data-i18n="settings.customSliceBytes">自定义切片（字节）</span>
             <span class="row-gap">
               <input class="text-input panel" id="slice-custom-input" type="number" min="512" max="65536" step="1">
-              <button id="slice-custom-save" class="btn small-btn" type="button">保存</button>
+              <button data-i18n="file.save" id="slice-custom-save" class="btn small-btn" type="button">保存</button>
             </span>
           </div>
-          <p class="muted small">传文件时每次发送的字节数（512–65536），下一次连接生效。</p>
+          <p data-i18n="settings.bytesSentPerChunkWhenTransferringFiles51265536TakesEffectOnThe" class="muted small">传文件时每次发送的字节数（512–65536），下一次连接生效。</p>
         </div>
-        <p class="muted small">在下方「关于」里连续点击版本号三次，可开启或关闭开发者模式。开启后，连接页可切换蓝牙传输方式（经典 / BLE / SimpleBLE），并多出局域网测试通道（仅供开发调试）。正式使用请用经典蓝牙。</p>
-        <p class="muted small">BLE / SimpleBLE 组件只在开发者模式开启时随应用启动（普通模式不启动），开关后重启应用才生效。</p>
-        <h3>关于</h3>
-        <p class="muted small version-line">BlueLink <span id="set-version"></span>（Rust 重构版）</p>
-        <div class="setting-row"><span>软件更新</span><span class="row-gap"><span id="update-status" class="muted small sel-val">仅手动检查，不会自动联网</span><button id="btn-check-update" class="btn small-btn">检查更新</button></span></div>
-        <div class="setting-row"><span>作者</span><b>ZPC</b></div>
-        <div class="setting-row"><span>邮箱</span><span id="author-email" class="muted small" title="双击复制">privacyporton@proton.me</span></div>
-        <div class="setting-row"><span>项目</span><a id="project-link" class="small sel-val" href="https://github.com/123zpc/BlueLink-Refactor">https://github.com/123zpc/BlueLink-Refactor</a></div>
+        <p data-i18n="update.tapTheVersionNumberThreeTimesInAboutBelowToEnableOrDisable" class="muted small">在下方「关于」里连续点击版本号三次，可开启或关闭开发者模式。开启后，连接页可切换蓝牙传输方式（经典 / BLE / SimpleBLE），并多出局域网测试通道（仅供开发调试）。正式使用请用经典蓝牙。</p>
+        <p data-i18n="common.theBleSimplebleComponentsOnlyStartWithTheAppWhenDeveloperModeIs" class="muted small">BLE / SimpleBLE 组件只在开发者模式开启时随应用启动（普通模式不启动），开关后重启应用才生效。</p>
+        <h3 data-i18n="common.about">关于</h3>
+        <p class="muted small version-line">BlueLink <span id="set-version"></span><span data-i18n="common.rustRewrite">（Rust 重构版）</span></p>
+        <div class="setting-row"><span data-i18n="update.softwareUpdates">软件更新</span><span class="row-gap"><span data-i18n="common.manualCheckOnlyItWillNotGoOnlineAutomatically" id="update-status" class="muted small sel-val">仅手动检查，不会自动联网</span><button data-i18n="update.checkForUpdates" id="btn-check-update" class="btn small-btn">检查更新</button></span></div>
+        <div class="setting-row"><span data-i18n="common.author">作者</span><b>ZPC</b></div>
+        <div class="setting-row"><span data-i18n="common.email">邮箱</span><span data-i18n-title="common.doubleClickToCopy" id="author-email" class="muted small" title="双击复制">privacyporton@proton.me</span></div>
+        <div class="setting-row"><span data-i18n="common.project">项目</span><a id="project-link" class="small sel-val" href="https://github.com/123zpc/BlueLink-Refactor">https://github.com/123zpc/BlueLink-Refactor</a></div>
        </div>
       </div>
     </section>
@@ -556,7 +560,7 @@
     <div class="palette-box panel-card pop-panel">
       <div class="palette-head">
         <svg class="ico ico-16"><use href="#i-search"/></svg>
-        <input id="palette-input" autocomplete="off" type="text" placeholder="输入命令或搜索标签…">
+        <input data-i18n-ph="common.enterACommandOrSearchTags" id="palette-input" autocomplete="off" type="text" placeholder="输入命令或搜索标签…">
         <kbd>Esc</kbd>
       </div>
       <div id="palette-list"></div>
@@ -565,11 +569,11 @@
 
   <!-- 分类改名层：挂在顶层而非聊天页内，否则彩签页等其他页面打开时它被藏在 display:none 的子树里看不见 -->
   <div id="rename-pop" class="panel-card pop-panel hidden">
-    <div class="tag-pop-head">分类改名（全部分类消息同步）</div>
+    <div data-i18n="tag.renameCategoryAppliesToAllMessagesInTheCategory" class="tag-pop-head">分类改名（全部分类消息同步）</div>
     <input class="text-input" id="rename-input" autocomplete="off" type="text" maxlength="16">
     <div class="row-gap">
-      <button id="rename-save" class="btn primary small-btn">保存</button>
-      <button id="rename-cancel" class="btn small-btn">取消</button>
+      <button data-i18n="file.save" id="rename-save" class="btn primary small-btn">保存</button>
+      <button data-i18n="common.cancel" id="rename-cancel" class="btn small-btn">取消</button>
     </div>
   </div>
 
@@ -579,15 +583,15 @@
       <div class="drawer-title-area">
         <b id="drawer-title">标签</b>
         <span id="cat-rename-edit" class="hidden">
-          <input id="cat-rename-input" class="text-input" autocomplete="off" type="text" maxlength="16" placeholder="分类名称">
-          <button id="cat-rename-cancel" class="btn small-btn text-btn" title="取消（Esc）">取消</button>
-          <button id="cat-rename-save" class="btn primary small-btn" title="确定（Enter）">确定</button>
+          <input data-i18n-ph="tag.categoryName" id="cat-rename-input" class="text-input" autocomplete="off" type="text" maxlength="16" placeholder="分类名称">
+          <button data-i18n="common.cancel" data-i18n-title="common.cancelEsc" id="cat-rename-cancel" class="btn small-btn text-btn" title="取消（Esc）">取消</button>
+          <button data-i18n="common.ok" data-i18n-title="common.okEnter" id="cat-rename-save" class="btn primary small-btn" title="确定（Enter）">确定</button>
         </span>
       </div>
       <!-- QA 289：重命名收进右侧操作簇与关闭钮并列固定，落点不再随标题长短漂移 -->
       <div class="drawer-actions">
-        <button id="btn-cat-rename" class="btn small-btn">重命名</button>
-        <button id="drawer-close" class="icon-btn" title="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
+        <button data-i18n="common.rename" id="btn-cat-rename" class="btn small-btn">重命名</button>
+        <button data-i18n-title="common.close" id="drawer-close" class="icon-btn" title="关闭"><svg class="ico"><use href="#i-x"/></svg></button>
       </div>
     </div>
     <div id="drawer-list"></div>
@@ -595,13 +599,13 @@
 
   <!-- 彩签分类选择层：颜色即分类；点颜色只是选中，点保存才归类（QA 262） -->
   <div id="cat-pop" class="panel-card pop-panel hidden">
-    <div class="tag-pop-head">选择分类（点颜色选中，备注填好后点保存）</div>
+    <div data-i18n="tag.chooseACategoryTapAColorToSelectFillInTheNoteThenTapSave" class="tag-pop-head">选择分类（点颜色选中，备注填好后点保存）</div>
     <div id="cat-grid"></div>
-    <label class="field">备注（可选）<input class="text-input" id="cat-note" autocomplete="off" type="text" maxlength="30" placeholder="如：终版合同"></label>
+    <label data-i18n="common.noteOptional" class="field">备注（可选）<input data-i18n-ph="common.eGFinalContract" class="text-input" id="cat-note" autocomplete="off" type="text" maxlength="30" placeholder="如：终版合同"></label>
     <div class="row-gap">
-      <button id="cat-clear" class="btn small-btn">清除分类</button>
-      <button id="cat-cancel" class="btn small-btn">取消</button>
-      <button id="cat-save" class="btn primary small-btn">保存</button>
+      <button data-i18n="tag.clearCategory" id="cat-clear" class="btn small-btn">清除分类</button>
+      <button data-i18n="common.cancel" id="cat-cancel" class="btn small-btn">取消</button>
+      <button data-i18n="file.save" id="cat-save" class="btn primary small-btn">保存</button>
     </div>
   </div>
 
@@ -613,8 +617,8 @@
     <div class="modal-box">
       <p id="modal-text"></p>
       <div class="row-gap modal-btns">
-        <button id="modal-cancel" class="btn">取消</button>
-        <button id="modal-ok" class="btn danger-btn">确定</button>
+        <button data-i18n="common.cancel" id="modal-cancel" class="btn">取消</button>
+        <button data-i18n="common.ok" id="modal-ok" class="btn danger-btn">确定</button>
       </div>
     </div>
   </div>
@@ -624,15 +628,15 @@
       <h3 id="clear-title">清空聊天记录</h3>
       <p id="clear-desc" class="muted small">只清除所选范围内的消息，范围外的记录不动。此操作不可恢复。</p>
       <div class="clear-range-list">
-        <button class="btn clear-range" data-range="24h">近 24 小时</button>
-        <button class="btn clear-range" data-range="7d">近 7 天</button>
-        <button class="btn clear-range" data-range="30d">近 30 天</button>
-        <button class="btn clear-range danger-btn" data-range="all">全部记录</button>
+        <button data-i18n="common.last24Hours" class="btn clear-range" data-range="24h">近 24 小时</button>
+        <button data-i18n="common.last7Days" class="btn clear-range" data-range="7d">近 7 天</button>
+        <button data-i18n="common.last30Days" class="btn clear-range" data-range="30d">近 30 天</button>
+        <button data-i18n="common.allRecords" class="btn clear-range danger-btn" data-range="all">全部记录</button>
       </div>
-      <button id="clear-conv-go" class="btn danger-btn hidden">清空本会话记录</button>
-      <label class="clear-files-opt"><input type="checkbox" id="clear-delete-files"><span class="clear-files-text"><span class="clear-files-main">同时删除相关文件</span><span class="clear-files-note muted small">只删消息关联的、应用下载目录里的文件</span></span></label>
+      <button data-i18n="chat.clearThisConversationSRecords" id="clear-conv-go" class="btn danger-btn hidden">清空本会话记录</button>
+      <label class="clear-files-opt"><input type="checkbox" id="clear-delete-files"><span class="clear-files-text"><span data-i18n="file.alsoDeleteRelatedFiles" class="clear-files-main">同时删除相关文件</span><span data-i18n="update.onlyDeletesFilesLinkedToMessagesInsideTheAppDownloadFolder" class="clear-files-note muted small">只删消息关联的、应用下载目录里的文件</span></span></label>
       <div class="row-gap modal-btns">
-        <button id="clear-cancel" class="btn">取消</button>
+        <button data-i18n="common.cancel" id="clear-cancel" class="btn">取消</button>
       </div>
     </div>
   </div>
@@ -646,8 +650,8 @@
         <div id="update-progress-text" class="progress-meta"></div>
       </div>
       <div class="row-gap modal-btns">
-        <button id="update-cancel" class="btn">以后再说</button>
-        <button id="update-action" class="btn primary">立即更新</button>
+        <button data-i18n="common.later" id="update-cancel" class="btn">以后再说</button>
+        <button data-i18n="update.updateNow" id="update-action" class="btn primary">立即更新</button>
       </div>
     </div>
   </div>
@@ -655,8 +659,8 @@
     <canvas id="egg-canvas"></canvas>
     <div id="egg-caption">
       <svg viewBox="0 0 48 48" class="logo-mark egg-mark"><g class="ring-me"><rect x="9" y="18.25" width="21" height="11.5" rx="5.75" transform="rotate(-45 19.5 24)"/></g><g class="ring-peer"><rect x="18" y="18.25" width="21" height="11.5" rx="5.75" transform="rotate(-45 28.5 24)"/></g></svg>
-      <div class="egg-text">无需网络，扣合即连。</div>
-      <div class="egg-sub">BlueLink · 作者 ZPC</div>
+      <div data-i18n="common.noNetworkNeededJustSnapToConnect" class="egg-text">无需网络，扣合即连。</div>
+      <div data-i18n="common.bluelinkByZpc" class="egg-sub">BlueLink · 作者 ZPC</div>
     </div>
   </div>
   <!-- 内置查看器（v2.6.0）：页内全屏覆盖层——文本/代码、图片、音视频三态。
@@ -665,38 +669,38 @@
     <div class="viewer-top">
       <span id="viewer-title">文件</span>
       <span id="viewer-sub" class="muted small"></span>
-      <button id="viewer-rename-btn" class="icon-btn hidden" title="改名：修改文件名与后缀（改后即为最终身份）"><svg class="ico ico-16"><use href="#i-edit"/></svg></button>
+      <button data-i18n-title="file.renameChangeTheFileNameAndExtensionThisBecomesItsFinalIdentity" id="viewer-rename-btn" class="icon-btn hidden" title="改名：修改文件名与后缀（改后即为最终身份）"><svg class="ico ico-16"><use href="#i-edit"/></svg></button>
       <span id="viewer-rename-wrap" class="hidden">
         <input id="viewer-rename-input" class="text-input" autocomplete="off" type="text" maxlength="160" spellcheck="false">
-        <button id="viewer-rename-ok" class="btn small-btn">保存</button>
-        <button id="viewer-rename-cancel" class="btn small-btn">取消</button>
+        <button data-i18n="file.save" id="viewer-rename-ok" class="btn small-btn">保存</button>
+        <button data-i18n="common.cancel" id="viewer-rename-cancel" class="btn small-btn">取消</button>
       </span>
       <span class="flex-spacer"></span>
       <span id="viewer-tools" class="hidden">
         <span id="viewer-fmt-wrap">
-          <button id="viewer-fmt-btn" class="btn small-btn" title="格式化与快捷处理（只改显示，原文不动）">格式化 ▾</button>
+          <button data-i18n="viewer.formatMenu" data-i18n-title="viewer.formatAndQuickActionsDisplayOnlyTheOriginalTextIsUnchanged" id="viewer-fmt-btn" class="btn small-btn" title="格式化与快捷处理（只改显示，原文不动）">格式化 ▾</button>
           <div id="viewer-fmt-menu" class="menu-dropdown xwide hidden"></div>
         </span>
-        <button id="viewer-find-btn" class="btn small-btn">查找</button>
-        <button id="viewer-copy-all" class="btn small-btn">复制全文</button>
+        <button data-i18n="viewer.find" id="viewer-find-btn" class="btn small-btn">查找</button>
+        <button data-i18n="common.copyAllText" id="viewer-copy-all" class="btn small-btn">复制全文</button>
       </span>
-      <button id="viewer-close" class="icon-btn" title="关闭 (Esc)"><svg class="ico"><use href="#i-x"/></svg></button>
+      <button data-i18n-title="common.closeEsc" id="viewer-close" class="icon-btn" title="关闭 (Esc)"><svg class="ico"><use href="#i-x"/></svg></button>
     </div>
     <!-- 文本/代码 -->
     <div id="viewer-text" class="hidden">
       <div id="viewer-findbar" class="hidden">
-        <input id="viewer-find-input" autocomplete="off" type="text" placeholder="在文件中查找（Enter 下一个）">
+        <input data-i18n-ph="viewer.findInFileEnterForNext" id="viewer-find-input" autocomplete="off" type="text" placeholder="在文件中查找（Enter 下一个）">
         <span id="viewer-find-count" class="muted small"></span>
-        <button id="viewer-find-prev" class="btn small-btn">上一个</button>
-        <button id="viewer-find-next" class="btn small-btn">下一个</button>
-        <button id="viewer-find-close" class="btn small-btn">关闭</button>
+        <button data-i18n="viewer.findPrev" id="viewer-find-prev" class="btn small-btn">上一个</button>
+        <button data-i18n="viewer.findNext" id="viewer-find-next" class="btn small-btn">下一个</button>
+        <button data-i18n="common.close" id="viewer-find-close" class="btn small-btn">关闭</button>
       </div>
       <div id="viewer-banner" class="hidden">
         <span id="viewer-banner-text"></span>
         <span class="flex-spacer"></span>
-        <button id="viewer-banner-copy" class="btn small-btn">复制结果</button>
-        <button id="viewer-banner-origin" class="btn small-btn">查看原文</button>
-        <button id="viewer-banner-close" class="btn small-btn">关闭</button>
+        <button data-i18n="common.copyResult" id="viewer-banner-copy" class="btn small-btn">复制结果</button>
+        <button data-i18n="common.viewOriginal" id="viewer-banner-origin" class="btn small-btn">查看原文</button>
+        <button data-i18n="common.close" id="viewer-banner-close" class="btn small-btn">关闭</button>
       </div>
       <div id="viewer-scroll">
         <div id="viewer-spacer">
@@ -710,30 +714,33 @@
     <div id="viewer-image" class="hidden">
       <div id="viewer-img-stage">
         <img id="viewer-img" alt="" draggable="false">
-        <button id="viewer-img-prev" class="viewer-nav hidden" title="上一张 (←)"><svg class="ico ico-20"><use href="#i-chevron-left"/></svg></button>
-        <button id="viewer-img-next" class="viewer-nav hidden" title="下一张 (→)"><svg class="ico ico-20"><use href="#i-chevron-right"/></svg></button>
+        <button data-i18n-title="viewer.prevImage" id="viewer-img-prev" class="viewer-nav hidden" title="上一张 (←)"><svg class="ico ico-20"><use href="#i-chevron-left"/></svg></button>
+        <button data-i18n-title="viewer.nextImage" id="viewer-img-next" class="viewer-nav hidden" title="下一张 (→)"><svg class="ico ico-20"><use href="#i-chevron-right"/></svg></button>
       </div>
       <div class="viewer-imgbar">
-        <button id="vi-fit" class="btn small-btn">适屏</button>
+        <button data-i18n="common.fitToScreen" id="vi-fit" class="btn small-btn">适屏</button>
         <button id="vi-actual" class="btn small-btn">1:1</button>
-        <button id="vi-rotl" class="btn small-btn">↺ 左旋</button>
-        <button id="vi-rotr" class="btn small-btn">↻ 右旋</button>
-        <button id="vi-copy" class="btn small-btn">复制图片</button>
+        <button data-i18n="common.rotateLeft" id="vi-rotl" class="btn small-btn">↺ 左旋</button>
+        <button data-i18n="common.rotateRight" id="vi-rotr" class="btn small-btn">↻ 右旋</button>
+        <button data-i18n="file.copyImage" id="vi-copy" class="btn small-btn">复制图片</button>
         <span id="vi-count" class="muted small"></span>
         <span id="vi-zoom" class="muted small"></span>
-        <span class="muted small">滚轮缩放 · 拖动平移 · 双击适屏/1:1</span>
+        <span data-i18n="common.scrollToZoomDragToPanDoubleClickToFit11" class="muted small">滚轮缩放 · 拖动平移 · 双击适屏/1:1</span>
       </div>
     </div>
     <!-- 音视频 -->
     <div id="viewer-media" class="hidden">
       <video id="viewer-video" controls class="hidden"></video>
       <audio id="viewer-audio" controls class="hidden"></audio>
-      <p id="viewer-media-err" class="hidden">此格式内置播放不了。<button id="viewer-media-open" class="btn small-btn">用系统程序打开</button></p>
+      <p data-i18n="common.thisFormatCannotBePlayedInApp" id="viewer-media-err" class="hidden">此格式内置播放不了。<button data-i18n="common.openWithASystemApp" id="viewer-media-open" class="btn small-btn">用系统程序打开</button></p>
     </div>
   </div>
   <div id="toast" class="toast-off"></div>
 </div>
-<div id="drop-overlay" class="hidden"><div class="drop-inner">释放鼠标，把文件发给对方</div></div>
+<div id="drop-overlay" class="hidden"><div data-i18n="conn.releaseTheMouseToSendTheFileToTheOtherSide" class="drop-inner">释放鼠标，把文件发给对方</div></div>
+<script src="i18n/i18n.js"></script>
+<script src="i18n/locales/zh.js"></script>
+<script src="i18n/locales/en.js"></script>
 <script src="classify.js"></script>
 <script src="app.js"></script>
 </body>
