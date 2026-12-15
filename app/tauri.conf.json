@@ -16,6 +16,7 @@
         "title": "BlueLink",
         "width": 900,
         "visible": false,
+        "decorations": false,
         "backgroundColor": "#F5F5F4",
         "generalAutofillEnabled": false
       }

@@ -25,6 +25,17 @@
 </style>
 </head>
 <body>
+<!-- 自定义标题栏（QA 313）：原生标题栏放不下图钉按钮，改无边框窗口自绘；
+     拖拽区与按钮区分离——按钮不在拖拽区内，点按不被拖拽抢走 -->
+<div id="titlebar">
+  <div id="titlebar-drag" data-tauri-drag-region><span class="tb-title">BlueLink</span></div>
+  <div class="tb-btns">
+    <button id="tb-pin" class="tb-btn" title="窗口置顶"><svg class="ico ico-16"><use href="#i-pin"/></svg></button>
+    <button id="tb-min" class="tb-btn" title="最小化"><svg class="ico ico-16"><use href="#i-win-min"/></svg></button>
+    <button id="tb-max" class="tb-btn" title="最大化"><svg class="ico ico-16"><use href="#i-win-max"/></svg></button>
+    <button id="tb-close" class="tb-btn tb-close" title="关闭"><svg class="ico ico-16"><use href="#i-x"/></svg></button>
+  </div>
+</div>
 <div id="splash"><div class="sp-logo"><svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></div><div class="sp-name">BlueLink</div><div class="sp-sub"><span class="sp-spin"></span>正在启动…</div></div>
 <!-- SVG 图标集（线性图标，24 视图框，描边风格，全应用统一） -->
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -60,6 +71,10 @@
          中心；文字字形 ‹ › 的墨迹分布不受控、各字体下都偏，已弃用 -->
     <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="m14.7 17-5.5-5 5.5-5"/></symbol>
     <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9.3 17 5.5-5-5.5-5"/></symbol>
+    <!-- 窗口按钮（QA 313）：与线性图标同风格 -->
+    <symbol id="i-win-min" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-win-max" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+    <symbol id="i-win-restore" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="1"/><path d="M5 16V5a1 1 0 0 1 1-1h11"/></symbol>
   </defs>
 </svg>
 

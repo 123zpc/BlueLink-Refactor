@@ -49,6 +49,7 @@ body {
   font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
   font-size: 14px; line-height: 1.55; color: var(--text); background: var(--bg);
   -webkit-font-smoothing: antialiased;
+  display: flex; flex-direction: column; /* QA 313：标题栏 + #app 纵向排布 */
 }
 /* QA 255：选中底色——旧版用 --accent-soft（浅色主题仅 8% 蓝），
    白底上淡得看不清、蓝色发送气泡上白字配浅蓝底等于没选（用户
@@ -121,7 +122,21 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
    容器、不影响内部各滚动区。同层 fixed 浮层（.overlay/#viewer/#toast 等）
    定位基准是视口、不受祖先 overflow 裁剪；absolute 浮层（#cat-pop 等）
    均由 JS 摆在窗口内，详见 QA 295 审计。 */
-#app { display: flex; height: 100vh; position: relative; overflow: clip; }
+#app { display: flex; flex: 1; min-height: 0; position: relative; overflow: clip; }
+
+/* ===== 自定义标题栏（QA 313）===== */
+#titlebar { height: 32px; flex: none; display: flex; align-items: stretch;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+  user-select: none; -webkit-user-select: none; }
+#titlebar-drag { flex: 1; display: flex; align-items: center; padding-left: 12px; min-width: 0; }
+.tb-title { font-size: 12.5px; color: var(--muted); }
+.tb-btns { display: flex; align-items: stretch; flex: none; }
+.tb-btn { width: 46px; border: none; background: none; color: var(--text);
+  display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.tb-btn:hover { background: var(--hover); }
+.tb-btn.tb-close:hover { background: #E81123; color: #fff; }
+/* 置顶激活态：强调色图钉 + 浅染底，与收藏/置顶的 .marked 同口径 */
+.tb-btn.on { color: var(--accent); background: var(--accent-soft); }
 
 /* 一级导航（z 高于会话列表抽屉：列表收起时滑到导航下方藏匿，QA 300） */
 #nav { width: 64px; background: var(--panel); border-right: 1px solid var(--border);
@@ -710,12 +725,15 @@ section { display: flex; flex-direction: column; height: 100%; }
 #messages::-webkit-scrollbar, #ai-messages::-webkit-scrollbar, #conv-list::-webkit-scrollbar,
 #tag-list::-webkit-scrollbar, #fav-list::-webkit-scrollbar, #drawer-list::-webkit-scrollbar,
 #palette-list::-webkit-scrollbar, .settings-body::-webkit-scrollbar,
-#bt-device-list::-webkit-scrollbar, .connect-side::-webkit-scrollbar { width: 8px; }
+#bt-device-list::-webkit-scrollbar, .connect-side::-webkit-scrollbar,
+#date-rail::-webkit-scrollbar { width: 8px; } /* QA 316：日期栏补进名单——此前漏网，悬浮滚动时 fallback 原生宽条 */
 #messages::-webkit-scrollbar-thumb, #ai-messages::-webkit-scrollbar-thumb, #conv-list::-webkit-scrollbar-thumb,
 #tag-list::-webkit-scrollbar-thumb, #fav-list::-webkit-scrollbar-thumb, #drawer-list::-webkit-scrollbar-thumb,
 #palette-list::-webkit-scrollbar-thumb, .settings-body::-webkit-scrollbar-thumb,
-#bt-device-list::-webkit-scrollbar-thumb, .connect-side::-webkit-scrollbar-thumb {
+#bt-device-list::-webkit-scrollbar-thumb, .connect-side::-webkit-scrollbar-thumb,
+#date-rail::-webkit-scrollbar-thumb {
   background: var(--border-strong); border-radius: 4px; }
+#date-rail::-webkit-scrollbar-track { background: transparent; }
 /* v2.6.6 #9 滚动条全应用统一补全：此前漏网的可滚动区域一并收编——
    查看器、搜索结果、彩签/置顶浮层列表、更新说明、整页列表、设置页
    文本域（「系统提示词」的原生粗条即 .field textarea），不许任何一处
@@ -739,7 +757,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* Firefox 口径一致性（本应用 WebView 以 webkit 引擎为主，此为补全） */
 #messages, #ai-messages, #conv-list, #tag-list, #fav-list, #drawer-list, #palette-list,
 .settings-body, #viewer-scroll, #search-results, #ribbon-list, #pin-list, #ai-pin-list,
-#update-notes, .page-list, .field textarea, #bt-device-list, .connect-side {
+#update-notes, .page-list, .field textarea, #bt-device-list, .connect-side, #date-rail {
   scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 
 /* ===== v2.1.0：列表收起 / 长文本折叠 / 文档提示条 / 拖放层 / 标签彩签 ===== */
@@ -1395,7 +1413,7 @@ section { display: flex; flex-direction: column; height: 100%; }
    中央，任何视图都可见。单行锁定——文案不带次数（数字变化会让
    胶囊宽度变、居中定位下圆点与按钮跟着左右跳），超长省略，高度
    恒定；停止钮改轻文字钮，与左圆点左右对称。 */
-#reconnect-banner { position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+#reconnect-banner { position: fixed; top: 42px; left: 50%; transform: translateX(-50%); /* QA 313：避开 32px 标题栏 */
   z-index: 300; display: flex; align-items: center; gap: 10px; padding: 7px 12px;
   max-width: min(560px, calc(100vw - 32px));
   background: var(--panel); border: 1px solid var(--warn); border-radius: 999px;

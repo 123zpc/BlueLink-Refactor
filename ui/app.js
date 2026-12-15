@@ -786,7 +786,10 @@ function buildMessageEl(m, opts = {}) {
   wrap.appendChild(meta);
   row.appendChild(wrap);
   row.addEventListener("contextmenu", (e) => { e.preventDefault(); openMsgMenu(m, e.clientX, e.clientY, !!opts.ai); });
-  refreshMessageCategory(m.id, tagsSpan);
+  // QA 312：整段重铺（bulk）时不逐条拉彩签——2000 次 invoke 的决议
+  // 洪峰会在铺完后集中改 DOM；铺完由 refreshBulkCategoryChips 按
+  // 分类批量补画，只画真有彩签的条目。
+  if (!opts.bulk) refreshMessageCategory(m.id, tagsSpan);
   return row;
 }
 
@@ -954,8 +957,12 @@ function appendMessage(container, m, renderedSet, opts) {
   if (renderedSet.has(m.id)) return;
   // 日期分隔：基准行必须是真消息行——AI 等待行没有时间戳，拿它当基准
   // 会算出假的「新的一天」、把分隔线插到等待气泡和问题之间（#3 实锤）。
-  const rows = [...container.querySelectorAll(".msg-row")].filter((r) => !r.dataset.waiting);
-  const last = rows.length ? rows[rows.length - 1] : null;
+  // QA 312：末行改倒序直取——旧版每条消息都全表 querySelectorAll，
+  // 定位整段重铺 2000 条时是平方级开销；行按时间正序追加，末行必在尾部。
+  let last = null;
+  for (let n = container.lastElementChild; n; n = n.previousElementSibling) {
+    if (n.classList && n.classList.contains("msg-row") && !n.dataset.waiting) { last = n; break; }
+  }
   const lastTs = last ? Number(last.dataset.ts || 0) : 0;
   const newDay = !lastTs || fmtDay(lastTs) !== fmtDay(m.created_at);
   if (newDay) {
@@ -995,20 +1002,44 @@ function appendMessage(container, m, renderedSet, opts) {
     }
   }
   // 滚动定版：跟随开着才贴底；关着时 scrollTop 分毫不动。
-  const fkey = container.id === "ai-messages" ? "ai" : "chat";
-  if (state.follow[fkey]) container.scrollTop = container.scrollHeight;
-  if (container.id === "messages") syncBottomBtn();
-  if (container.id === "ai-messages") syncAiBottomBtn();
+  // QA 312：定位整段重铺期间不逐条贴底——scrollTop/scrollHeight
+  // 每读一次都强制同步布局，2000 条就是 2000 次，定位完由
+  // locateMessage 一次 scrollIntoView 落点。
+  if (!state.locateInProgress) {
+    const fkey = container.id === "ai-messages" ? "ai" : "chat";
+    if (state.follow[fkey]) container.scrollTop = container.scrollHeight;
+    if (container.id === "messages") syncBottomBtn();
+    if (container.id === "ai-messages") syncAiBottomBtn();
+  }
 }
 
 /** 唯一的定位链路：切会话→加载消息→滚动到目标→高亮闪烁两次。
  *  colorHex 可选：从某个彩签分类发起的定位（点彩签、悬停列表、分类总览）传该分类颜色，
  *  脉冲高亮就用分类色；引用/搜索/收藏/置顶发起的定位不传，仍用默认蓝色。 */
+/** QA 312：整段重铺后按分类批量补画彩签小片——逐条拉 2000 次
+ * get_message_category 的决议洪峰集中改 DOM，改走 9 次分类列表、
+ * 只画容器里真有彩签的条目；无彩签的行小片本来就是空的，不用补。 */
+async function refreshBulkCategoryChips(container) {
+  for (let color = 0; color < CAT_COLORS.length; color++) {
+    let items = [];
+    try { items = await invoke("list_messages_by_category", { color }); } catch (_) { continue; }
+    for (const it of items) {
+      const row = container.querySelector(`[data-mid="${it.message.id}"]`);
+      if (!row) continue;
+      const span = row.querySelector(".msg-tags");
+      if (span) refreshMessageCategory(it.message.id, span);
+    }
+  }
+}
+
 async function locateMessage(conversationId, messageId, colorHex) {
   const isAi = conversationId === state.aiConvId || conversationId.startsWith("ai");
   // ㉔：定位期间置旗，switchView 触发的 loadAiMessages 不得并发重渲染
   // 同一容器——旧实现两边赛跑：整段加载刚滚到目标，分页加载随后完成
   // 又把容器清空重铺，滚动落点被冲掉（AI 页落点不准的主因）。
+  // QA 312：代号防并发——两次定位连点时旧一轮的分片循环须静默退出，
+  // 不许把旧片段盖到新一轮之上；finally 只由最新一轮落旗。
+  const myGen = (state.locateGen = (state.locateGen || 0) + 1);
   state.locateInProgress = true;
   try {
     // ㉕：定位到非当前打开的 AI 会话时先认领它，否则界面显示的是这个
@@ -1024,29 +1055,57 @@ async function locateMessage(conversationId, messageId, colorHex) {
     const set = isAi ? state.renderedAi : state.renderedChat;
     if (!set.has(messageId)) {
       const msgs = await invoke("list_messages", { conversationId, limit: 2000 });
-      container.innerHTML = "";
       set.clear();
-      for (const m of msgs) appendMessage(container, m, set, { ai: isAi });
+      // QA 312：离线文档片段里先铺完再一次挂回——逐条往活容器里插，
+      // 每插一条都触发活树的样式失效，2000 条就是 2000 次；片段不连
+      // 文档，铺完只付一次挂载成本。appendMessage 的末行倒序直取与
+      // 日期分隔逻辑在片段上同样成立。
+      // 分片铺（每片 50 条、片间让一帧）：单条建行约 1.3ms（4x 节流
+      // 下实测），整段 2000 条同步铺要冻 2.6 秒；分片后每帧最多约
+      // 65ms（节流下），真机约 16ms，界面不再整段冻死。
+      const frag = document.createDocumentFragment();
+      const CHUNK = 50;
+      for (let i = 0; i < msgs.length; i += CHUNK) {
+        if (myGen !== state.locateGen) return;
+        for (let j = i; j < Math.min(i + CHUNK, msgs.length); j++) {
+          appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+        }
+        if (i + CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
+      }
+      if (myGen !== state.locateGen) return;
+      container.innerHTML = "";
+      container.appendChild(frag);
+      // QA 312：整段重铺后日期点列按新行重建，否则仍是旧 100 条的日期
+      // （聊天页才有日期点列，AI 页没有）。彩签签条同理补建——
+      // loadChatMessages 在定位期间让行（见上），它的 refreshRibbon
+      // 不再跑，定位完签条会凭空缺失，这里补上（自带代号防重入）。
+      if (!isAi) { rebuildDateRail(); refreshRibbon(); }
+      // 彩签小片批量补画，不阻塞滚动落点。
+      refreshBulkCategoryChips(container);
     }
     const el = container.querySelector(`[data-mid="${messageId}"]`);
     if (el) {
       // 等布局落定（双 rAF）再滚：Markdown 渲染后的高度要一两帧才稳，
       // 提前滚必偏；滚后在短窗口内再校正一次（图片等异步撑高时补正）。
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      el.scrollIntoView({ block: "center" });
+      // QA 312：与日期点列同口径——平滑滚动，跨段跳跃不再瞬间闪切。
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
       if (colorHex) el.style.setProperty("--flash-ring", colorHex);
       el.classList.add("flash");
+      // 校正等平滑滚动落定后再量（600ms），仍偏才再平滑补滚一次。
       setTimeout(() => {
         if (!el.isConnected) return;
         const r = el.getBoundingClientRect();
         const cr = container.getBoundingClientRect();
         const off = (r.top + r.height / 2) - (cr.top + cr.height / 2);
-        if (Math.abs(off) > 48) el.scrollIntoView({ block: "center" });
-      }, 400);
+        if (Math.abs(off) > 48) el.scrollIntoView({ block: "center", behavior: "smooth" });
+      }, 600);
       setTimeout(() => { el.classList.remove("flash"); el.style.removeProperty("--flash-ring"); }, 1600);
     }
   } finally {
-    state.locateInProgress = false;
+    // QA 312：只由最新一轮落旗——旧一轮被接管后提前返回，不许把
+    // 新一轮的定位保护旗也清掉。
+    if (myGen === state.locateGen) state.locateInProgress = false;
   }
   closeDrawer();
 }
@@ -1325,6 +1384,13 @@ async function loadConversations() {
 const CHAT_PAGE = 100;
 async function loadChatMessages() {
   if (!state.peerConvId) return;
+  // QA 312：与 loadAiMessages 同口径——定位期间不并发重铺。分片前
+  // locate 的整段重铺是同步块，loadChatMessages 的 100 行插不进来；
+  // 分片后 rAF 间隙里它会先清 set 再铺 100 行，locate 的循环去重
+  // （appendMessage 首行）就把最新 100 条跳过、最后整段挂回时这
+  // 100 行又被清掉——定位完最新消息凭空消失（jsdom 复现：1900/2000）。
+  // 定位链路自己管加载（重铺分支渲染整段 2000 条），这里直接让行。
+  if (state.locateInProgress) return;
   await refreshFavIds();
   await refreshRibbon();
   const msgs = await invoke("list_messages", { conversationId: state.peerConvId, limit: CHAT_PAGE });
@@ -1347,7 +1413,9 @@ async function loadChatMessages() {
 /** 向上翻页：取当前最旧一条之前的一页，拼到顶部并保持阅读位置不动。 */
 async function loadOlderChat() {
   const container = $("messages");
-  if (!state.peerConvId || !state.chatHasMore || state.chatLoadingOlder) return;
+  // QA 312：定位平滑滚动途中 scrollTop 会经过 <120 区间，翻页前插会
+  // 与滚动动画抢位置——定位期间不翻页，落点定后再由用户滚动触发。
+  if (!state.peerConvId || !state.chatHasMore || state.chatLoadingOlder || state.locateInProgress) return;
   const first = container.querySelector(".msg-row");
   if (!first) return;
   state.chatLoadingOlder = true;
@@ -2785,6 +2853,11 @@ async function openCategoryDrawer(color) {
     item.className = "list-item";
     item.innerHTML = `<div class="li-sub">${fmtDay(m.created_at)} ${fmtTime(m.created_at)}</div><div>${esc(it.note || msgSummary(m, 80))}</div>`;
     item.addEventListener("click", () => locateMessage(m.conversation_id, m.id, CAT_COLORS[color]));
+    // QA 315：右键出移动/改备注/移除菜单（复用 #file-menu）。
+    item.addEventListener("contextmenu", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      openCatItemMenu(it, color, item, e.clientX, e.clientY);
+    });
     list.appendChild(item);
   }
   drawerOpen = true;
@@ -2918,6 +2991,52 @@ document.addEventListener("click", (e) => {
   const pop = $("cat-pop");
   if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) pop.classList.add("hidden");
 });
+/** 彩签面板条目右键菜单（QA 315）：悬浮列表与抽屉共用，容器复用
+ * #file-menu + placeMenuAt（消息/文件/取消置顶菜单同款），只换菜单项。
+ * 移动直接落库（备注原样保留），改备注复用选色层 openCatPop。 */
+async function openCatItemMenu(it, color, anchorEl, x, y) {
+  await loadCategories();
+  const m = it.message;
+  const menu = $("file-menu");
+  menu.innerHTML = "";
+  const addItem = (label, fn, danger) => {
+    const b = document.createElement("button");
+    b.textContent = label;
+    if (danger) b.className = "fm-danger";
+    b.addEventListener("click", async () => {
+      menu.classList.add("hidden");
+      await fn();
+    });
+    menu.appendChild(b);
+  };
+  for (const c of state.categories) {
+    if (c.color === color) continue;
+    addItem(`移到「${c.name}」`, async () => {
+      try {
+        await invoke("set_message_category", { messageId: m.id, color: c.color, note: it.note || null });
+        showToast(`已移到「${c.name}」`);
+        afterCatItemChanged(m.id);
+      } catch (e) { showToast("移动失败：" + e); }
+    });
+  }
+  addItem("修改备注…", () => { openCatPop(m.id, anchorEl); });
+  addItem("移除彩签", async () => {
+    try {
+      await invoke("set_message_category", { messageId: m.id, color: null, note: null });
+      showToast("已移除彩签");
+      afterCatItemChanged(m.id);
+    } catch (e) { showToast("移除失败：" + e); }
+  }, true);
+  placeMenuAt(menu, x, y);
+}
+/** 条目改动后刷新：小片/彩签条/总览走共用刷新；抽屉开着按当前分类重列；
+ * 悬浮列表若还开着就关掉（条目已不在该分类下）。 */
+function afterCatItemChanged(mid) {
+  refreshAllCategoryUI(mid);
+  if (drawerOpen && drawerColor !== null) openCategoryDrawer(drawerColor);
+  $("ribbon-list").classList.add("hidden");
+}
+
 /** 归类变化后统一刷新：该消息小片、彩签条、总览（在该视图时）。 */
 function refreshAllCategoryUI(mid) {
   if (mid) {
@@ -3162,11 +3281,21 @@ function showRibbonList(color, tab) {
       box.classList.add("hidden");
       locateMessage(it.message.conversation_id, it.message.id, CAT_COLORS[color]);
     });
+    // QA 315：右键出移动/改备注/移除菜单（复用 #file-menu）。
+    d.addEventListener("contextmenu", (e) => {
+      e.preventDefault(); e.stopPropagation();
+      openCatItemMenu(it, color, d, e.clientX, e.clientY);
+    });
     box.appendChild(d);
   }
   const r = tab.getBoundingClientRect();
   const main = $("main").getBoundingClientRect();
   box.style.top = Math.max(64, r.top - main.top) + "px";
+  // QA 314：贴签条实测宽贴边——旧版 CSS 写死 right:150px（按签条最宽
+  // 160px 留空），「代办 2」这类短签条只有六七十宽，列表与签条之间
+  // 空出约 150px 死区（用户截图红框）。改按当前签条实测宽 + 8px 贴边。
+  box.style.left = "";
+  box.style.right = (r.width + 8) + "px";
   box.classList.remove("hidden");
   clampPopIntoView(box); // v1.0.3 #2：实测钳位防探底（高度另有 46vh 上限）
 }
@@ -6210,6 +6339,66 @@ $("update-action").addEventListener("click", async () => {
   }
 });
 
+/* ---------- 自定义标题栏（QA 313）：窗口置顶/最小化/最大化/关闭 ----------
+ * 原生标题栏塞不进图钉按钮，改无边框窗口自绘。置顶态存 localStorage，
+ * 与主题/思考开关同口径，重启后恢复；启动时在 ui_ready 亮窗前应用。
+ * 关闭走窗口 close()，后端 CloseRequested 拦截逻辑不变（托盘隐藏/退出）。
+ * jsdom 桩里 getCurrentWindow 不返回真窗口对象，tbWindow() 会筛掉。 */
+let winPinned = false;
+function tbWindow() {
+  try {
+    const w = window.__TAURI__ && window.__TAURI__.window;
+    if (!w || typeof w.getCurrentWindow !== "function") return null;
+    const win = w.getCurrentWindow();
+    return win && typeof win.setAlwaysOnTop === "function" ? win : null;
+  } catch (_) { return null; }
+}
+// QA 313 注：名字特意不叫 paintPinBtn——消息置顶钮已有同名函数
+// paintPinBtn(b, on)，同名后声明会互相覆盖（曾实锤：消息渲染时
+// 把标题栏图钉误点亮、消息置顶钮反而不变）。
+function paintTitlePinBtn(on) {
+  const b = $("tb-pin");
+  if (!b) return;
+  b.classList.toggle("on", !!on);
+  b.title = on ? "取消窗口置顶" : "窗口置顶";
+}
+function paintMaxBtn(maxed) {
+  const b = $("tb-max");
+  if (!b) return;
+  b.querySelector("use").setAttribute("href", maxed ? "#i-win-restore" : "#i-win-max");
+  b.title = maxed ? "还原" : "最大化";
+}
+async function setWinPinned(on) {
+  winPinned = !!on;
+  localStorage.setItem("bl-always-on-top", winPinned ? "1" : "0");
+  paintTitlePinBtn(winPinned);
+  try { await tbWindow()?.setAlwaysOnTop(winPinned); } catch (_) { /* 非窗口环境忽略 */ }
+  showToast(winPinned ? "窗口已置顶" : "已取消窗口置顶");
+}
+async function initTitlebar() {
+  winPinned = localStorage.getItem("bl-always-on-top") === "1";
+  paintTitlePinBtn(winPinned);
+  const win = tbWindow();
+  if (win) {
+    try { await win.setAlwaysOnTop(winPinned); } catch (_) { /* 忽略 */ }
+    try { paintMaxBtn(await win.isMaximized()); } catch (_) { /* 忽略 */ }
+    try {
+      await win.onResized(async () => {
+        try { paintMaxBtn(await win.isMaximized()); } catch (_) { /* 忽略 */ }
+      });
+    } catch (_) { /* 忽略 */ }
+  }
+  $("tb-pin").addEventListener("click", () => setWinPinned(!winPinned));
+  $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (_) { /* 忽略 */ } });
+  const toggleMax = async () => {
+    const w = tbWindow(); if (!w) return;
+    try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (_) { /* 忽略 */ }
+  };
+  $("tb-max").addEventListener("click", toggleMax);
+  $("tb-close").addEventListener("click", async () => { try { await tbWindow()?.close(); } catch (_) { /* 忽略 */ } });
+  $("titlebar-drag").addEventListener("dblclick", toggleMax);
+}
+
 // ---------- 启动 ----------
 (async function init() {
   // 启动预置（#10 评审补强）：显式主题先同步写下属性再走 applyTheme
@@ -6268,6 +6457,8 @@ $("update-action").addEventListener("click", async () => {
   // #2 入口定版（v2.6.2，用户确认）：冷启动默认停在连接页，不恢复
   // 上次页面；历史经会话列表进入聊天页时才加载（switchView 兜底）。
   switchView("connect");
+  // QA 313：标题栏先就绪（恢复置顶态）、再亮窗，避免首屏闪一下非置顶态。
+  await initTitlebar();
   // ㉘ 主界面已就绪：立刻撤外壳并通知后端显示窗口（外壳不设最短停留，
   // 就绪多快就多快切）。ui_ready 只在进程启动这一次调用。
   $("splash").classList.add("done");
