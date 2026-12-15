@@ -231,6 +231,16 @@ fn is_sdp_not_ready(err: &TransportError) -> bool {
     extract_wsa_code(&err.to_string()) == Some(10110)
 }
 
+/// SDP 阶梯是否继续到下一阶：前两阶必跑；第 3/4 阶只在已延长且最近一阶
+/// 失败仍为 10110（对端 SDP 暂无登记）时跑。QA 322：第 3 阶返回非 10110
+/// 后不许再进第 4 阶（旧逻辑只看 extended，一旦置位就跑满四阶）。
+/// 纯函数（平台无关），供 SDP 阶梯共用；非 Windows 目标不编译 Windows
+/// 分支，调用点不存在，故豁免 dead_code（与 is_sdp_not_ready 同口径）。
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ladder_continue(stage: u32, extended: bool, last_not_ready: bool) -> bool {
+    stage <= 2 || (extended && last_not_ready)
+}
+
 /// 经典设备 ID 前缀：扫描结果与 BLE 的平台 ID 区分，连接时据此解析 MAC。
 #[cfg_attr(not(windows), allow(dead_code))] // 非 Windows 平台仅测试引用
 const ID_PREFIX: &str = "classic:";
@@ -394,9 +404,9 @@ mod imp {
     #![allow(clippy::field_reassign_with_default)]
     use super::{
         civil_to_unix_secs, clear_active_mtu, device_id, extract_wsa_code, heard_this_round,
-        is_sdp_not_ready, is_valid_rfcomm_channel, mac_from_device_id, mac_to_string,
-        set_active_mtu, slice_pref, Conn, FoundDevice, RadioProbe, SlicePref, TransportError,
-        SLICE_MIN,
+        is_sdp_not_ready, is_valid_rfcomm_channel, ladder_continue, mac_from_device_id,
+        mac_to_string, set_active_mtu, slice_pref, Conn, FoundDevice, RadioProbe, SlicePref,
+        TransportError, SLICE_MIN,
     };
     use crate::ble::{channel_stream, StreamEnds};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -862,8 +872,11 @@ mod imp {
                 );
                 let mut last_err = None;
                 let mut extended = false;
+                // QA 322：最近一阶失败是否为 SDP 未就绪（10110）——第 3 阶
+                // 返回非 10110 后不许再进第 4 阶（只看 extended 会跑满四阶）。
+                let mut last_not_ready = false;
                 for (stage, wait) in [(1u32, 0u64), (2, 5), (3, 10), (4, 15)] {
-                    if stage > 2 && !extended {
+                    if !ladder_continue(stage, extended, last_not_ready) {
                         break;
                     }
                     if wait > 0 {
@@ -887,6 +900,7 @@ mod imp {
                                         "经典连接 10049 自愈第 {stage} 阶显式通道直连失败：{ce}"
                                     ),
                                 );
+                                last_not_ready = is_sdp_not_ready(&ce);
                                 last_err = Some(ce);
                             }
                         },
@@ -902,6 +916,7 @@ mod imp {
                                     "essential: 对端 SDP 暂无登记（WSA 错误 10110），疑似对端刚唤醒未就绪，延长等待至 30 秒",
                                 );
                             }
+                            last_not_ready = is_sdp_not_ready(&se);
                             last_err = Some(se);
                         }
                     }
@@ -2136,6 +2151,19 @@ mod tests {
         assert!(!is_sdp_not_ready(&TransportError::Ble(
             "经典蓝牙SDP 查询失败（WSA 错误 10108）".into()
         )));
+    }
+
+    #[test]
+    fn sdp阶梯非10110即停() {
+        // QA 322：前两阶必跑；第 3 阶只在已延长且最近一阶仍为 10110 时跑；
+        // 第 3 阶返回非 10110 后不许再进第 4 阶。
+        assert!(ladder_continue(1, false, false));
+        assert!(ladder_continue(2, false, false));
+        assert!(!ladder_continue(3, false, false));
+        assert!(ladder_continue(3, true, true));
+        assert!(!ladder_continue(3, true, false));
+        assert!(ladder_continue(4, true, true));
+        assert!(!ladder_continue(4, true, false));
     }
 
     #[test]

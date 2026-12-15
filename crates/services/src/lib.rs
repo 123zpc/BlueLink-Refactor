@@ -1984,6 +1984,80 @@ pub struct Node {
     fault_history: Mutex<HashMap<String, (std::time::Instant, u32)>>,
 }
 
+/// 拆传输前缀：返回（传输种类，裸地址）。无已知前缀时种类为 None。
+fn split_transport_addr(s: &str) -> (Option<&str>, &str) {
+    for p in ["classic:", "ble:", "simpleble:", "tcp:"] {
+        if let Some(rest) = s.strip_prefix(p) {
+            return (Some(&p[..p.len() - 1]), rest);
+        }
+    }
+    (None, s)
+}
+
+/// 两传输层地址是否指向同一设备：裸地址相等（大小写不敏感，MAC/UUID
+/// 各层大小写写法可能不同），且传输种类相同、或至少一侧种类未知
+/// （扫描 ID 与 Conn.peer_addr 可能一侧带前缀一侧不带，如 BLE 扫描 ID
+/// 为裸平台 ID，peer_addr 为 `ble:<id>`）。种类都已知却不同时
+/// （如 `classic:MAC` 与 `ble:MAC` 是同一台双模设备的两条不同传输）
+/// 不是同一条连接，不许误判。QA 322（Flash 再审两条）。
+fn same_transport_addr(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let (ka, ba) = split_transport_addr(a);
+    let (kb, bb) = split_transport_addr(b);
+    ba.eq_ignore_ascii_case(bb) && (ka == kb || ka.is_none() || kb.is_none())
+}
+
+#[cfg(test)]
+mod transport_addr_tests {
+    use super::same_transport_addr;
+
+    #[test]
+    fn 同一设备去前缀相等() {
+        // QA 322：经典两侧都带 classic:；BLE 扫描 ID 裸、peer_addr 带 ble:；
+        // 局域网扫描 ID 带 tcp:、peer_addr 为裸 ip:port。
+        assert!(same_transport_addr(
+            "classic:40:EC:99:30:14:88",
+            "classic:40:EC:99:30:14:88"
+        ));
+        assert!(same_transport_addr("ble:AA-BB-CC", "AA-BB-CC"));
+        assert!(same_transport_addr("simpleble:AA-BB-CC", "AA-BB-CC"));
+        assert!(same_transport_addr(
+            "192.168.1.5:8321",
+            "tcp:192.168.1.5:8321"
+        ));
+    }
+
+    #[test]
+    fn 不同设备与空串不等() {
+        assert!(!same_transport_addr(
+            "classic:40:EC:99:30:14:88",
+            "classic:34:C9:3D:AC:1E:57"
+        ));
+        assert!(!same_transport_addr("ble:AA", "ble:BB"));
+        assert!(!same_transport_addr("", "classic:40:EC:99:30:14:88"));
+        assert!(!same_transport_addr("classic:40:EC:99:30:14:88", ""));
+    }
+
+    #[test]
+    fn 种类不同不算同一台且大小写不敏感() {
+        // QA 322（Flash 再审）：同一台双模设备的经典与 BLE 传输裸地址
+        // 相同（同 MAC），种类都已知却不同时不是同一条连接，不许误判。
+        assert!(!same_transport_addr(
+            "classic:40:EC:99:30:14:88",
+            "ble:40:EC:99:30:14:88"
+        ));
+        assert!(!same_transport_addr("ble:AA-BB-CC", "simpleble:AA-BB-CC"));
+        // 裸地址只差大小写是同一台（MAC/UUID 各层写法可能不同）。
+        assert!(same_transport_addr(
+            "classic:40:ec:99:30:14:88",
+            "classic:40:EC:99:30:14:88"
+        ));
+        assert!(same_transport_addr("ble:aa-bb-cc", "AA-BB-CC"));
+    }
+}
+
 impl Node {
     /// 创建节点。identity_path 中持久化设备 ID，保证重启后连接码不变。
     pub fn new(data_dir: &Path, device_name: &str) -> Result<Arc<Self>, ServiceError> {
@@ -2239,6 +2313,19 @@ impl Node {
             "BLE"
         };
         Some((peer.name.clone(), kind.to_string()))
+    }
+
+    /// 当前会话对端是否为该扫描设备（QA 322）：比传输层地址
+    /// （`classic:MAC` / `ble:<id>` / `simpleble:<id>` / `ip:port`，
+    /// 与扫描 ID 同一身份空间），不再只比设备名——两台同名设备会
+    /// 被误判为已连接而直接返回成功、不拨号。注意 peer.device_id
+    /// 是握手 Hello 里的持久 UUID，与扫描 ID 不是同一命名空间，
+    /// 不能用来比；Conn.peer_addr 才是传输层地址。
+    pub async fn session_is_peer(&self, device_id: &str) -> bool {
+        let Some(session) = self.peer.lock().await.clone() else {
+            return false;
+        };
+        same_transport_addr(&session.conn.peer_addr, device_id)
     }
 
     /// 是否有文件传输在飞（发送或接收，QA 269 看门狗附上下文用，

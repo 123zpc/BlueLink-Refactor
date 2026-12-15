@@ -651,17 +651,14 @@ async fn bt_connect(
 ) -> Result<String, String> {
     // QA 318：已有活连接时不许再拨出向——12-15 日志：入站好连接已在
     // 位时手动又拨第二条（17:39:25），拨号失败前后好连接即断（同时
-    // 互拨打架）。同名对端已连接时直接按成功返回，不拨号、不扰动活
-    // 连接；换一台设备（不同名）仍走正常拨号，attach 会按设计替换。
-    if state.node.is_connected().await {
+    // 互拨打架）。同一台对端已连接时直接按成功返回，不拨号、不扰动活
+    // 连接；换一台设备仍走正常拨号，attach 会按设计替换。
+    // QA 322：同一台的判断改比传输层地址（session_is_peer），不再只比
+    // 设备名——两台同名设备会被误判为已连接而直接返回成功、不拨号。
+    if state.node.is_connected().await && state.node.session_is_peer(&device_id).await {
         if let Some((peer_name, _)) = state.node.session_context().await {
-            if peer_name == name {
-                bluelink_services::log_line(
-                    "conn",
-                    &format!("已有与 {name} 的活连接，不再重复拨号"),
-                );
-                return Ok(peer_name);
-            }
+            bluelink_services::log_line("conn", &format!("已有与 {name} 的活连接，不再重复拨号"));
+            return Ok(peer_name);
         }
     }
     let gen = state.begin_connect();

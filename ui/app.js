@@ -2995,10 +2995,19 @@ $("cat-clear").addEventListener("click", async () => {
   $("ribbon-list").classList.add("hidden");
   refreshAllCategoryUI(state.catEditId);
 });
-$("cat-cancel").addEventListener("click", () => $("cat-pop").classList.add("hidden"));
+$("cat-cancel").addEventListener("click", () => {
+  $("cat-pop").classList.add("hidden");
+  // QA 322：取消关色盘后恢复正常隐藏逻辑（与 file-menu 点空白关菜单同口径）——
+  // 鼠标已离开面板时不许一直悬浮；还停在面板/签条上时 scheduleHideRibbonList 内会拦下。
+  scheduleHideRibbonList();
+});
 document.addEventListener("click", (e) => {
   const pop = $("cat-pop");
-  if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) pop.classList.add("hidden");
+  if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) {
+    pop.classList.add("hidden");
+    // QA 322：同 cat-cancel，点空白关色盘后恢复正常隐藏逻辑。
+    scheduleHideRibbonList();
+  }
 });
 /** 彩签面板条目右键菜单（QA 315 立、QA 321 返工）：悬浮列表与抽屉
  * 共用，容器复用 #file-menu + placeMenuAt（消息/文件/取消置顶菜单
@@ -3268,19 +3277,28 @@ async function refreshRibbon() {
 }
 
 let ribbonHideTimer = null;
+// QA 322：面板是否应保持显示——菜单/色盘开着，或鼠标还在面板/签条上。
+// 排定时器时与触发时各查一次（两处共用，口径一致）。
+function ribbonListShouldStay() {
+  if (!$("file-menu").classList.contains("hidden")) return true;
+  if (!$("cat-pop").classList.contains("hidden")) return true;
+  if ($("ribbon-list").matches(":hover")) return true;
+  if (document.querySelector(".ribbon-tab:hover")) return true;
+  return false;
+}
 function scheduleHideRibbonList() {
   // QA 321：右键菜单（#file-menu）或改色层（#cat-pop）开着时不许藏
   // 面板——鼠标从条目移到菜单上本就会触发 mouseleave 定时隐藏，
   // 菜单打开期间面板必须保持显示；关菜单/关改色层后恢复正常逻辑。
-  const menuOpen = !$("file-menu").classList.contains("hidden");
-  const popOpen = !$("cat-pop").classList.contains("hidden");
-  if (menuOpen || popOpen) { clearTimeout(ribbonHideTimer); return; }
   // 鼠标还停在面板或签条上时不藏（点菜单外空白处关菜单后可能正停在面板上）。
-  if ($("ribbon-list").matches(":hover") || document.querySelector(".ribbon-tab:hover")) {
-    clearTimeout(ribbonHideTimer);
-    return;
-  }
-  ribbonHideTimer = setTimeout(() => $("ribbon-list").classList.add("hidden"), 250);
+  if (ribbonListShouldStay()) { clearTimeout(ribbonHideTimer); return; }
+  ribbonHideTimer = setTimeout(() => {
+    // QA 322：触发时再复查一次——定时器排上后、触发前菜单/色盘可能已打开
+    // （菜单点「修改」后菜单先藏、色盘异步才开，中间窗口里 file-menu 的
+    // mouseleave 会把定时器排上）；开着或鼠标已回面板上时不藏。
+    if (ribbonListShouldStay()) return;
+    $("ribbon-list").classList.add("hidden");
+  }, 250);
 }
 function showRibbonList(color, tab) {
   clearTimeout(ribbonHideTimer);
