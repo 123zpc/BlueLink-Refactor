@@ -28,7 +28,7 @@
 <!-- 自定义标题栏（QA 313）：原生标题栏放不下图钉按钮，改无边框窗口自绘；
      拖拽区与按钮区分离——按钮不在拖拽区内，点按不被拖拽抢走 -->
 <div id="titlebar">
-  <div id="titlebar-drag" data-tauri-drag-region><span class="tb-title">BlueLink</span></div>
+  <div id="titlebar-drag" data-tauri-drag-region="deep"><span class="tb-title">BlueLink</span></div>
   <div class="tb-btns">
     <button id="tb-pin" class="tb-btn" title="窗口置顶"><svg class="ico ico-16"><use href="#i-pin"/></svg></button>
     <button id="tb-min" class="tb-btn" title="最小化"><svg class="ico ico-16"><use href="#i-win-min"/></svg></button>

@@ -6368,11 +6368,27 @@ function paintMaxBtn(maxed) {
   b.querySelector("use").setAttribute("href", maxed ? "#i-win-restore" : "#i-win-max");
   b.title = maxed ? "还原" : "最大化";
 }
+// QA 317：窗口接口失败要报出来，不许静默吞掉——v1.2.8 的图钉/最小化/
+// 最大化/关闭全灭就是 catch (_) {} 把 ACL 拒绝吞了，用户只看到按钮
+// 变蓝、窗口纹丝不动。tbWindow() 为 null（jsdom 等非窗口环境）时
+// ?. 短路不抛错，成功路径不变。
+function winErrText(e) { return (e && e.message ? String(e.message) : String(e)).slice(0, 120); }
 async function setWinPinned(on) {
+  const prev = winPinned;
   winPinned = !!on;
   localStorage.setItem("bl-always-on-top", winPinned ? "1" : "0");
   paintTitlePinBtn(winPinned);
-  try { await tbWindow()?.setAlwaysOnTop(winPinned); } catch (_) { /* 非窗口环境忽略 */ }
+  const win = tbWindow();
+  if (win) {
+    try { await win.setAlwaysOnTop(winPinned); }
+    catch (e) {
+      winPinned = prev;
+      localStorage.setItem("bl-always-on-top", winPinned ? "1" : "0");
+      paintTitlePinBtn(winPinned);
+      showToast("窗口置顶失败：" + winErrText(e));
+      return;
+    }
+  }
   showToast(winPinned ? "窗口已置顶" : "已取消窗口置顶");
 }
 async function initTitlebar() {
@@ -6380,7 +6396,17 @@ async function initTitlebar() {
   paintTitlePinBtn(winPinned);
   const win = tbWindow();
   if (win) {
-    try { await win.setAlwaysOnTop(winPinned); } catch (_) { /* 忽略 */ }
+    try { await win.setAlwaysOnTop(winPinned); }
+    catch (e) {
+      console.error("恢复窗口置顶失败", e);
+      if (winPinned) {
+        // 恢复失败也要回滚绘制与存储，不许图钉亮着、实际没置顶（QA 317）。
+        winPinned = false;
+        localStorage.setItem("bl-always-on-top", "0");
+        paintTitlePinBtn(false);
+        showToast("恢复窗口置顶失败：" + winErrText(e));
+      }
+    }
     try { paintMaxBtn(await win.isMaximized()); } catch (_) { /* 忽略 */ }
     try {
       await win.onResized(async () => {
@@ -6389,13 +6415,13 @@ async function initTitlebar() {
     } catch (_) { /* 忽略 */ }
   }
   $("tb-pin").addEventListener("click", () => setWinPinned(!winPinned));
-  $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (_) { /* 忽略 */ } });
+  $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast("最小化失败：" + winErrText(e)); } });
   const toggleMax = async () => {
     const w = tbWindow(); if (!w) return;
-    try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (_) { /* 忽略 */ }
+    try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (e) { showToast("最大化失败：" + winErrText(e)); }
   };
   $("tb-max").addEventListener("click", toggleMax);
-  $("tb-close").addEventListener("click", async () => { try { await tbWindow()?.close(); } catch (_) { /* 忽略 */ } });
+  $("tb-close").addEventListener("click", async () => { try { await tbWindow()?.close(); } catch (e) { showToast("关闭窗口失败：" + winErrText(e)); } });
   $("titlebar-drag").addEventListener("dblclick", toggleMax);
 }
 
