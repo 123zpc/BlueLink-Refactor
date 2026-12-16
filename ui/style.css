@@ -102,6 +102,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible { outline: 2px
 @keyframes overlay-in { from { opacity: 0; } to { opacity: 1; } }
 @keyframes pop-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .overlay:not(.hidden) { animation: overlay-in var(--slide-dur-out) ease-out; }
+/* QA 336：遮罩交接（另一遮罩藏起的同一任务内弹确认框）时遮罩瞬显——
+   旧遮罩的 0.35 压暗即时消失、新遮罩又从透明淡入，压暗 0.35→0→0.35
+   跌一下、后面界面闪一次；此修只禁遮罩淡入，盒体 pop-in 照常。 */
+.overlay.no-fade:not(.hidden) { animation: none; }
 .overlay:not(.hidden) .modal-box, .overlay:not(.hidden) .palette-box { animation: pop-in var(--slide-dur-out) var(--slide-ease); }
 .pop-panel:not(.hidden), .menu-dropdown:not(.hidden) { animation: pop-in var(--slide-dur-out) var(--slide-ease); }
 #viewer:not(.hidden) { animation: overlay-in var(--slide-dur-out) ease-out; }

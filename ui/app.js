@@ -4990,13 +4990,19 @@ $("btn-ai-bottom").addEventListener("click", () => {
 })();
 
 // ---------- 通用确认框与轻提示 ----------
-function showConfirm(text, okLabel = I18N.t("common.ok")) {
+// QA 336：opts.instantBackdrop——由另一遮罩交接过来时（清空框→确认框）
+// 遮罩瞬显不淡入；否则旧遮罩的压暗即时消失、新遮罩从透明淡入，压暗
+// 0.35→0→0.35 跌一下、后面界面闪一次。盒体 pop-in 不受影响，收尾
+// 时摘掉 no-fade，下次独立打开仍正常淡入。
+function showConfirm(text, okLabel = I18N.t("common.ok"), opts = {}) {
   return new Promise((resolve) => {
     $("modal-text").textContent = text;
     $("modal-ok").textContent = okLabel;
+    if (opts.instantBackdrop) $("modal").classList.add("no-fade");
     $("modal").classList.remove("hidden");
     const done = (v) => {
       $("modal").classList.add("hidden");
+      $("modal").classList.remove("no-fade");
       $("modal-ok").onclick = null;
       $("modal-cancel").onclick = null;
       resolve(v);
@@ -5787,7 +5793,9 @@ document.querySelectorAll("#clear-modal .clear-range").forEach((b) => {
     $("clear-modal").classList.add("hidden");
     const ok = await showConfirm(
       I18N.t("tag.clearTheChatHistoryOfMessagesInRangeAlongWithTheirTagsFavorites", { v: clearRangeLabel(range), v1: clearFilesSuffix() }),
-      I18N.t("chat.clear")
+      I18N.t("chat.clear"),
+      // QA 336：清空框→确认框交接，遮罩瞬显、压暗不断档
+      { instantBackdrop: true }
     );
     if (!ok) return;
     try {
@@ -5819,7 +5827,9 @@ $("clear-conv-go").addEventListener("click", async () => {
   $("clear-modal").classList.add("hidden");
   const ok = await showConfirm(
     I18N.t("tag.clearTheChatHistoryOfThisConversationSMessagesAlongWithTheirTags", { title: clearMode.title, v: clearFilesSuffix() }),
-    I18N.t("chat.clear")
+    I18N.t("chat.clear"),
+    // QA 336：清空框→确认框交接，遮罩瞬显、压暗不断档
+    { instantBackdrop: true }
   );
   if (!ok) return;
   try {
