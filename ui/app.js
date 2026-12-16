@@ -5965,10 +5965,14 @@ function veilFinish() {
   // 压住过渡、两帧后恢复；揭开：真界面早已在动画开始时翻浅色。
   // 揭开收尾目标若是“跟随系统”，把 data-theme 摘掉跟系统走（翻色时挂的
   // 是 light，属性残留会让下次跟系统失效；此时系统必是浅色，摘了不变色、
-  // 不触发过渡）。收尾不再同步摘 theme-instant：翻色时已排了两帧后摘，
-  // 同步摘会让类活不到绘制、翻色失去压制（F2）。
+  // 不触发过渡）；若是 light，把 data-theme 写回 light——中途 system 改
+  // light 时揭开开始已摘了属性，收尾不写回会一直跟系统走（F8，Flash 重
+  // 审发现）。写同色属性不变色、不触发过渡，不挂 theme-instant。收尾不
+  // 再同步摘 theme-instant：翻色时已排了两帧后摘，同步摘会让类活不到
+  // 绘制、翻色失去压制（F2）。
   if (Veil.dir === "cover") setThemeMode(Veil.target);
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
+  else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
   Veil.pairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
