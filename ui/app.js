@@ -1692,7 +1692,20 @@ function layoutDateRail() {
   const ribbonH = ribbon ? ribbon.offsetHeight : 0;
   const top = 76 + (ribbonH ? ribbonH + 10 : 44);
   rail.style.top = `${top}px`;
-  rail.style.maxHeight = `${Math.max(60, view.clientHeight - top - 96)}px`;
+  // QA 332：底缘须让出浮钮带——旧式固定留 96px 只够到输入框顶上 20px，
+  // 按钮（现锚在输入框顶上 12px、带高 32px）正好卡在栏底缘里：40 天拉满
+  // 时与按钮交叠 9×32，悬浮展开标签后 58×32。留量跟输入框实高走：
+  // 输入框高 + 浮钮带 44px（钮高 32 + 间隙 12）+ 12px 裕量。
+  const composer = $("composer");
+  const composerH = composer && composer.offsetParent !== null ? composer.offsetHeight : 76;
+  rail.style.maxHeight = `${Math.max(60, view.clientHeight - top - composerH - 56)}px`;
+}
+
+// QA 332：输入框长高/缩回时日期栏底缘跟着重算（按钮随输入框上移，栏底缘
+// 不跟进又会伸进浮钮带）。ResizeObserver 只在高度真变时触发一次。
+if (typeof ResizeObserver !== "undefined") {
+  const _composerForRail = $("composer");
+  if (_composerForRail) new ResizeObserver(() => layoutDateRail()).observe(_composerForRail);
 }
 
 /** 日期锚点栏：当前会话出现过的日期，常态小点、悬浮展开成签，

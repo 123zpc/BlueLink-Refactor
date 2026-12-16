@@ -264,11 +264,12 @@
       <div id="messages"></div>
       <div id="tag-ribbon"></div>
       <div id="ribbon-list" class="panel-card pop-panel hidden"></div>
-      <button data-i18n="common.backToReply" id="back-to-reply" class="btn small-btn hidden">回到回复</button>
-      <button data-i18n="common.backToBottom" id="btn-bottom" class="btn small-btn hidden">↓ 回到底部</button>
       <div id="date-rail"></div>
       <div data-i18n="conn.theOtherSideIsTyping" id="typing-hint" class="muted small hidden">对方正在输入…</div>
       <div id="composer">
+        <!-- QA 332：浮钮改锚到输入框顶（bottom: calc(100% + 12px)），输入框再长也不吞按钮 -->
+        <button data-i18n="common.backToReply" id="back-to-reply" class="btn small-btn hidden">回到回复</button>
+        <button data-i18n="common.backToBottom" id="btn-bottom" class="btn small-btn hidden">↓ 回到底部</button>
         <div id="attach-bar" class="hidden">
           <div id="attach-head">
             <span id="attach-count"></span>
@@ -319,10 +320,11 @@
       <div id="ai-pin-bar" class="hidden"></div>
       <div id="ai-pin-list" class="panel-card pop-panel hidden"></div>
       <div id="ai-messages"></div>
-      <button data-i18n="common.backToLatest" data-i18n-title="common.backToLatest" id="btn-ai-bottom" class="hidden" title="回到最新">回到最新</button>
       <div data-i18n="settings.theCurrentApiDoesNotSupportTheThinkingModeSwitchThisSettingWas" id="ai-think-note" class="hidden">当前接口不支持思考模式开关，本次已忽略该设置</div>
       <div id="ai-quote-bar" class="hidden"><span id="ai-quote-text"></span><button data-i18n-title="chat.cancelQuote" id="ai-quote-x" class="ghost" title="取消引用">×</button></div>
       <div id="ai-composer">
+        <!-- QA 332：浮钮改锚到输入框顶（bottom: calc(100% + 12px)），输入框再长也不吞按钮 -->
+        <button data-i18n="common.backToLatest" data-i18n-title="common.backToLatest" id="btn-ai-bottom" class="hidden" title="回到最新">回到最新</button>
         <div id="ai-attach-bar" class="hidden">
           <div id="ai-attach-head">
             <span id="ai-attach-count"></span>

@@ -600,7 +600,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .bubble pre { background: rgba(0, 0, 0, 0.06); padding: 9px 11px; border-radius: 6px; overflow-x: auto; font-size: 12.5px; margin: 6px 0; }
 [data-theme="dark"] .bubble pre { background: rgba(255, 255, 255, 0.08); }
 
-#composer, #ai-composer { background: transparent; padding: 8px 14px 14px; flex: none; }
+#composer, #ai-composer { background: transparent; padding: 8px 14px 14px; flex: none; position: relative; }
 #reply-bar { font-size: 12px; color: var(--text-2); padding: 6px 10px; margin-bottom: 8px;
   background: var(--panel-2); border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 6px;
   display: flex; justify-content: space-between; align-items: center; }
@@ -722,8 +722,11 @@ section { display: flex; flex-direction: column; height: 100%; }
    段（top 由 layoutDateRail 按彩签条实测高度动态给），高度封顶
    到输入框上沿，展开后放不下则列内滚动。 */
 #date-rail { position: absolute; right: 10px; top: 120px; display: flex; flex-direction: column;
-  gap: 9px; z-index: 5; align-items: flex-end; overflow-y: hidden; padding: 2px; }
-#date-rail:hover { overflow-y: auto; }
+  gap: 9px; z-index: 5; align-items: flex-end; padding: 2px;
+  /* QA 332：旧写法 overflow-y 只悬浮时可滚，栏一高、底缘伸进浮钮带（40 天时与按钮
+     交叠 9×32，悬浮展开后 58×32）还没法滚到。现常开 auto；高度上限由
+     layoutDateRail() 按输入框实高动态算（输入框高 + 浮钮带 44 + 裕量 12），
+     样式表里不写死 max-height（内联样式会覆盖，写了也白写）。 */ overflow-y: auto; }
 #date-rail .rail-item { display: flex; align-items: center; border: none; background: none;
   padding: 3px; cursor: pointer; }
 #date-rail .rail-dot { width: 7px; height: 7px; border-radius: 50%; flex: none;
@@ -854,10 +857,23 @@ section { display: flex; flex-direction: column; height: 100%; }
 .msg-row.me .quote-block { color: rgba(255, 255, 255, 0.88); background: rgba(255, 255, 255, 0.14);
   border-left-color: rgba(255, 255, 255, 0.65); }
 .msg-row.me .quote-block:hover { border-left-color: #fff; }
-/* 回到底部/回跳原消息：同款浮动圆钮，定位与阴影共用一份，只差 bottom */
-#back-to-reply, #btn-bottom { position: absolute; right: 18px; z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-#back-to-reply { bottom: 160px; }
-#btn-bottom { bottom: 118px; }
+/* 回到底部/回跳原消息：同款浮动圆钮，定位与阴影共用一份，只差 bottom。
+   QA 332：旧写法用固定 bottom（118/160px）锚在整个视图底边，输入框一长
+   高（单行 76px→满长 170–206px）就把按钮整个吞进输入框区，常规态也浮
+   在消息列表底部条带上盖住己方气泡（rig 实测盖 83×30px）。现改锚到输入
+   框顶：按钮是输入框区的子元素，bottom: calc(100% + 12px) 永远在其顶缘
+   上 12px，输入框再长也吞不掉。back-to-reply 叠放位 54px（12+钮高 32+
+   间距 10）；#btn-bottom 藏着时（引用模式常态）降回主位 12px。 */
+#back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
+#back-to-reply { bottom: calc(100% + 54px); }
+#chat-view:has(#btn-bottom.hidden) #back-to-reply { bottom: calc(100% + 12px); }
+/* QA 332：浮钮显示时给列表留出专属条带——列表视口底缘抬到浮钮带之上，
+   浮钮坐在列表视口之外的 44px 空隙里，任何滚动位置下都不盖任何消息行。
+   margin 只改视口高度、不改内容高度，scrollHeight / scrollTop / 落点
+   数学不受影响；显示/隐藏的伸缩发生在滚动手势中，行位置不动。 */
+#chat-view:has(#btn-bottom:not(.hidden)) #messages,
+#chat-view:has(#back-to-reply:not(.hidden)) #messages { margin-bottom: 44px; }
+#chat-view:has(#btn-bottom:not(.hidden)):has(#back-to-reply:not(.hidden)) #messages { margin-bottom: 86px; }
 
 #attach-bar, #ai-attach-bar { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; margin-bottom: 6px;
   background: var(--accent-soft); border-radius: 8px; font-size: 12.5px; }
@@ -1300,10 +1316,12 @@ section { display: flex; flex-direction: column; height: 100%; }
 .ai-conv-chip input { width: 130px; font: inherit;
   border-radius: 8px; padding: 2px 8px; }
 #btn-ai-new-conv { flex: none; }
-#btn-ai-bottom { position: absolute; right: 18px; bottom: 96px; z-index: 8;
+#btn-ai-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8;
   border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
   border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
+/* QA 332：AI 页同款——按钮显示时列表留出 44px 专属条带，不盖消息行。 */
+#ai-view:has(#btn-ai-bottom:not(.hidden)) #ai-messages { margin-bottom: 44px; }
 #ai-think-note { padding: 4px 14px; font-size: 11.5px; color: var(--muted); }
 /* v1.0.1 思考胶囊定版（用户点验效果图）：去掉裸勾选框，状态由胶囊
    自身表达——开=强调色实底+白字，关=弱化灰面+灰字。checkbox 本体按
