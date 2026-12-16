@@ -3278,8 +3278,19 @@ async function openCatItemMenu(it, color, anchorEl, x, y) {
   };
   addItem(I18N.t("common.edit"), () => { openCatPop(m.id, anchorEl); });
   addItem(I18N.t("common.delete"), async () => {
-    // QA 326：删除先二次确认（与取消置顶同口径），点错不再直接清掉分类。
-    if (!(await showConfirm(I18N.t("tag.removeTagFromThisMessage"), I18N.t("common.delete")))) return;
+    // QA 330：取消 = 一切照旧——确认框开着时列表不许藏（ribbonListShouldStay
+    // 已认确认框）；且 250ms 内快速取消时，菜单藏掉那刻排上的隐藏定时器
+    // 还没触发、确认框一关它就可能随后藏列表，所以取消时先清掉定时器、
+    // 把点菜单前开着的列表恢复原样。确定才走删除（afterCatItemChanged
+    // 按 QA 321 口径关掉已过期的列表，其余条目不动）。
+    const listWasOpen = !$("ribbon-list").classList.contains("hidden");
+    if (!(await showConfirm(I18N.t("tag.removeTagFromThisMessage"), I18N.t("common.delete")))) {
+      if (listWasOpen) {
+        clearTimeout(ribbonHideTimer);
+        $("ribbon-list").classList.remove("hidden");
+      }
+      return;
+    }
     try {
       await invoke("set_message_category", { messageId: m.id, color: null, note: null });
       showToast(I18N.t("tag.tagRemoved"));
@@ -3528,6 +3539,10 @@ let ribbonHideTimer = null;
 function ribbonListShouldStay() {
   if (!$("file-menu").classList.contains("hidden")) return true;
   if (!$("cat-pop").classList.contains("hidden")) return true;
+  // QA 330：通用确认框（#modal）开着时也不许藏——点菜单「删除」后菜单先藏、
+  // 确认框才开，中间 file-menu 的 mouseleave 会把 250ms 隐藏定时器排上；
+  // 排上时与触发时各查一次（本函数两处共用），确认框开着触发时直接拦下。
+  if (!$("modal").classList.contains("hidden")) return true;
   if ($("ribbon-list").matches(":hover")) return true;
   if (document.querySelector(".ribbon-tab:hover")) return true;
   return false;
