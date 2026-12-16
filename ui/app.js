@@ -5840,12 +5840,14 @@ function applyTheme(mode) {
 // 直达真界面，中途再点从当前位置倒放，不跳变、不闪白。减弱动效时
 // 直接瞬切；偏好只在动画播完后保存（先保存会触发状态回推、把位置
 // snap 到终点，演示第九版的教训）。
+// 揭纱期间真界面滚动/操作了，克隆层逐帧跟状态（F4）；遮罩挂 inert，
+// Tab 进不去克隆层（F5）。
 // 曾走 View Transitions API：其快照层在 Chromium 里拦截点按
 // （pointer-events 设了也没用），1.2 秒内整窗点不动，中途再点的定案
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairs: null };
 // 第一版曲线近似（演示同款）：cubic-bezier(.45,0,.2,1) 的 y 分量
 function veilCurve(t) { const u = 1 - t; return 3 * u * t * t + t * t * t; }
 function effTheme(mode) {
@@ -5862,34 +5864,58 @@ function paintThemeSeg(mode) {
   document.querySelectorAll("#theme-seg button").forEach((b) =>
     b.classList.toggle("active", b.dataset.themeSet === mode));
 }
-// 只翻 DOM 主题色（不碰偏好、不碰 seg 高亮）。keepInstant 时不走两帧
-// 摘 theme-instant，改由揭纱收尾统一摘，避免真界面翻色时各组件渐变
-// 收尾不一（QA 320 的时差）。
-function setThemeMode(mode, keepInstant) {
+// 只翻 DOM 主题色（不碰偏好、不碰 seg 高亮）。翻色当帧压住全部过渡、
+// 两帧后摘类（QA 320 的做法），翻色落在同一帧。代际号防旧的摘除回调
+// 抢在新一次翻色绘制前把类摘掉（揭纱收尾紧接着又点主题时会出现）。
+let themeInstantGen = 0;
+function setThemeMode(mode) {
   const root = document.documentElement;
   root.classList.add("theme-instant");
   if (mode === "system") root.removeAttribute("data-theme");
   else root.setAttribute("data-theme", mode);
-  if (!keepInstant)
-    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("theme-instant")));
+  const gen = ++themeInstantGen;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (gen === themeInstantGen) root.classList.remove("theme-instant");
+  }));
 }
-// 并行遍历两棵树，把活状态抄到克隆层，免得盖住的区域与真界面错位：
-// 滚动位置（列表、设置页滚到哪克隆层就滚到哪）；表单实时值——cloneNode
-// 只抄属性不抄属性值，输入框里打的字、开关的勾选须另抄，否则克隆层
-// 里输入框是空的、开关是错的。
-function veilSyncState(src, dst) {
-  const sWalk = [src], dWalk = [dst];
+// 单节点状态同步：滚动位置 + 表单实时值 + 禁用态。cloneNode 只抄属性，
+// 输入框里打的字、开关的勾选、禁用的按钮须另抄，否则克隆层与真界面错位。
+// 滚动用不等才写：真界面滚回 0 时克隆层也要跟回 0。
+function veilSyncNode(s, d) {
+  if (d.scrollTop !== s.scrollTop) d.scrollTop = s.scrollTop;
+  if (d.scrollLeft !== s.scrollLeft) d.scrollLeft = s.scrollLeft;
+  if (s.tagName === "INPUT" || s.tagName === "TEXTAREA") {
+    // file input 的 value 只读，设值会抛错，直接跳过（应用里目前无此元素，防御用）
+    if (s.type !== "file") d.value = s.value;
+    if (s.type === "checkbox" || s.type === "radio") d.checked = s.checked;
+  } else if (s.tagName === "SELECT") {
+    if (s.multiple) {
+      for (let j = 0; j < s.options.length; j++)
+        if (d.options[j]) d.options[j].selected = s.options[j].selected;
+    } else d.selectedIndex = s.selectedIndex;
+  }
+  if ("disabled" in s) d.disabled = s.disabled;
+}
+// 建遮罩时把两棵树的节点一次配对收齐；动画期间每帧只按对抄状态，
+// 不再整树遍历。结构变化（揭纱期间新增节点）不在对里，克隆方案固有限制。
+function veilCollectPairs(wrap) {
+  const pairs = [];
+  const sWalk = [], dWalk = [];
+  ["titlebar", "app"].forEach((id, i) => {
+    const s = document.getElementById(id);
+    const d = wrap.children[i];
+    if (s && d) { sWalk.push(s); dWalk.push(d); }
+  });
   while (sWalk.length) {
     const s = sWalk.pop(), d = dWalk.pop();
-    if (s.scrollTop) d.scrollTop = s.scrollTop;
-    if (s.scrollLeft) d.scrollLeft = s.scrollLeft;
-    if (s.tagName === "INPUT" || s.tagName === "TEXTAREA") {
-      d.value = s.value;
-      if (s.type === "checkbox" || s.type === "radio") d.checked = s.checked;
-    } else if (s.tagName === "SELECT") d.selectedIndex = s.selectedIndex;
+    pairs.push([s, d]);
     for (let i = 0; i < s.children.length; i++)
       if (d.children[i]) { sWalk.push(s.children[i]); dWalk.push(d.children[i]); }
   }
+  return pairs;
+}
+function veilSyncPairs(pairs) {
+  for (let i = 0; i < pairs.length; i++) veilSyncNode(pairs[i][0], pairs[i][1]);
 }
 // 克隆整窗（标题栏 + 应用区）并强制深色。id 全部保留：全应用的布局
 // 规则大半是 id 选择器（#nav 宽 64px、#main flex:1、#aside 绝对定位…），
@@ -5902,6 +5928,8 @@ function veilBuildOverlay() {
   const wrap = document.createElement("div");
   wrap.id = "veil-overlay";
   wrap.setAttribute("data-theme", "dark"); // 深色变量走 [data-theme="dark"]，克隆层同样生效
+  // inert：克隆层里的控件不可聚焦，揭纱期间按 Tab 不会把焦点移进无监听的克隆节点
+  wrap.setAttribute("inert", "");
   for (const id of ["titlebar", "app"]) {
     const src = document.getElementById(id);
     if (!src) continue;
@@ -5910,10 +5938,8 @@ function veilBuildOverlay() {
   document.body.appendChild(wrap);
   // 先挂到文档再抄状态（未挂载时 scrollTop 写不进去）；与裁剪同一任务
   // 内完成，下一帧绘制前已就位，不闪。
-  ["titlebar", "app"].forEach((id, i) => {
-    const s = document.getElementById(id);
-    if (s && wrap.children[i]) veilSyncState(s, wrap.children[i]);
-  });
+  Veil.pairs = veilCollectPairs(wrap);
+  veilSyncPairs(Veil.pairs);
   return wrap;
 }
 function veilSetClip(q) {
@@ -5925,6 +5951,8 @@ function veilAnimate() {
   const from = Veil.q, to = Veil.dir === "cover" ? 1 : 0, t0 = performance.now();
   const step = (now) => {
     const t = Math.min(1, (now - t0) / VEIL_DUR_MS);
+    // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变
+    if (Veil.overlay && Veil.pairs) veilSyncPairs(Veil.pairs);
     veilSetClip(from + (to - from) * veilCurve(t));
     if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
@@ -5933,11 +5961,16 @@ function veilAnimate() {
   Veil.raf = requestAnimationFrame(step);
 }
 function veilFinish() {
-  // 盖上：纱盖满后真界面再翻深色（盖住的瞬间翻，看不见跳变）；
-  // 揭开：真界面早已在动画开始时翻浅色。
-  if (Veil.dir === "cover") setThemeMode(Veil.target, true);
+  // 盖上：纱盖满后真界面再翻深色（盖住的瞬间翻，看不见跳变），翻色当帧
+  // 压住过渡、两帧后恢复；揭开：真界面早已在动画开始时翻浅色。
+  // 揭开收尾目标若是“跟随系统”，把 data-theme 摘掉跟系统走（翻色时挂的
+  // 是 light，属性残留会让下次跟系统失效；此时系统必是浅色，摘了不变色、
+  // 不触发过渡）。收尾不再同步摘 theme-instant：翻色时已排了两帧后摘，
+  // 同步摘会让类活不到绘制、翻色失去压制（F2）。
+  if (Veil.dir === "cover") setThemeMode(Veil.target);
+  else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
-  document.documentElement.classList.remove("theme-instant");
+  Veil.pairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   Veil.dir = null; Veil.target = null;
 }
@@ -5947,10 +5980,12 @@ function requestTheme(mode) {
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   // 进行中的揭纱：中途再点——动画还在跑就从当前位置倒放
   if (Veil.raf) {
-    if (target === effTheme(Veil.target)) return; // 又点回同一端：继续播
+    // 又点回同一端：继续播，但目标模式要更新（点“跟随系统”时有效主题
+    // 不变、偏好与高亮却已变；收尾存的须是新模式）。
+    if (target === effTheme(Veil.target)) { Veil.target = mode; return; }
     Veil.target = mode;
     Veil.dir = target === "dark" ? "cover" : "uncover";
-    if (Veil.dir === "uncover") setThemeMode(mode, true); // 揭开：真界面先翻浅色（藏在纱下）
+    if (Veil.dir === "uncover") setThemeMode(mode); // 揭开：真界面先翻浅色（藏在纱下），翻色当帧压住、两帧后恢复
     veilAnimate();
     return;
   }
@@ -5963,8 +5998,9 @@ function requestTheme(mode) {
   Veil.target = mode;
   Veil.dir = target === "dark" ? "cover" : "uncover";
   if (!Veil.overlay) Veil.overlay = veilBuildOverlay();
-  if (Veil.dir === "uncover") setThemeMode(mode, true); // 揭开：真界面先翻浅色
-  veilSetClip(Veil.dir === "cover" ? 0 : Veil.q);
+  if (Veil.dir === "uncover") setThemeMode(mode); // 揭开：真界面先翻浅色
+  // 揭开必须从满幅起：Veil.q 初值是 0，用它会零面积空转 1.2 秒（F1 回归）
+  veilSetClip(Veil.dir === "cover" ? 0 : 1);
   veilAnimate();
 }
 document.querySelectorAll("#theme-seg button").forEach((b) =>
