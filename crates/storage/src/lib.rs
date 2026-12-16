@@ -331,6 +331,23 @@ impl Storage {
         Ok(v)
     }
 
+    /// 向下翻页（QA 333）：取某条之后的消息，时间正序返回。与
+    /// `list_messages(before)` 对称，游标 `seq` 即 rowid。
+    pub fn list_messages_after(
+        &self,
+        conversation_id: &str,
+        after: i64,
+        limit: i64,
+    ) -> Result<Vec<Message>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT rowid,id,conversation_id,sender,kind,body,file_id,reply_to,status,created_at FROM messages
+             WHERE conversation_id=?1 AND rowid>?2 ORDER BY rowid ASC LIMIT ?3")?;
+        let rows = stmt.query_map(params![conversation_id, after, limit], map_message)?;
+        let v: Vec<Message> = rows.collect::<Result<_, _>>()?;
+        Ok(v)
+    }
+
     /// AI 文本附件（v1.0.1）：登记一条附件（内容文件已由 services 落盘）。
     pub fn insert_ai_attachment(
         &self,
@@ -1429,5 +1446,19 @@ mod tests {
             page3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
             ["m1"]
         );
+        // 向下翻页（QA 333）：以最旧一条 seq 为游标，取之后 2 条正序返回；
+        // 游标到最新一条时取空
+        let next1 = s.list_messages_after(&c.id, page3[0].seq, 2).unwrap();
+        assert_eq!(
+            next1.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m2", "m3"]
+        );
+        let next2 = s.list_messages_after(&c.id, next1[1].seq, 2).unwrap();
+        assert_eq!(
+            next2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["m4", "m5"]
+        );
+        let next3 = s.list_messages_after(&c.id, next2[1].seq, 2).unwrap();
+        assert!(next3.is_empty());
     }
 }

@@ -1270,6 +1270,21 @@ fn list_messages(
         .map_err(|e| e.to_string())
 }
 
+/// 向下翻页（QA 333）：取某条之后的消息，时间正序返回
+#[tauri::command]
+fn list_messages_after(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    after: i64,
+    limit: Option<i64>,
+) -> Result<Vec<Message>, String> {
+    state
+        .node
+        .storage
+        .list_messages_after(&conversation_id, after, limit.unwrap_or(200))
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn search_messages(state: State<'_, AppState>, query: String) -> Result<Vec<Message>, String> {
     state
@@ -4618,6 +4633,7 @@ fn main() {
             send_typing,
             list_conversations,
             list_messages,
+            list_messages_after,
             search_messages,
             set_message_tags,
             get_message_tags,

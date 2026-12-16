@@ -901,7 +901,9 @@ async function fillQuote(el, m) {
 function syncBottomBtn() {
   const c = $("messages");
   const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
-  $("btn-bottom").classList.toggle("hidden", dist <= 400 || !!state.quoteFrom);
+  // QA 333：挂载底不是真底——chatHasNewer 时即使贴着挂载底边也要亮出
+  // 「回到底部」（点它跳到真最新）。
+  $("btn-bottom").classList.toggle("hidden", (dist <= 400 && !state.chatHasNewer) || !!state.quoteFrom);
 }
 
 /** 点引用块跳到原消息，并亮出「回到回复」按钮一键跳回。 */
@@ -1230,76 +1232,85 @@ async function locateMessage(conversationId, messageId, colorHex) {
       // ⑤ 窗口期装饰：彩签小片与签条此时刷，不抢滚动。
       if (!isAi) refreshRibbon();
       refreshBulkCategoryChips(container);
-      // ⑥ 后台补行：先补窗下（直接追，不动滚动条），再补窗上（临时容器建片、
+      // ⑥ 后台补行（AI 页）：先补窗下（直接追，不动滚动条），再补窗上（临时容器建片、
       // 接缝修正、前插加位置补偿；用户滚走了就停，翻页会接着补）。
       // 期望值跟跑：前插补偿本就会动 scrollTop，须跟跑补偿后的期望值比，
       // 不能跟落点原值比（否则第一片前插后立刻误判停补）。
-      let expectedTop = container.scrollTop;
-      for (let i = w1; i < msgs.length; i += LOCATE_CHUNK) {
-        if (myGen !== state.locateGen) return;
-        const frag = document.createDocumentFragment();
-        for (let j = i; j < Math.min(i + LOCATE_CHUNK, msgs.length); j++) {
-          appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+      // QA 333：聊天页不补行——窗口即全部挂载（目标前后各 LOCATE_WIN 行），
+      // 窗外行留给上下翻页按需取；全量补行会把挂载行数顶到 2000，滑块压到
+      // 约 2px 且不再恢复。AI 页没有上下翻页，仍全量补行。
+      if (isAi) {
+        let expectedTop = container.scrollTop;
+        for (let i = w1; i < msgs.length; i += LOCATE_CHUNK) {
+          if (myGen !== state.locateGen) return;
+          const frag = document.createDocumentFragment();
+          for (let j = i; j < Math.min(i + LOCATE_CHUNK, msgs.length); j++) {
+            appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+          }
+          stripChunkLeadingSep(frag, container);
+          container.appendChild(frag);
+          if (i + LOCATE_CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
         }
-        stripChunkLeadingSep(frag, container);
-        container.appendChild(frag);
-        if (i + LOCATE_CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
-      }
-      // QA 328：目标行是否还在视口附近，用 IntersectionObserver 跟踪——
-      // 每片调 getBoundingClientRect 会强制整树布局，4x 下单次即可超 100ms，
-      // 且漂移每片都发生时 144 片的布局代价会把补行拖到 20 秒以上。
-      // 观察器只在窗上补行期间存活，结束后断开；回调是异步的，用户滚走后
-      // 最多多补一片才停，无妨。
-      let targetNearViewport = true;
-      let targetObserver = null;
-      if (el && typeof IntersectionObserver !== "undefined") {
-        targetObserver = new IntersectionObserver((entries) => {
-          for (const en of entries) targetNearViewport = en.isIntersecting;
-        }, { root: container, rootMargin: "100% 0px", threshold: 0 });
-        targetObserver.observe(el);
-      }
-      for (let i = w0 - 1; i >= 0; i -= LOCATE_CHUNK) {
-        if (myGen !== state.locateGen) { if (targetObserver) targetObserver.disconnect(); return; }
-        if (Math.abs(container.scrollTop - expectedTop) > 4) {
-          // QA 328：落点后刷彩签小片会改动视口上方已排版行的高度，滚动锚定
-          // 顶着 scrollTop 走，期望值就对不上了——这不是用户滚走，不许停补。
-          // 只看目标行还在不在视口附近（观察器跟踪，无布局代价）：还在就
-          // 跟跑新期望值继续补，目标已被用户滚出视口才停。
-          if (!targetNearViewport) break;
-          expectedTop = container.scrollTop;
+        // QA 328：目标行是否还在视口附近，用 IntersectionObserver 跟踪——
+        // 每片调 getBoundingClientRect 会强制整树布局，4x 下单次即可超 100ms，
+        // 且漂移每片都发生时 144 片的布局代价会把补行拖到 20 秒以上。
+        // 观察器只在窗上补行期间存活，结束后断开；回调是异步的，用户滚走后
+        // 最多多补一片才停，无妨。
+        let targetNearViewport = true;
+        let targetObserver = null;
+        if (el && typeof IntersectionObserver !== "undefined") {
+          targetObserver = new IntersectionObserver((entries) => {
+            for (const en of entries) targetNearViewport = en.isIntersecting;
+          }, { root: container, rootMargin: "100% 0px", threshold: 0 });
+          targetObserver.observe(el);
         }
-        const lo = Math.max(0, i - LOCATE_CHUNK + 1);
-        const tmp = document.createElement("div");
-        for (let j = lo; j <= i; j++) appendMessage(tmp, msgs[j], set, { ai: isAi, bulk: true });
-        // 接缝：与 loadOlderChat 同口径——新片末行与现有首行同日时，摘掉现有多余
-        // 的日期分隔；同发送者 5 分钟内则首行加 grouped。
-        const nextRow = container.querySelector(".msg-row");
-        const rows = tmp.querySelectorAll(".msg-row");
-        const lastNewRow = rows.length ? rows[rows.length - 1] : null;
-        if (lastNewRow && nextRow) {
-          const prevSep = nextRow.previousElementSibling;
-          if (fmtDay(Number(lastNewRow.dataset.ts)) === fmtDay(Number(nextRow.dataset.ts))) {
-            if (prevSep && prevSep.classList.contains("date-sep")) prevSep.remove();
-            if (nextRow.dataset.sender === lastNewRow.dataset.sender
-              && Number(nextRow.dataset.ts) - Number(lastNewRow.dataset.ts) < 5 * 60 * 1000) {
-              nextRow.classList.add("grouped");
+        for (let i = w0 - 1; i >= 0; i -= LOCATE_CHUNK) {
+          if (myGen !== state.locateGen) { if (targetObserver) targetObserver.disconnect(); return; }
+          if (Math.abs(container.scrollTop - expectedTop) > 4) {
+            // QA 328：落点后刷彩签小片会改动视口上方已排版行的高度，滚动锚定
+            // 顶着 scrollTop 走，期望值就对不上了——这不是用户滚走，不许停补。
+            // 只看目标行还在不在视口附近（观察器跟踪，无布局代价）：还在就
+            // 跟跑新期望值继续补，目标已被用户滚出视口才停。
+            if (!targetNearViewport) break;
+            expectedTop = container.scrollTop;
+          }
+          const lo = Math.max(0, i - LOCATE_CHUNK + 1);
+          const tmp = document.createElement("div");
+          for (let j = lo; j <= i; j++) appendMessage(tmp, msgs[j], set, { ai: isAi, bulk: true });
+          // 接缝：与 loadOlderChat 同口径——新片末行与现有首行同日时，摘掉现有多余
+          // 的日期分隔；同发送者 5 分钟内则首行加 grouped。
+          const nextRow = container.querySelector(".msg-row");
+          const rows = tmp.querySelectorAll(".msg-row");
+          const lastNewRow = rows.length ? rows[rows.length - 1] : null;
+          if (lastNewRow && nextRow) {
+            const prevSep = nextRow.previousElementSibling;
+            if (fmtDay(Number(lastNewRow.dataset.ts)) === fmtDay(Number(nextRow.dataset.ts))) {
+              if (prevSep && prevSep.classList.contains("date-sep")) prevSep.remove();
+              if (nextRow.dataset.sender === lastNewRow.dataset.sender
+                && Number(nextRow.dataset.ts) - Number(lastNewRow.dataset.ts) < 5 * 60 * 1000) {
+                nextRow.classList.add("grouped");
+              }
             }
           }
+          const h0 = container.scrollHeight, top0 = container.scrollTop;
+          container.prepend(...tmp.childNodes);
+          expectedTop = top0 + (container.scrollHeight - h0);
+          container.scrollTop = expectedTop;
+          if (lo > 0) await new Promise((r) => requestAnimationFrame(r));
         }
-        const h0 = container.scrollHeight, top0 = container.scrollTop;
-        container.prepend(...tmp.childNodes);
-        expectedTop = top0 + (container.scrollHeight - h0);
-        container.scrollTop = expectedTop;
-        if (lo > 0) await new Promise((r) => requestAnimationFrame(r));
+        if (targetObserver) targetObserver.disconnect();
+      } else {
+        // QA 333：窗口边界即翻页边界（w0>0 说明上面还有，w1<msgs.length 说明下面还有）
+        state.chatHasMore = w0 > 0;
+        state.chatHasNewer = w1 < msgs.length;
       }
-      if (targetObserver) targetObserver.disconnect();
       // QA 328：补行收尾与装饰收尾之间让一帧——末片前插 + 日期栏重建 +
       // 签条 + 行索引构建 + 首片画片若挤在同一帧，4x 节流下会超 100ms。
       await new Promise((r) => requestAnimationFrame(r));
       if (myGen !== state.locateGen) return;
-      // ⑦ 收尾：日期点列按 DOM 重建一次（与整段一致），彩签小片补全，
-      // 回到底部按钮状态同步。
-      if (!isAi) { rebuildDateRail(); refreshRibbon(); }
+      // ⑦ 收尾：日期点列按整段消息重建（聊天页窗口化后 DOM 里只有窗口行，
+      // DOM 扫描会缺日期——与步骤 ③ 同口径），彩签小片补全，回到底部同步。
+      if (!isAi) { rebuildDateRailFromMsgs(msgs); refreshRibbon(); }
       refreshBulkCategoryChips(container);
       if (!isAi) syncBottomBtn();
       return;
@@ -1594,8 +1605,13 @@ async function loadConversations() {
 /* 分页懒加载（2026-11-18 用户问性能后补）：打开会话只渲染最近 CHAT_PAGE 条，
    向上滚到接近顶部时再按页往前补，DOM 数量始终跟着「实际看过多少」走，
    消息再多也不会一打开就把成千上万个节点全铺出来。定位（搜索/彩签/引用）
-   仍走 locateMessage 的整段加载兜底。 */
+   走 locateMessage 的窗口加载，窗外行由上下翻页按需取。 */
 const CHAT_PAGE = 100;
+// QA 333：窗口化挂载——#messages 里最多挂 CHAT_WIN_MAX 行，超了就从两端裁，
+// 视口上下各留 CHAT_WIN_PAD 行。滑块长度只认挂载行数：定位全量补行/深翻页
+// 会把挂载顶到 2000 行，滑块压到约 2px 且不再恢复（实测见 qa333/analysis.md）。
+const CHAT_WIN_MAX = 400;
+const CHAT_WIN_PAD = 150;
 async function loadChatMessages() {
   if (!state.peerConvId) return;
   // QA 312：与 loadAiMessages 同口径——定位期间不并发重铺。分片前
@@ -1613,6 +1629,9 @@ async function loadChatMessages() {
   state.renderedChat.clear();
   state.chatHasMore = msgs.length >= CHAT_PAGE;
   state.chatLoadingOlder = false;
+  // QA 333：打开即最新页，尾部已挂载（chatHasNewer=false）；向下翻页旗标复位
+  state.chatHasNewer = false;
+  state.chatLoadingNewer = false;
   for (const m of msgs) appendMessage(container, m, state.renderedChat, {});
   // 恢复草稿
   const convs = await invoke("list_conversations");
@@ -1637,7 +1656,10 @@ async function loadOlderChat() {
     // 游标只认本机入账序号 seq（v2.5.1）：旧版按 created_at 严格小于翻页，
     // 与游标同毫秒的消息会被永久吞掉，且双机时钟差下墙钟序本身就是乱序。
     const beforeSeq = Number(first.dataset.seq || 0);
+    const convId = state.peerConvId;
     const older = await invoke("list_messages", { conversationId: state.peerConvId, before: beforeSeq > 0 ? beforeSeq : null, limit: CHAT_PAGE });
+    // QA 333：等待期间切了会话或被定位接管，不再往当前容器里拼
+    if (state.peerConvId !== convId || state.locateInProgress) return;
     const fresh = older.filter((m) => !state.renderedChat.has(m.id));
     if (!fresh.length) { state.chatHasMore = false; return; }
     if (older.length < CHAT_PAGE) state.chatHasMore = false;
@@ -1661,6 +1683,8 @@ async function loadOlderChat() {
     const top0 = container.scrollTop;
     container.prepend(...tmp.childNodes);
     container.scrollTop = top0 + (container.scrollHeight - h0);
+    // QA 333：前插一页后可能超窗口上限，从底边裁（视口上下各留 150 行）
+    trimChatRows();
     rebuildDateRail();
   } catch (_) {
     /* 翻页失败不打断阅读，下次滚到顶再试 */
@@ -1669,13 +1693,135 @@ async function loadOlderChat() {
   }
 }
 
+/** 裁剪挂载行（QA 333）：#messages 里行数超 CHAT_WIN_MAX 时，从两端裁掉
+ * 远离视口的行，只留视口上下各 CHAT_WIN_PAD 行。锚定行定位补偿 scrollTop，
+ * 被裁行同步移出 renderedChat（否则定位暖启动查不到行、翻页去重永久跳过）。
+ * 裁掉哪边、哪边的旗标（chatHasMore/chatHasNewer）置 true；只在翻页落定后
+ * 调用，定位期间不裁（locate 自己管窗口）。 */
+function trimChatRows() {
+  const c = $("messages");
+  if (!c || state.locateInProgress) return;
+  const rows = c.querySelectorAll(".msg-row");
+  if (rows.length <= CHAT_WIN_MAX) return;
+  const top = c.scrollTop, bottom = top + c.clientHeight;
+  // 视口内首末行下标（纯读一遍：读与写不交错，只触发一次布局）
+  let first = rows.length, last = -1;
+  for (let i = 0; i < rows.length; i++) {
+    const ot = rows[i].offsetTop, oh = rows[i].offsetHeight;
+    if (ot + oh >= top && ot <= bottom) { if (i < first) first = i; if (i > last) last = i; }
+  }
+  if (last < 0) { first = rows.length - CHAT_WIN_PAD; last = rows.length - 1; } // 视口内无行：保尾部
+  const keepFrom = Math.max(0, first - CHAT_WIN_PAD);
+  const keepTo = Math.min(rows.length - 1, last + CHAT_WIN_PAD);
+  if (keepFrom === 0 && keepTo === rows.length - 1) return;
+  // 锚定行：裁后把它写回同一视口位置，阅读位置不动
+  const anchor = rows[keepFrom];
+  const anchorRel = anchor.offsetTop - top;
+  let removedAbove = 0, removedBelow = 0;
+  // 顶部：删掉锚定行之前的所有节点——但紧贴它前面的日期分隔是它的
+  // （标的就是锚定行那天的日期），留着。
+  if (keepFrom > 0) {
+    const before = [];
+    for (let n = c.firstChild; n && n !== anchor; n = n.nextSibling) before.push(n);
+    for (let k = 0; k < before.length; k++) {
+      const node = before[k];
+      if (k === before.length - 1 && node.classList && node.classList.contains("date-sep")) continue;
+      if (node.classList && node.classList.contains("msg-row")) { state.renderedChat.delete(node.dataset.mid); removedAbove++; }
+      node.remove();
+    }
+  }
+  // 底部：保留末行之后的所有节点全删（行与悬空日期分隔一起走）
+  const keepLast = rows[keepTo];
+  let node = keepLast.nextSibling;
+  while (node) {
+    const next = node.nextSibling;
+    if (node.classList && node.classList.contains("msg-row")) { state.renderedChat.delete(node.dataset.mid); removedBelow++; }
+    node.remove();
+    node = next;
+  }
+  c.scrollTop = anchor.offsetTop - anchorRel;
+  if (removedAbove > 0) state.chatHasMore = true;
+  if (removedBelow > 0) state.chatHasNewer = true;
+  syncBottomBtn();
+}
+
+/** 向下翻页（QA 333）：与 loadOlderChat 镜像——取当前最末一条之后的一页，
+ * 拼到底部；窗口化挂载下，定位/上翻后被裁的尾部就靠它翻回来。 */
+async function loadNewerChat() {
+  const container = $("messages");
+  if (!state.peerConvId || !state.chatHasNewer || state.chatLoadingNewer || state.locateInProgress) return;
+  const rows = container.querySelectorAll(".msg-row");
+  const last = rows.length ? rows[rows.length - 1] : null;
+  if (!last) return;
+  state.chatLoadingNewer = true;
+  try {
+    // 游标只认本机入账序号 seq（与 loadOlderChat 同口径）
+    const afterSeq = Number(last.dataset.seq || 0);
+    const convId = state.peerConvId;
+    const newer = await invoke("list_messages_after", { conversationId: state.peerConvId, after: afterSeq > 0 ? afterSeq : 0, limit: CHAT_PAGE });
+    // 等待期间切了会话或被定位接管，不再往当前容器里拼
+    if (state.peerConvId !== convId || state.locateInProgress) return;
+    const fresh = newer.filter((m) => !state.renderedChat.has(m.id));
+    if (!fresh.length) { state.chatHasNewer = false; return; }
+    if (newer.length < CHAT_PAGE) state.chatHasNewer = false;
+    // 先在临时容器里按正常顺序渲染（复用日期分隔/分组逻辑），再处理与现有
+    // 最末一条的接缝；整片追加，不逐条贴底（翻页是阅读动作，不抢滚动条）。
+    // 注意：appendChild 只接受一个节点，展开 childNodes 只会追加第一个——
+    // 须用 DocumentFragment 整片追加（prepend 可展开多节点，不受此限）。
+    const tmp = document.createDocumentFragment();
+    for (const m of fresh) appendMessage(tmp, m, state.renderedChat, {});
+    const firstNew = tmp.querySelector(".msg-row");
+    if (firstNew) {
+      const firstSep = firstNew.previousElementSibling;
+      if (fmtDay(Number(firstNew.dataset.ts)) === fmtDay(Number(last.dataset.ts))) {
+        // 同一天：新片打头的日期分隔是多余的（现有末行那天已有分隔）
+        if (firstSep && firstSep.classList.contains("date-sep")) firstSep.remove();
+        if (firstNew.dataset.sender === last.dataset.sender && Number(firstNew.dataset.ts) - Number(last.dataset.ts) < 5 * 60 * 1000) {
+          firstNew.classList.add("grouped");
+        }
+      }
+    }
+    // 追加到底部不挪 scrollTop（新内容在视口下方）；超窗后从顶部裁
+    container.appendChild(tmp);
+    trimChatRows();
+    rebuildDateRail();
+  } catch (_) {
+    /* 翻页失败不打断阅读，下次滚到底再试 */
+  } finally {
+    state.chatLoadingNewer = false;
+  }
+}
+
+/** 跳到真最新（QA 333）：窗口化挂载下挂载底不等于真最新——重载最新页再贴底。
+ * chatJumpingLatest 防并发重跳（新消息到达时可能连着触发多次）。 */
+async function jumpToLatestChat() {
+  if (state.chatJumpingLatest || state.locateInProgress) return;
+  state.chatJumpingLatest = true;
+  try {
+    state.follow.chat = true;
+    await loadChatMessages();
+    // 加载期间可能被定位接管：不再抢滚动条
+    if (state.locateInProgress) return;
+    const c = $("messages");
+    c.scrollTop = c.scrollHeight;
+  } finally {
+    state.chatJumpingLatest = false;
+  }
+}
+
 /* 聊天区滚动：接近顶部自动翻页；离底部够远时亮出「回到底部」。 */
 $("messages").addEventListener("scroll", () => {
   const c = $("messages");
   if (c.scrollTop < 120) loadOlderChat();
+  // QA 333：接近挂载底边时向下翻页（与近顶翻页对称）；尾部已挂载完时
+  // chatHasNewer 为 false，loadNewerChat 直接让行。
+  if (c.scrollHeight - c.scrollTop - c.clientHeight < 120) loadNewerChat();
   syncBottomBtn();
 });
 $("btn-bottom").addEventListener("click", () => {
+  // QA 333：尾部被裁时（chatHasNewer）挂载底不是真底，跳到真最新；
+  // 否则现行平滑滚动到底。
+  if (state.chatHasNewer) { jumpToLatestChat(); return; }
   state.follow.chat = true;
   const c = $("messages");
   c.scrollTo({ top: c.scrollHeight, behavior: "smooth" });
@@ -4072,6 +4218,9 @@ function resnapIfFollowing() {
   if (state.locateInProgress) return;
   for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
     if (!c || c.offsetParent === null || !state.follow[key]) continue;
+    // QA 333：跟随开着但尾部被裁时，挂载底不是真底——跳到真最新
+    // （与旧行为一致：以前全量挂载时这里贴的就是真底）。
+    if (key === "chat" && state.chatHasNewer) { jumpToLatestChat(); continue; }
     const snap = () => { if (state.follow[key]) c.scrollTop = c.scrollHeight; };
     snap();
     requestAnimationFrame(snap);
@@ -5859,6 +6008,12 @@ async function wireEvents() {
     const m = e.payload;
     ringPulse(m.sender === "me" ? "me" : "peer");
     if (m.conversation_id === state.aiConvId) appendMessage($("ai-messages"), m, state.renderedAi, { ai: true });
+    else if (m.conversation_id === state.peerConvId && state.chatHasNewer) {
+      // QA 333：尾部被裁时新消息不在挂载窗口内，直接追加会在中间留洞——
+      // 跟随开着则跳到真最新（重载最新页，新消息在内）；跟随关着不追加，
+      // 下翻/回到底部时自然出现；日期栏也不补（新消息日期未挂载）。
+      if (state.follow.chat) jumpToLatestChat();
+    }
     else { appendMessage($("messages"), m, state.renderedChat, {}); rebuildDateRail(); }
   });
   await listen("notification_activated", (e) => {
