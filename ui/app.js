@@ -4880,6 +4880,18 @@ let pageWasHidden = false;
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) pageWasHidden = true;
 });
+// QA 337：关到托盘 hide / 最小化时鼠标正悬在标题栏按钮上，窗口隐藏后页面
+// 收不到鼠标离开事件，恢复时渲染器仍以为鼠标在按钮上、:hover 卡住，关闭
+// 按钮红底残留到鼠标移进窗口才清。页面隐藏时在 <html> 上挂 no-hover 压住
+// 所有 .tb-btn 的 :hover 底色（关闭红与图钉/最小化/最大化灰一并压住）；
+// 摘的时机必须是下次窗口内 pointermove，不能是 visibilitychange 回可见——
+// 那时 :hover 仍匹配，红会立刻回来。
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) document.documentElement.classList.add("no-hover");
+});
+document.addEventListener("pointermove", () => {
+  document.documentElement.classList.remove("no-hover");
+});
 const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden), #clip-auto-max-menu:not(.hidden), #clip-manual-max-menu:not(.hidden), #slice-mode-menu:not(.hidden)";
 function restoreComposerFocus(source, force) {
   const note = (msg) => {

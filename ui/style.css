@@ -159,6 +159,11 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
   display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .tb-btn:hover { background: var(--hover); }
 .tb-btn.tb-close:hover { background: #E81123; color: #fff; }
+/* QA 337：页面隐藏时挂 no-hover（见 app.js visibilitychange），压住标题栏
+   按钮的 :hover 底色——窗口关到托盘再呼出时 :hover 会卡住不放，关闭按钮
+   红底、其余按钮灰底都会残留到鼠标移进窗口；下次窗口内指针移动时摘掉。 */
+html.no-hover .tb-btn:hover { background: none; }
+html.no-hover .tb-btn.tb-close:hover { color: var(--text); }
 /* 置顶激活态（QA 319）：只图钉变蓝、不加浅染底；激活时图钉转 45°
    斜置表示已置顶。悬停仍给 hover 底（交互反馈，与激活态无关）。 */
 .tb-btn.on { color: var(--accent); background: none; }
