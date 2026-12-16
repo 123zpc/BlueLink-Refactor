@@ -587,6 +587,7 @@ I18N.register("zh", {
     "tag.pinned2": "置顶：{v}",
     "tag.pinnedMessages": "置顶消息 · 共 {length}",
     "tag.removeFromFavorites": "取消收藏",
+    "tag.removeTagFromThisMessage": "移除这条消息的彩签？",
     "tag.removedFromFavorites": "已取消收藏",
     "tag.renameCategoryAppliesToAllMessagesInTheCategory": "分类改名（全部分类消息同步）",
     "tag.tag": "彩签",

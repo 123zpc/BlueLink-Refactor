@@ -3204,6 +3204,8 @@ async function openCatItemMenu(it, color, anchorEl, x, y) {
   };
   addItem(I18N.t("common.edit"), () => { openCatPop(m.id, anchorEl); });
   addItem(I18N.t("common.delete"), async () => {
+    // QA 326：删除先二次确认（与取消置顶同口径），点错不再直接清掉分类。
+    if (!(await showConfirm(I18N.t("tag.removeTagFromThisMessage"), I18N.t("common.delete")))) return;
     try {
       await invoke("set_message_category", { messageId: m.id, color: null, note: null });
       showToast(I18N.t("tag.tagRemoved"));

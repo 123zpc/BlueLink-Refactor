@@ -587,6 +587,7 @@ I18N.register("en", {
     "tag.pinned2": "Pinned: {v}",
     "tag.pinnedMessages": "Pinned messages · {length}",
     "tag.removeFromFavorites": "Remove from favorites",
+    "tag.removeTagFromThisMessage": "Remove the tag from this message?",
     "tag.removedFromFavorites": "Removed from favorites",
     "tag.renameCategoryAppliesToAllMessagesInTheCategory": "Rename category (applies to all messages in the category)",
     "tag.tag": "Tag",
