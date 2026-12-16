@@ -5995,7 +5995,83 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairs: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null };
+// QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
+// 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
+// 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
+// 渲染 content-visibility 行、建遮罩耗时 6 秒，万不可取。故改事件驱动：
+// scroll（捕获，冒泡不到）/ input / change 常驻监听，只记“动过”的源节点；
+// 建遮罩时活集 = 滚过的节点（去已离线）+ 输入类元素（选择器直取，无布局
+// 开销），每帧只抄活集（通常几十个）。没滚过的位置恒为 0、与克隆默认值
+// 一致，无需抄；揭纱期间新滚/新输的节点由监听实时补进活集。
+const VeilScrolled = new Set();
+function veilTrackEvent(e) {
+  const t = e.target;
+  if (!(t instanceof Element)) return;
+  if (t.closest && t.closest("#veil-overlay")) return; // 克隆层自身的滚动不同步
+  VeilScrolled.add(t);
+  if (Veil.live && Veil.overlay) {
+    // 揭纱期间新动过的节点：按路径在克隆层里找对应节点，实时补进活集
+    // （pairMap 只含建遮罩时的活集，不预建全量映射）。
+    if (!Veil.pairMap.has(t)) {
+      const d = veilCloneOf(Veil.overlay, t);
+      if (d) Veil.pairMap.set(t, d);
+    }
+    if (Veil.pairMap.has(t)) Veil.live.add(t);
+  }
+}
+document.addEventListener("scroll", veilTrackEvent, true);
+document.addEventListener("input", veilTrackEvent);
+document.addEventListener("change", veilTrackEvent);
+// 按下标路径在克隆层里找源节点的对应克隆：建遮罩时不再全量遍历
+// 28666 对（收集 + 建 Map 约 55ms，是建遮罩的最贵一段）；只对活集
+// （通常几十个）按路径找，每源约十步下标。wrap 里 #titlebar/#app
+// 克隆的 id 保留（QA 324 定案），作用域选择器取克隆根、与真节点区分。
+function veilCloneOf(wrap, s) {
+  for (const id of ["titlebar", "app"]) {
+    const root = document.getElementById(id);
+    if (!root || (root !== s && !root.contains(s))) continue;
+    const cloneRoot = wrap.querySelector("#" + id);
+    if (!cloneRoot) return null;
+    const path = [];
+    let el = s;
+    while (el !== root) {
+      const parent = el.parentElement;
+      if (!parent) return null;
+      path.push(Array.prototype.indexOf.call(parent.children, el));
+      el = parent;
+    }
+    let d = cloneRoot;
+    for (let i = path.length - 1; i >= 0; i--) {
+      d = d.children[path[i]];
+      if (!d) return null;
+    }
+    return d;
+  }
+  return null;
+}
+// 活集：滚过的源节点 + 输入类元素（值/勾选/选中态不随克隆走，须抄，
+// 数量极少）。BUTTON 不进活集：它的 value/disabled 都是反射属性，
+// cloneNode 已原样抄过来，无需再同步。旧版全量同步 28666 对、单帧
+// 最差 180ms，是切换掉帧的主因；切忌在收集时读 scrollHeight 判可滚
+// 动——会逐个强制渲染 content-visibility 行，建遮罩耗时 6 秒。
+function veilCollectLive() {
+  const live = new Set();
+  for (const el of VeilScrolled) if (el.isConnected) live.add(el);
+  for (const id of ["titlebar", "app"]) {
+    const root = document.getElementById(id);
+    if (!root) continue;
+    root.querySelectorAll("input, textarea, select").forEach((el) => live.add(el));
+  }
+  return live;
+}
+function veilSyncLive() {
+  if (!Veil.pairMap || !Veil.live) return;
+  for (const s of Veil.live) {
+    const d = Veil.pairMap.get(s);
+    if (d) veilSyncNode(s, d);
+  }
+}
 // 第一版曲线近似（演示同款）：cubic-bezier(.45,0,.2,1) 的 y 分量
 function veilCurve(t) { const u = 1 - t; return 3 * u * t * t + t * t * t; }
 function effTheme(mode) {
@@ -6044,27 +6120,6 @@ function veilSyncNode(s, d) {
   }
   if ("disabled" in s) d.disabled = s.disabled;
 }
-// 建遮罩时把两棵树的节点一次配对收齐；动画期间每帧只按对抄状态，
-// 不再整树遍历。结构变化（揭纱期间新增节点）不在对里，克隆方案固有限制。
-function veilCollectPairs(wrap) {
-  const pairs = [];
-  const sWalk = [], dWalk = [];
-  ["titlebar", "app"].forEach((id, i) => {
-    const s = document.getElementById(id);
-    const d = wrap.children[i];
-    if (s && d) { sWalk.push(s); dWalk.push(d); }
-  });
-  while (sWalk.length) {
-    const s = sWalk.pop(), d = dWalk.pop();
-    pairs.push([s, d]);
-    for (let i = 0; i < s.children.length; i++)
-      if (d.children[i]) { sWalk.push(s.children[i]); dWalk.push(d.children[i]); }
-  }
-  return pairs;
-}
-function veilSyncPairs(pairs) {
-  for (let i = 0; i < pairs.length; i++) veilSyncNode(pairs[i][0], pairs[i][1]);
-}
 // 克隆整窗（标题栏 + 应用区）并强制深色。id 全部保留：全应用的布局
 // 规则大半是 id 选择器（#nav 宽 64px、#main flex:1、#aside 绝对定位…），
 // 去 id 后克隆层按内容重排、与真界面错位（实测 #app 撑到 3390px、导航
@@ -6085,9 +6140,16 @@ function veilBuildOverlay() {
   }
   document.body.appendChild(wrap);
   // 先挂到文档再抄状态（未挂载时 scrollTop 写不进去）；与裁剪同一任务
-  // 内完成，下一帧绘制前已就位，不闪。
-  Veil.pairs = veilCollectPairs(wrap);
-  veilSyncPairs(Veil.pairs);
+  // 内完成，下一帧绘制前已就位，不闪。只给活集建源→克隆映射（QA 327
+  // 终版，按路径找）：旧版全量遍历 28666 对 + 建 Map 约 55ms，是建遮
+  // 罩的最贵一段；活集通常几十个，映射成本约 1ms。
+  Veil.live = veilCollectLive();
+  Veil.pairMap = new Map();
+  for (const s of Veil.live) {
+    const d = veilCloneOf(wrap, s);
+    if (d) Veil.pairMap.set(s, d);
+  }
+  veilSyncLive();
   return wrap;
 }
 function veilSetClip(q) {
@@ -6099,8 +6161,9 @@ function veilAnimate() {
   const from = Veil.q, to = Veil.dir === "cover" ? 1 : 0, t0 = performance.now();
   const step = (now) => {
     const t = Math.min(1, (now - t0) / VEIL_DUR_MS);
-    // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变
-    if (Veil.overlay && Veil.pairs) veilSyncPairs(Veil.pairs);
+    // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
+    // 只抄活集（QA 327），没动过的节点不碰。
+    if (Veil.overlay && Veil.live) veilSyncLive();
     veilSetClip(from + (to - from) * veilCurve(t));
     if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
@@ -6122,7 +6185,7 @@ function veilFinish() {
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
-  Veil.pairs = null;
+  Veil.pairMap = null; Veil.live = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   Veil.dir = null; Veil.target = null;
 }

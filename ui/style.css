@@ -28,7 +28,15 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    不动，中途再点的定案无法实现，故改用克隆层。深色变量走
    [data-theme="dark"]（不带 :root 前缀），克隆层挂同名属性即生效。 */
 #veil-overlay { position: fixed; inset: 0; z-index: 9999; pointer-events: none;
-  overflow: hidden; display: flex; flex-direction: column; }
+  overflow: hidden; display: flex; flex-direction: column;
+  /* QA 327：color 必须显式写在遮罩上。body 的 color 是按浅色主题求值后
+     才继承进克隆层的——无显式 color 的文本（聊天标题、对方气泡正文等）
+     在深色克隆里全是深字压深底，切换中文字消失、纱撤时闪一下才出来。
+     wrap 自身匹配 [data-theme="dark"]，var(--text) 在此求值为深色字，
+     计算色继承进全部克隆后代，一次修对；background 同理防透明缝漏浅色。
+     will-change 曾加过：4x 节流 A/B 对照中途帧 p95 33.4→33.3ms 无变化，
+     证实不生效，已删。 */
+  color: var(--text); background: var(--bg); }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
