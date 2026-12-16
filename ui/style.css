@@ -1297,9 +1297,12 @@ section { display: flex; flex-direction: column; height: 100%; }
 
 #ai-view { position: relative; }
 /* ㉕ AI 页内会话条：横向列出全部 AI 会话，当前高亮，双击改名 */
-#ai-conv-bar { display: flex; align-items: center; gap: 8px; padding: 8px 24px;
+#ai-conv-bar { display: flex; align-items: center; gap: 8px; padding: 5px 24px;
   border-bottom: 1px solid var(--border); background: var(--panel); }
-#ai-conv-list { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: thin; }
+/* QA 335：列表定高 38px（胶囊约 31px + 横向滚动条 6px），滚动条出现与否
+   组件高度不变；bar 纵向内边距由 8px 收为 5px 补偿，总高仍为 49px。 */
+#ai-conv-list { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: thin;
+  height: 38px; align-items: center; }
 /* #5 会话条美化（v2.6.5）：胶囊从素面细边改成有层次的药丸——未选是
    浅底+中性字，悬停微抬，选中用强调色实底白字（远看一眼能认出当前
    会话），带小圆点标记；圆角与字阶与全应用胶囊口径一致。 */
