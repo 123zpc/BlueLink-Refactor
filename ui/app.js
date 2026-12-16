@@ -6403,7 +6403,7 @@ function themePref() { return localStorage.getItem("bl-theme") || "system"; }
 // 进度严格一致。
 const TH_SHAPE_N = 32;
 const TH_SHAPE_DUR = 600; // 形变一段 0.6 秒
-const TH_MOON_D = "M9.2 7.2 A3.7 3.7 0 0 0 14.8 12.8 A5.6 5.6 0 1 1 9.2 7.2 Z";
+const TH_MOON_D = "M10.18 6.9 A3.6 3.6 0 1 0 15.1 11.82 A4.41 4.41 0 0 1 10.18 6.9 Z";
 const TH_SUN_D = "M12 6.4 A3.6 3.6 0 0 0 12 13.6 A3.6 3.6 0 0 0 12 6.4 Z";
 const ThShape = { moon: null, sun: null, cur: null, raf: null, timer: null };
 let ThPrevDark = null; // 按钮上次的生效主题（null=首次绘制）
@@ -6516,6 +6516,32 @@ function syncVeilThemeBtn() {
   const real = $("tb-theme");
   const clone = Veil.overlay.querySelector("#tb-theme");
   if (real && clone) clone.classList.toggle("is-dark", real.classList.contains("is-dark"));
+}
+// 揭纱克隆层里的主题按钮光线逐帧与真按钮同步（QA 338 同步版）：光线由 CSS
+// 过渡驱动，真按钮中途反转时克隆光线若只靠 is-dark 类会停在终态（已收），
+// 与真按钮（还在收）在纱边处错位——反转@900ms 实测右光线差 0.5。故揭纱
+// 进行中每帧把真按钮每条光线的当前 opacity/scale 原样抄到克隆（inline
+// 样式 + 关过渡，克隆即真按钮的镜像）；纱一收尾克隆即丢弃，inline 样式
+// 无残留。只读 opacity/transform（合成器属性），不读 scrollTop，不触发
+// 强制布局（QA 329）。
+const TH_RAY_NAMES = ["r-top", "r-top-left", "r-top-right", "r-left", "r-right"];
+function syncVeilThemeRays() {
+  if (!Veil.overlay) return;
+  const real = $("tb-theme");
+  const clone = Veil.overlay.querySelector("#tb-theme");
+  if (!real || !clone) return;
+  for (const n of TH_RAY_NAMES) {
+    const r = real.querySelector(".th-ray." + n);
+    const c = clone.querySelector(".th-ray." + n);
+    if (!r || !c) continue;
+    const cs = getComputedStyle(r);
+    let sc = 1;
+    const m = (cs.transform || "").match(/matrix\(([^)]+)\)/);
+    if (m) { const v = m[1].split(",").map(Number); sc = Math.hypot(v[0], v[1]); }
+    c.style.transition = "none";
+    c.style.opacity = cs.opacity;
+    c.style.transform = "scale(" + sc.toFixed(3) + ")";
+  }
 }
 // 系统翻色监听（QA 334）：偏好为 system 时系统翻色只走 CSS @media，JS
 // 不知情，按钮图标会 stale。监听只重绘按钮图标，不触发揭纱、不碰偏好。
@@ -6631,6 +6657,7 @@ function veilAnimate() {
     // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
     // 只抄活集（QA 327），没动过的节点不碰。
     if (Veil.overlay && Veil.live) veilSyncLive();
+    syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
     veilSetClip(from + (to - from) * veilCurve(t));
     if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
