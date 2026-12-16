@@ -6367,6 +6367,25 @@ function paintThemeSeg(mode) {
   document.querySelectorAll("#theme-seg button").forEach((b) =>
     b.classList.toggle("active", b.dataset.themeSet === mode));
 }
+// 当前主题偏好（localStorage["bl-theme"]）：light | dark | system（默认 system）
+function themePref() { return localStorage.getItem("bl-theme") || "system"; }
+// 标题栏主题按钮（QA 334）：图标状态 = 当前生效主题——浅色是太阳、深色是
+// 月亮；title 指向点按后的目标（照抄 paintTitlePinBtn 的 title 换法）。
+function paintThemeBtn(mode) {
+  const b = $("tb-theme");
+  if (!b) return;
+  const dark = effTheme(mode) === "dark";
+  b.classList.toggle("is-dark", dark);
+  b.title = dark ? I18N.t("theme.switchToLight") : I18N.t("theme.switchToDark");
+}
+// 系统翻色监听（QA 334）：偏好为 system 时系统翻色只走 CSS @media，JS
+// 不知情，按钮图标会 stale。监听只重绘按钮图标，不触发揭纱、不碰偏好。
+const sysThemeMM = window.matchMedia("(prefers-color-scheme: dark)");
+if (sysThemeMM && typeof sysThemeMM.addEventListener === "function") {
+  sysThemeMM.addEventListener("change", () => {
+    if (themePref() === "system") paintThemeBtn("system");
+  });
+}
 // 只翻 DOM 主题色（不碰偏好、不碰 seg 高亮）。翻色当帧压住全部过渡、
 // 两帧后摘类（QA 320 的做法），翻色落在同一帧。代际号防旧的摘除回调
 // 抢在新一次翻色绘制前把类摘掉（揭纱收尾紧接着又点主题时会出现）。
@@ -6500,6 +6519,7 @@ function veilFinish() {
 }
 function requestTheme(mode) {
   paintThemeSeg(mode);
+  paintThemeBtn(mode); // 标题栏主题按钮图标同步（QA 334）
   const target = effTheme(mode);
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   // 进行中的揭纱：中途再点——动画还在跑就从当前位置倒放
@@ -6579,6 +6599,7 @@ async function rerenderAll() {
   loadClipboardSync();
   if (lastStorageStats) paintStorageStats(lastStorageStats);
   paintTitlePinBtn(winPinned);
+  paintThemeBtn(themePref()); // 语言切换后主题按钮 title 跟语言走（QA 334）
   try { const w = tbWindow(); if (w) paintMaxBtn(await w.isMaximized()); } catch (_) { /* 忽略 */ }
   if (drawerOpen && drawerColor !== null) openCategoryDrawer(drawerColor);
   if (!$("clear-modal").classList.contains("hidden")) {
@@ -7207,6 +7228,7 @@ async function setWinPinned(on) {
 async function initTitlebar() {
   winPinned = localStorage.getItem("bl-always-on-top") === "1";
   paintTitlePinBtn(winPinned);
+  paintThemeBtn(themePref()); // 启动时按钮图标按偏好绘一次（QA 334）
   const win = tbWindow();
   if (win) {
     try { await win.setAlwaysOnTop(winPinned); }
@@ -7228,6 +7250,11 @@ async function initTitlebar() {
     } catch (_) { /* 忽略 */ }
   }
   $("tb-pin").addEventListener("click", () => setWinPinned(!winPinned));
+  // 主题快速切换（QA 334）：切到与当前生效主题相反的显式模式——system 态
+  // 下点按即离开“跟随系统”（system+浅色→显式深色，system+深色→显式浅色），
+  // 想回跟随系统走设置页三段开关。只调现有 requestTheme，无新增 plugin:* 调用。
+  $("tb-theme").addEventListener("click", () =>
+    requestTheme(domTheme() === "dark" ? "light" : "dark"));
   $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); } });
   const toggleMax = async () => {
     const w = tbWindow(); if (!w) return;

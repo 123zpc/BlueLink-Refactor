@@ -599,6 +599,8 @@ I18N.register("zh", {
     "tag.unpinned": "已取消置顶",
     "tag.windowPinned": "窗口已置顶",
     "tag.windowUnpinned": "已取消窗口置顶",
+    "theme.switchToDark": "切换到深色",
+    "theme.switchToLight": "切换到浅色",
     "update.afterSwitchingTheListScansWithTheSelectedTransportClassic": "切换后列表按所选方式扫描。经典蓝牙与老版本同款：速度快，首次连接时系统可能弹出配对确认，点允许即可；BLE 免配对，但传输较慢。SimpleBLE 是第三套 BLE 实现（实验）：未编译进本版本时选了也会如实回落经典蓝牙；切换到 SimpleBLE 后需重启应用，本机才会被对方发现。",
     "update.alreadyOnTheLatestVersion": "已是最新版本",
     "update.alsoDeleteRelatedFilesIsCheckedAndFilesInTheAppDownloadFolder": "已勾选「同时删除相关文件」：{scope}、应用下载目录里的文件也会一并删除，目录外的文件不受影响。",

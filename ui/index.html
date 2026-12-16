@@ -31,6 +31,9 @@
   <div id="titlebar-drag" data-tauri-drag-region="deep"><span class="tb-title">BlueLink</span></div>
   <div class="tb-btns">
     <button data-i18n-title="tag.pinWindow" id="tb-pin" class="tb-btn" title="窗口置顶"><svg class="ico ico-16"><use href="#i-pin"/></svg></button>
+    <!-- 主题快速切换（QA 334）：图钉旁；内联 SVG（多部件动画不走 <use> 符号）——
+         太阳沉入地平线、月亮升起来；图标状态 = 当前生效主题（浅色太阳/深色月亮） -->
+    <button data-i18n-title="theme.switchToDark" id="tb-theme" class="tb-btn" title="切换到深色"><svg class="ico ico-16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line class="th-horizon" x1="4" y1="18.5" x2="20" y2="18.5"/><g class="th-sun"><circle cx="12" cy="10" r="3.6"/><g class="th-rays"><path d="M12 2.8v2"/><path d="M7.05 5.05l1.41 1.41"/><path d="M16.95 5.05l-1.41 1.41"/><path d="M4.6 10h2"/><path d="M17.4 10h2"/></g></g><g class="th-moon"><g transform="translate(4.5,2.5) scale(0.62)"><use href="#i-moon"/></g></g></svg></button>
     <button data-i18n-title="window.minimize" id="tb-min" class="tb-btn" title="最小化"><svg class="ico ico-16"><use href="#i-win-min"/></svg></button>
     <button data-i18n-title="window.maximize" id="tb-max" class="tb-btn" title="最大化"><svg class="ico ico-16"><use href="#i-win-max"/></svg></button>
     <button data-i18n-title="common.close" id="tb-close" class="tb-btn tb-close" title="关闭"><svg class="ico ico-16"><use href="#i-x"/></svg></button>

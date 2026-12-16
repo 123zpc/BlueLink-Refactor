@@ -599,6 +599,8 @@ I18N.register("en", {
     "tag.unpinned": "Unpinned",
     "tag.windowPinned": "Window pinned",
     "tag.windowUnpinned": "Window unpinned",
+    "theme.switchToDark": "Switch to dark theme",
+    "theme.switchToLight": "Switch to light theme",
     "update.afterSwitchingTheListScansWithTheSelectedTransportClassic": "After switching, the list scans with the selected transport. Classic Bluetooth is the same as the old version: fast, though the system may ask to confirm pairing on first connection — just allow it. BLE needs no pairing but transfers more slowly. SimpleBLE is a third BLE implementation (experimental): if it was not compiled into this build, selecting it still falls back to Classic Bluetooth honestly. After switching to SimpleBLE, restart the app before the other side can discover this device.",
     "update.alreadyOnTheLatestVersion": "Already on the latest version",
     "update.alsoDeleteRelatedFilesIsCheckedAndFilesInTheAppDownloadFolder": "\"Also delete related files\" is checked: {scope}, and files in the app download folder will also be deleted. Files outside that folder are not affected.",
