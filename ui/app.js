@@ -936,23 +936,30 @@ async function loadCategories() {
 
 /** 刷新一条消息的彩签小片：小片只显示分类名，备注不在小片上常驻，
  * 鼠标悬浮小片时才以提示形式出现（用户 2026-11-18 裁定）；点小片改分类，右键给分类改名。 */
+/** 画一条彩签小片（同步，不调后端）：颜色与备注由调用方给。
+ * 与 refreshMessageCategory 共用——单条刷新仍走后端取分类，批量补画
+ * 直接用列表返回的分类信息。 */
+function paintMessageCategoryChip(mid, span, color, note) {
+  span.innerHTML = "";
+  const hex = CAT_COLORS[color] || CAT_COLORS[0];
+  const chip = document.createElement("span");
+  chip.className = "tag-chip";
+  chip.textContent = catName(color);
+  chip.style.borderColor = hex;
+  chip.style.color = hex;
+  chip.title = note
+    ? I18N.t("tag.noteClickToChangeTheCategoryRightClickToRenameTheCategory", { note })
+    : I18N.t("tag.categoryClickToEditRightClickToRename", { v: catName(color) });
+  chip.addEventListener("click", (e) => openCatPop(mid, e.currentTarget));
+  chip.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openRenamePop(color, e.currentTarget); });
+  span.appendChild(chip);
+}
+
 async function refreshMessageCategory(mid, span) {
   try {
     const mc = await invoke("get_message_category", { messageId: mid });
-    span.innerHTML = "";
-    if (!mc) return;
-    const hex = CAT_COLORS[mc.color] || CAT_COLORS[0];
-    const chip = document.createElement("span");
-    chip.className = "tag-chip";
-    chip.textContent = catName(mc.color);
-    chip.style.borderColor = hex;
-    chip.style.color = hex;
-    chip.title = mc.note
-      ? I18N.t("tag.noteClickToChangeTheCategoryRightClickToRenameTheCategory", { note: mc.note })
-      : I18N.t("tag.categoryClickToEditRightClickToRename", { v: catName(mc.color) });
-    chip.addEventListener("click", (e) => openCatPop(mid, e.currentTarget));
-    chip.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openRenamePop(mc.color, e.currentTarget); });
-    span.appendChild(chip);
+    if (!mc) { span.innerHTML = ""; return; }
+    paintMessageCategoryChip(mid, span, mc.color, mc.note);
   } catch (_) { /* 忽略 */ }
 }
 
@@ -1021,16 +1028,33 @@ function appendMessage(container, m, renderedSet, opts) {
  *  脉冲高亮就用分类色；引用/搜索/收藏/置顶发起的定位不传，仍用默认蓝色。 */
 /** QA 312：整段重铺后按分类批量补画彩签小片——逐条拉 2000 次
  * get_message_category 的决议洪峰集中改 DOM，改走 9 次分类列表、
- * 只画容器里真有彩签的条目；无彩签的行小片本来就是空的，不用补。 */
+ * 只画容器里真有彩签的条目；无彩签的行小片本来就是空的，不用补。
+ * QA 328：补画改便宜——一次建行索引 + 直接复用列表返回的分类信息。
+ * 旧写法逐条 container.querySelector 扫容器、再逐条调 get_message_category，
+ * 彩签一多单次循环就占主线程几十毫秒；新写法 9 次列表调用后零逐条后端调用，
+ * 画片按 200 条一片、片间让一帧（4x 节流下单片也远在 100ms 内）。 */
+// QA 328：补画分片大小——单片 200 条同步画片在 4x 节流下约 12ms，留足余量。
+const CHIP_PAINT_CHUNK = 200;
 async function refreshBulkCategoryChips(container) {
+  // 一次建行索引：单次扫一遍建 mid→row 的 Map，之后 O(1) 查行。
+  const rowsByMid = new Map();
+  for (const row of container.querySelectorAll("[data-mid]")) rowsByMid.set(row.dataset.mid, row);
   for (let color = 0; color < CAT_COLORS.length; color++) {
     let items = [];
     try { items = await invoke("list_messages_by_category", { color }); } catch (_) { continue; }
-    for (const it of items) {
-      const row = container.querySelector(`[data-mid="${it.message.id}"]`);
-      if (!row) continue;
-      const span = row.querySelector(".msg-tags");
-      if (span) refreshMessageCategory(it.message.id, span);
+    // 列表返回已带备注（CategorizedMessage.note），颜色即本轮 color：
+    // 直接画片，不再逐条调 get_message_category。
+    for (let k = 0; k < items.length; k += CHIP_PAINT_CHUNK) {
+      const slice = items.slice(k, k + CHIP_PAINT_CHUNK);
+      for (const it of slice) {
+        const row = rowsByMid.get(it.message.id);
+        if (!row || !row.isConnected) continue;
+        const span = row.querySelector(".msg-tags");
+        if (span) paintMessageCategoryChip(it.message.id, span, color, it.note ?? null);
+      }
+      if (k + CHIP_PAINT_CHUNK < items.length) {
+        await new Promise((r) => requestAnimationFrame(r));
+      }
     }
   }
 }
@@ -1040,7 +1064,12 @@ async function refreshBulkCategoryChips(container) {
 // 铺 0.75 秒/4x 节流 3.8 秒，期间界面纹丝不动）。
 const LOCATE_WIN = 60;
 // QA 325：分片 10 条——4x 节流下单片建行约 52ms，加前插布局仍在 100ms 内。
-const LOCATE_CHUNK = 10;
+// QA 328：最大量（2000 条全带彩签）下 10 条一片在 4x 节流时单片帧约
+// 100–150ms（建行约 34ms + 前插布局约 23ms，均为节流后实测），窗口挂载、
+// 窗下、窗上三段都超；改 5 条一片，单片帧约 45–70ms，留足余量。
+// 代价是片数翻倍、补行总耗时略增（4x 下约 +3 秒），落点与窗口行不受影响
+// （目标行仍在窗口内优先挂上）。
+const LOCATE_CHUNK = 5;
 
 /** QA 325：等滚动落定再量落点——旧的“连续 3 帧 scrollTop 不变”在平滑滚动的
  * 缓动起步段（每帧移动 <1px）会误判已落定，量到动画中途的错数再滚一次。
@@ -1088,6 +1117,23 @@ async function correctLocateOffset(container, el) {
   await waitScrollSettled(container);
 }
 
+/** QA 328：去掉 chunk 片段领头的假日期分隔——片段是脱离文档的临时容器，
+ * 首行前面总会多出一个“新的一天”分隔；若首行与容器末行同日，这个分隔
+ * 是假的（真分隔只在换日时出现）。首片（容器还空着）不动，领头分隔由
+ * 窗上补行的接缝复核。窗上补行不用调这里：它的接缝在前插前已处理。 */
+function stripChunkLeadingSep(frag, container) {
+  const firstRow = frag.querySelector(".msg-row");
+  if (!firstRow) return;
+  let lastRow = null;
+  for (let n = container.lastElementChild; n; n = n.previousElementSibling) {
+    if (n.classList && n.classList.contains("msg-row") && !n.dataset.waiting) { lastRow = n; break; }
+  }
+  if (!lastRow) return;
+  if (fmtDay(Number(lastRow.dataset.ts)) !== fmtDay(Number(firstRow.dataset.ts))) return;
+  const leading = frag.firstElementChild;
+  if (leading && leading.classList.contains("date-sep")) leading.remove();
+}
+
 async function locateMessage(conversationId, messageId, colorHex) {
   const isAi = conversationId === state.aiConvId || conversationId.startsWith("ai");
   // ㉔：定位期间置旗，switchView 触发的 loadAiMessages 不得并发重渲染
@@ -1129,6 +1175,7 @@ async function locateMessage(conversationId, messageId, colorHex) {
         for (let j = i; j < Math.min(i + LOCATE_CHUNK, ti + 1); j++) {
           appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
         }
+        stripChunkLeadingSep(frag, container);
         container.appendChild(frag);
         if (i + LOCATE_CHUNK > ti) {
           el = container.querySelector(`[data-mid="${messageId}"]`);
@@ -1152,6 +1199,7 @@ async function locateMessage(conversationId, messageId, colorHex) {
         for (let j = i; j < Math.min(i + LOCATE_CHUNK, w1); j++) {
           appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
         }
+        stripChunkLeadingSep(frag, container);
         container.appendChild(frag);
         if (i + LOCATE_CHUNK < w1) await new Promise((r) => requestAnimationFrame(r));
       }
@@ -1175,12 +1223,33 @@ async function locateMessage(conversationId, messageId, colorHex) {
         for (let j = i; j < Math.min(i + LOCATE_CHUNK, msgs.length); j++) {
           appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
         }
+        stripChunkLeadingSep(frag, container);
         container.appendChild(frag);
         if (i + LOCATE_CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
       }
+      // QA 328：目标行是否还在视口附近，用 IntersectionObserver 跟踪——
+      // 每片调 getBoundingClientRect 会强制整树布局，4x 下单次即可超 100ms，
+      // 且漂移每片都发生时 144 片的布局代价会把补行拖到 20 秒以上。
+      // 观察器只在窗上补行期间存活，结束后断开；回调是异步的，用户滚走后
+      // 最多多补一片才停，无妨。
+      let targetNearViewport = true;
+      let targetObserver = null;
+      if (el && typeof IntersectionObserver !== "undefined") {
+        targetObserver = new IntersectionObserver((entries) => {
+          for (const en of entries) targetNearViewport = en.isIntersecting;
+        }, { root: container, rootMargin: "100% 0px", threshold: 0 });
+        targetObserver.observe(el);
+      }
       for (let i = w0 - 1; i >= 0; i -= LOCATE_CHUNK) {
-        if (myGen !== state.locateGen) return;
-        if (Math.abs(container.scrollTop - expectedTop) > 4) break;
+        if (myGen !== state.locateGen) { if (targetObserver) targetObserver.disconnect(); return; }
+        if (Math.abs(container.scrollTop - expectedTop) > 4) {
+          // QA 328：落点后刷彩签小片会改动视口上方已排版行的高度，滚动锚定
+          // 顶着 scrollTop 走，期望值就对不上了——这不是用户滚走，不许停补。
+          // 只看目标行还在不在视口附近（观察器跟踪，无布局代价）：还在就
+          // 跟跑新期望值继续补，目标已被用户滚出视口才停。
+          if (!targetNearViewport) break;
+          expectedTop = container.scrollTop;
+        }
         const lo = Math.max(0, i - LOCATE_CHUNK + 1);
         const tmp = document.createElement("div");
         for (let j = lo; j <= i; j++) appendMessage(tmp, msgs[j], set, { ai: isAi, bulk: true });
@@ -1205,6 +1274,11 @@ async function locateMessage(conversationId, messageId, colorHex) {
         container.scrollTop = expectedTop;
         if (lo > 0) await new Promise((r) => requestAnimationFrame(r));
       }
+      if (targetObserver) targetObserver.disconnect();
+      // QA 328：补行收尾与装饰收尾之间让一帧——末片前插 + 日期栏重建 +
+      // 签条 + 行索引构建 + 首片画片若挤在同一帧，4x 节流下会超 100ms。
+      await new Promise((r) => requestAnimationFrame(r));
+      if (myGen !== state.locateGen) return;
       // ⑦ 收尾：日期点列按 DOM 重建一次（与整段一致），彩签小片补全，
       // 回到底部按钮状态同步。
       if (!isAi) { rebuildDateRail(); refreshRibbon(); }
