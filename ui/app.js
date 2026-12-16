@@ -1134,6 +1134,24 @@ function stripChunkLeadingSep(frag, container) {
   if (leading && leading.classList.contains("date-sep")) leading.remove();
 }
 
+/** QA 331：落点闪烁须在落点确认后才启动——旧实现在定位开始时就加类，
+ * 动画 1.2 秒在窗口搭建/落点复核/平滑补滚里播完，落点定下来时已看不到
+ * （冷启动实测：闪烁结束于 +1226ms，落点却在 +1741ms）。共用入口：
+ * 先清旧类再挂（重播须先摘，否则加类是空操作），连点同一条时旧的摘类
+ * 定时器先清掉，不许提前截断新闪；1600ms 后摘类。 */
+function flashLocateTarget(el, colorHex) {
+  if (el._flashTimer) { clearTimeout(el._flashTimer); el._flashTimer = 0; }
+  el.classList.remove("flash");
+  void el.offsetWidth; // 强制重排，动画重新起播
+  if (colorHex) el.style.setProperty("--flash-ring", colorHex);
+  el.classList.add("flash");
+  el._flashTimer = setTimeout(() => {
+    el.classList.remove("flash");
+    el.style.removeProperty("--flash-ring");
+    el._flashTimer = 0;
+  }, 1600);
+}
+
 async function locateMessage(conversationId, messageId, colorHex) {
   const isAi = conversationId === state.aiConvId || conversationId.startsWith("ai");
   // ㉔：定位期间置旗，switchView 触发的 loadAiMessages 不得并发重渲染
@@ -1181,10 +1199,9 @@ async function locateMessage(conversationId, messageId, colorHex) {
           el = container.querySelector(`[data-mid="${messageId}"]`);
           if (el) {
             // 瞬切：125k px 的平滑滚动实测是每帧 6k px 的跳帧，根本不是平滑；
-            // 短距补滚才用平滑（见落点复核）。
+            // 短距补滚才用平滑（见落点复核）。闪烁不在这里启动（QA 331）——
+            // 动画 1.2 秒会在后几步里播完，落点定下来时已看不到。
             el.scrollIntoView({ block: "center", behavior: "auto" });
-            if (colorHex) el.style.setProperty("--flash-ring", colorHex);
-            el.classList.add("flash");
             closeDrawer();
           }
           break;
@@ -1208,7 +1225,8 @@ async function locateMessage(conversationId, messageId, colorHex) {
       // ④ 落点复核：等落定再量，偏了才平滑补滚（最多两轮），准了不再滚。
       await correctLocateOffset(container, el);
       if (myGen !== state.locateGen) return;
-      setTimeout(() => { el.classList.remove("flash"); el.style.removeProperty("--flash-ring"); }, 1600);
+      // QA 331：落点确认后才启动闪烁，动画完整可见。
+      if (el.isConnected) flashLocateTarget(el, colorHex);
       // ⑤ 窗口期装饰：彩签小片与签条此时刷，不抢滚动。
       if (!isAi) refreshRibbon();
       refreshBulkCategoryChips(container);
@@ -1293,10 +1311,10 @@ async function locateMessage(conversationId, messageId, colorHex) {
       // 等布局落定（双 rAF）再滚：Markdown 渲染后的高度要一两帧才稳，提前滚必偏。
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       el.scrollIntoView({ block: "center", behavior: "smooth" });
-      if (colorHex) el.style.setProperty("--flash-ring", colorHex);
-      el.classList.add("flash");
       await correctLocateOffset(container, el);
-      setTimeout(() => { el.classList.remove("flash"); el.style.removeProperty("--flash-ring"); }, 1600);
+      // QA 331：落点确认后才启动闪烁（与冷启动同口径）；已被新一轮接管
+      // 时不闪旧目标。视口内暖启动只多等落定确认约 150ms，闪烁完整可见。
+      if (myGen === state.locateGen && el.isConnected) flashLocateTarget(el, colorHex);
     }
   } finally {
     // QA 312：只由最新一轮落旗——旧一轮被接管后提前返回，不许把
