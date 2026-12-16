@@ -6391,14 +6391,131 @@ function paintThemeSeg(mode) {
 }
 // 当前主题偏好（localStorage["bl-theme"]）：light | dark | system（默认 system）
 function themePref() { return localStorage.getItem("bl-theme") || "system"; }
+// ---------- 主题按钮图标形变（QA 338）：JS 逐帧改 d 属性 ----------
+// CSS d 在部分 WebView（iOS）不生效，月亮会 fallback 成 d 属性里的圆，
+// 所以形状变形不走 CSS d，改由 JS 采样插值：沿月牙/太阳两条参考路径各
+// 等分采样 32 点，逐帧线性插值后写回 d 属性（0.6 秒、缓动用 veilCurve，
+// 与揭纱同曲线）。光线仍走 CSS 过渡（opacity/transform 各处都支持）。
+// 参考路径藏在按钮 SVG 里（stroke="none"，只供采样）；初始 d 属性按
+// 生效主题写对（init 时 paintThemeBtn 瞬切）。
+// 注意：演示用的缓动是完整求解 cubic-bezier(.45,0,.2,1)（中点约 76%），
+// 与纱的 veilCurve（中点 50%）不一致；应用里直接用 veilCurve，与纱
+// 进度严格一致。
+const TH_SHAPE_N = 32;
+const TH_SHAPE_DUR = 600; // 形变一段 0.6 秒
+const TH_MOON_D = "M9.2 7.2 A3.7 3.7 0 0 0 14.8 12.8 A5.6 5.6 0 1 1 9.2 7.2 Z";
+const TH_SUN_D = "M12 6.4 A3.6 3.6 0 0 0 12 13.6 A3.6 3.6 0 0 0 12 6.4 Z";
+const ThShape = { moon: null, sun: null, cur: null, raf: null, timer: null };
+let ThPrevDark = null; // 按钮上次的生效主题（null=首次绘制）
+function thShapeSample() {
+  // 沿参考路径等分采样；失败时返回 false，走直接写 d 兜底
+  try {
+    const b = $("tb-theme");
+    if (!b) return false;
+    const rm = b.querySelector(".th-ref-moon"), rs = b.querySelector(".th-ref-sun");
+    if (!rm || !rs) return false;
+    const sample = (el) => {
+      const len = el.getTotalLength(), pts = [];
+      for (let i = 0; i < TH_SHAPE_N; i++) {
+        const p = el.getPointAtLength(len * i / TH_SHAPE_N);
+        pts.push([p.x, p.y]);
+      }
+      return pts;
+    };
+    ThShape.moon = sample(rm);
+    ThShape.sun = sample(rs);
+    return true;
+  } catch (e) { return false; }
+}
+function thShapeD(pts) {
+  let d = "M" + pts[0][0].toFixed(2) + " " + pts[0][1].toFixed(2);
+  for (let i = 1; i < pts.length; i++) d += " L" + pts[i][0].toFixed(2) + " " + pts[i][1].toFixed(2);
+  return d + " Z";
+}
+function thShapeSet(d) {
+  // 写 d 属性到真按钮与克隆按钮（揭纱进行中克隆存在时一并写，纱边不跳变）
+  const b = $("tb-theme");
+  if (b) { const s = b.querySelector(".th-shape"); if (s) s.setAttribute("d", d); }
+  if (Veil.overlay) {
+    const cb = Veil.overlay.querySelector("#tb-theme");
+    if (cb) { const s = cb.querySelector(".th-shape"); if (s) s.setAttribute("d", d); }
+  }
+}
+function thShapeSnap(dark) {
+  // 瞬切到目标形状（减弱动效 / 初始化 / 采样失败兜底）：写精确参考路径
+  if (ThShape.timer) { clearTimeout(ThShape.timer); ThShape.timer = null; }
+  if (ThShape.raf) { cancelAnimationFrame(ThShape.raf); ThShape.raf = null; }
+  thShapeSet(dark ? TH_MOON_D : TH_SUN_D);
+  if (!ThShape.moon || !ThShape.sun) thShapeSample();
+  if (dark && ThShape.moon) ThShape.cur = ThShape.moon.map(p => [p[0], p[1]]);
+  else if (!dark && ThShape.sun) ThShape.cur = ThShape.sun.map(p => [p[0], p[1]]);
+}
+function thShapeAnimate(toDark) {
+  // 形变一段 0.6 秒：从当前点集插值到目标；中途再点从当前态倒回（from=cur）。
+  // 减弱动效不走动画、直接瞬切；采样失败直接写 d 兜底。
+  if (ThShape.timer) { clearTimeout(ThShape.timer); ThShape.timer = null; }
+  if (ThShape.raf) { cancelAnimationFrame(ThShape.raf); ThShape.raf = null; }
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!ThShape.moon || !ThShape.sun) thShapeSample();
+  if (reduced || !ThShape.moon || !ThShape.sun || !ThShape.cur) { thShapeSnap(toDark); return; }
+  const from = ThShape.cur;
+  const to = toDark ? ThShape.moon : ThShape.sun;
+  const t0 = performance.now();
+  const step = (now) => {
+    const p = Math.min(1, (now - t0) / TH_SHAPE_DUR);
+    const e = veilCurve(p); // 与纱同曲线（veilCurve 即纱进度函数）
+    const pts = [];
+    for (let i = 0; i < TH_SHAPE_N; i++) {
+      pts.push([from[i][0] + (to[i][0] - from[i][0]) * e,
+                from[i][1] + (to[i][1] - from[i][1]) * e]);
+    }
+    ThShape.cur = pts;
+    thShapeSet(thShapeD(pts));
+    if (p < 1) { ThShape.raf = requestAnimationFrame(step); return; }
+    ThShape.raf = null;
+  };
+  ThShape.raf = requestAnimationFrame(step);
+}
+function thShapeSchedule(toDark) {
+  // 分段（与演示同结构）：月亮→太阳形变先行（0–0.6s），光线随后；
+  // 太阳→月亮光线先收（0–0.6s，CSS 延时），形变晚 600ms 再动（0.6–1.2s）。
+  // 减弱动效不排期、直接瞬切（否则形状要晚 600ms 才翻，与光线瞬切不同步）。
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    thShapeSnap(toDark);
+    return;
+  }
+  if (toDark) {
+    if (ThShape.timer) clearTimeout(ThShape.timer);
+    ThShape.timer = setTimeout(() => { ThShape.timer = null; thShapeAnimate(true); }, TH_SHAPE_DUR);
+  } else {
+    thShapeAnimate(false);
+  }
+}
 // 标题栏主题按钮（QA 334）：图标状态 = 当前生效主题——浅色是太阳、深色是
 // 月亮；title 指向点按后的目标（照抄 paintTitlePinBtn 的 title 换法）。
 function paintThemeBtn(mode) {
   const b = $("tb-theme");
   if (!b) return;
   const dark = effTheme(mode) === "dark";
+  const first = ThPrevDark === null;
+  const changed = !first && dark !== ThPrevDark;
+  ThPrevDark = dark;
   b.classList.toggle("is-dark", dark);
   b.title = dark ? I18N.t("theme.switchToLight") : I18N.t("theme.switchToDark");
+  syncVeilThemeBtn(); // 揭纱进行中：克隆光线与真按钮同步翻（QA 338）
+  // 形变：首次按生效主题瞬切写对；主题变了按分段动画；只换语言主题不变不动
+  if (first) thShapeSnap(dark);
+  else if (changed) thShapeSchedule(dark);
+}
+// 揭纱克隆层里的主题按钮光线与真按钮同步（QA 338）：克隆已渲染时改类
+// 即过渡，与真按钮同拍。光线由 is-dark 类驱动（CSS 过渡）；形状由 JS
+// 循环逐帧写 d 属性同步（见 thShapeSet），不走类。新开一轮时克隆刚建好、
+// 由 requestTheme 另行处理（盖上克隆已是终态不动、揭开拨回旧态不翻回）。
+function syncVeilThemeBtn() {
+  if (!Veil.overlay) return;
+  const real = $("tb-theme");
+  const clone = Veil.overlay.querySelector("#tb-theme");
+  if (real && clone) clone.classList.toggle("is-dark", real.classList.contains("is-dark"));
 }
 // 系统翻色监听（QA 334）：偏好为 system 时系统翻色只走 CSS @media，JS
 // 不知情，按钮图标会 stale。监听只重绘按钮图标，不触发揭纱、不碰偏好。
@@ -6564,6 +6681,14 @@ function requestTheme(mode) {
   Veil.target = mode;
   Veil.dir = target === "dark" ? "cover" : "uncover";
   if (!Veil.overlay) Veil.overlay = veilBuildOverlay();
+  // QA 338：克隆光线与真按钮在纱边处一致。盖上时克隆建好就是终态（月亮，
+  // 光线已收），不用动；揭开时克隆建好是新态（太阳、光线可见），须拨回旧态
+  // （月亮、光线收起），光线 0.6 秒内收到 0，与真按钮在纱边（约 580ms）
+  // 处一致、无跳变。揭开后克隆在按钮处不再可见，之后光线态无关紧要，
+  // 故拨回后不再翻回（double-rAF 2 帧内翻回会打断收光、光线卡在约 1）。
+  // 形状由 JS 循环逐帧写 d 属性同步（thShapeSet），不走类。减弱动效不走揭纱，不受影响。
+  const cloneThemeBtn = Veil.overlay.querySelector("#tb-theme");
+  if (cloneThemeBtn && target !== "dark") cloneThemeBtn.classList.add("is-dark"); // 揭开：克隆拨回旧态
   if (Veil.dir === "uncover") setThemeMode(mode, false); // 揭开：真界面先翻浅色（藏在纱下），翻色不压过渡——过渡 0.3s 内落定、揭示在 1.2s 后，压制只会多一次 5076 元素重算（QA 329）
   // 揭开必须从满幅起：Veil.q 初值是 0，用它会零面积空转 1.2 秒（F1 回归）
   veilSetClip(Veil.dir === "cover" ? 0 : 1);

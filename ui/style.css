@@ -173,22 +173,24 @@ html.no-hover .tb-btn.tb-close:hover { color: var(--text); }
    也用 .on 表激活态，它的图标会被一并转起来。 */
 #tb-pin.on svg { transform: rotate(45deg); }
 
-/* 主题切换按钮（QA 334）：图钉旁，日出日落——太阳沉入地平线、月亮升起来。
-   图标只动 transform/opacity（合成器属性），与揭纱同第一版曲线；图标
-   0.6 秒先行、纱 1.2 秒随后，不抢戏。减弱动效时瞬切（与揭纱同口径）。 */
-#tb-theme .th-sun, #tb-theme .th-moon, #tb-theme .th-rays {
-  transition: opacity .6s cubic-bezier(.45,0,.2,1), transform .6s cubic-bezier(.45,0,.2,1);
+/* 主题切换按钮（QA 338）：一条描边路径在月牙与太阳圆之间变形，JS 逐帧改
+   d 属性（采样插值），不依赖 CSS d（iOS WebView 不生效，月亮会 fallback
+   成圆）。月牙 = #i-moon 平移到 (12,10) 再缩 0.62；太阳 = 描边圆（两段弧）。
+   形变 0.6 秒、缓动用 veilCurve（与纱同曲线）；分段：月亮→太阳形变先行
+   （0–0.6s）光线随后，太阳→月亮光线先收形变随后。光线仍走 CSS 过渡，
+   曲线 cubic-bezier(0.333333,0,0.666667,1) 的输出即 veilCurve，与纱进度一致。
+   注意：太阳第二段弧 sweep 须为 0 才是完整圆，用 1 只剩左半边成 C 形。
+   形状由 JS 循环逐帧写 d 属性同步克隆（见 app.js thShapeSet），光线由
+   克隆类翻同步（见 app.js syncVeilThemeBtn）。减弱动效时形状瞬切。 */
+#tb-theme .th-shape { fill: none; stroke: currentColor; stroke-width: 2;
+  stroke-linecap: round; stroke-linejoin: round; }
+#tb-theme .th-rays { opacity: 1; transform: rotate(0deg) scale(1);
+  transition: opacity .6s cubic-bezier(0.333333,0,0.666667,1) .6s, transform .6s cubic-bezier(0.333333,0,0.666667,1) .6s;
   transform-box: fill-box; transform-origin: center; }
-/* 白天：太阳在地平线之上，月亮还没升起来（透明、下沉、缩小） */
-#tb-theme .th-sun { opacity: 1; transform: translateY(0); }
-#tb-theme .th-rays { opacity: 1; transform: rotate(0deg); }
-#tb-theme .th-moon { opacity: 0; transform: translateY(4px) scale(.8); }
-/* 夜晚：太阳沉入地平线、射线收起，月亮升起来 */
-#tb-theme.is-dark .th-sun { opacity: 0; transform: translateY(5px); }
-#tb-theme.is-dark .th-rays { opacity: 0; transform: rotate(90deg); }
-#tb-theme.is-dark .th-moon { opacity: 1; transform: translateY(0) scale(1); }
+#tb-theme.is-dark .th-rays { opacity: 0; transform: rotate(90deg) scale(.7);
+  transition: opacity .6s cubic-bezier(0.333333,0,0.666667,1) 0s, transform .6s cubic-bezier(0.333333,0,0.666667,1) 0s; }
 @media (prefers-reduced-motion: reduce) {
-  #tb-theme .th-sun, #tb-theme .th-moon, #tb-theme .th-rays { transition: none; }
+  #tb-theme .th-rays { transition: none; }
 }
 
 /* 一级导航（z 高于会话列表抽屉：列表收起时滑到导航下方藏匿，QA 300） */
