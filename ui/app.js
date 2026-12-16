@@ -1035,6 +1035,59 @@ async function refreshBulkCategoryChips(container) {
   }
 }
 
+// QA 325：定位先挂窗口——目标前后各 60 行（约 121 行，够一屏加滚动余量），
+// 挂到目标行立刻跳过去，其余行后台补。整段铺完再滚是卡顿主因（2000 条分片
+// 铺 0.75 秒/4x 节流 3.8 秒，期间界面纹丝不动）。
+const LOCATE_WIN = 60;
+// QA 325：分片 10 条——4x 节流下单片建行约 52ms，加前插布局仍在 100ms 内。
+const LOCATE_CHUNK = 10;
+
+/** QA 325：等滚动落定再量落点——旧的“连续 3 帧 scrollTop 不变”在平滑滚动的
+ * 缓动起步段（每帧移动 <1px）会误判已落定，量到动画中途的错数再滚一次。
+ * 改走 scrollend 事件（Chromium 114+，WebView2 具备）+ 120ms 无滚动事件
+ * 兜底 + 150ms 无滚动放行（jsdom 里无真实滚动，靠超时放行）。 */
+async function waitScrollSettled(container) {
+  return new Promise((resolve) => {
+    let done = false;
+    let idleTimer = null;
+    const noMoveTimer = setTimeout(finish, 150);
+    const cleanup = () => {
+      clearTimeout(noMoveTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      container.removeEventListener("scrollend", onScrollEnd);
+      container.removeEventListener("scroll", onScroll);
+    };
+    function finish() {
+      if (done) return;
+      done = true;
+      cleanup();
+      resolve();
+    }
+    function onScrollEnd() { finish(); }
+    function onScroll() {
+      clearTimeout(noMoveTimer);
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(finish, 120);
+    }
+    container.addEventListener("scrollend", onScrollEnd);
+    container.addEventListener("scroll", onScroll);
+  });
+}
+
+/** QA 325：落点复核——落定后量一次，仍偏 48px 以上才补滚一次（最多两轮）。
+ * 准了不再滚。 */
+async function correctLocateOffset(container, el) {
+  for (let round = 0; round < 2; round++) {
+    await waitScrollSettled(container);
+    if (!el.isConnected) return;
+    const r = el.getBoundingClientRect(), cr = container.getBoundingClientRect();
+    const off = (r.top + r.height / 2) - (cr.top + cr.height / 2);
+    if (Math.abs(off) <= 48) return;
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  await waitScrollSettled(container);
+}
+
 async function locateMessage(conversationId, messageId, colorHex) {
   const isAi = conversationId === state.aiConvId || conversationId.startsWith("ai");
   // ㉔：定位期间置旗，switchView 触发的 loadAiMessages 不得并发重渲染
@@ -1058,51 +1111,117 @@ async function locateMessage(conversationId, messageId, colorHex) {
     const set = isAi ? state.renderedAi : state.renderedChat;
     if (!set.has(messageId)) {
       const msgs = await invoke("list_messages", { conversationId, limit: 2000 });
+      if (myGen !== state.locateGen) return;
+      const ti = msgs.findIndex((m) => m.id === messageId);
+      if (ti < 0) return;
       set.clear();
-      // QA 312：离线文档片段里先铺完再一次挂回——逐条往活容器里插，
-      // 每插一条都触发活树的样式失效，2000 条就是 2000 次；片段不连
-      // 文档，铺完只付一次挂载成本。appendMessage 的末行倒序直取与
-      // 日期分隔逻辑在片段上同样成立。
-      // 分片铺（每片 50 条、片间让一帧）：单条建行约 1.3ms（4x 节流
-      // 下实测），整段 2000 条同步铺要冻 2.6 秒；分片后每帧最多约
-      // 65ms（节流下），真机约 16ms，界面不再整段冻死。
-      const frag = document.createDocumentFragment();
-      const CHUNK = 50;
-      for (let i = 0; i < msgs.length; i += CHUNK) {
+      // QA 325：窗口先挂——目标前后各 LOCATE_WIN 行，目标行一挂上立刻跳过去，
+      // 其余行后台补。整段铺完再滚是卡顿主因（见 analysis.md）。
+      const w0 = Math.max(0, ti - LOCATE_WIN);
+      const w1 = Math.min(msgs.length, ti + LOCATE_WIN + 1);
+      container.innerHTML = "";
+      // ① 上半窗（含目标行）：逐片直追到活容器（接缝由 appendMessage 的末行
+      // 扫描保证），目标行一到立刻跳过去。
+      let el = null;
+      for (let i = w0; i <= ti; i += LOCATE_CHUNK) {
         if (myGen !== state.locateGen) return;
-        for (let j = i; j < Math.min(i + CHUNK, msgs.length); j++) {
+        const frag = document.createDocumentFragment();
+        for (let j = i; j < Math.min(i + LOCATE_CHUNK, ti + 1); j++) {
           appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
         }
-        if (i + CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
+        container.appendChild(frag);
+        if (i + LOCATE_CHUNK > ti) {
+          el = container.querySelector(`[data-mid="${messageId}"]`);
+          if (el) {
+            // 瞬切：125k px 的平滑滚动实测是每帧 6k px 的跳帧，根本不是平滑；
+            // 短距补滚才用平滑（见落点复核）。
+            el.scrollIntoView({ block: "center", behavior: "auto" });
+            if (colorHex) el.style.setProperty("--flash-ring", colorHex);
+            el.classList.add("flash");
+            closeDrawer();
+          }
+          break;
+        }
+        await new Promise((r) => requestAnimationFrame(r));
       }
+      if (!el) return;
+      // ② 下半窗：直接追到活容器里（接缝同上）。
+      for (let i = ti + 1; i < w1; i += LOCATE_CHUNK) {
+        if (myGen !== state.locateGen) return;
+        const frag = document.createDocumentFragment();
+        for (let j = i; j < Math.min(i + LOCATE_CHUNK, w1); j++) {
+          appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+        }
+        container.appendChild(frag);
+        if (i + LOCATE_CHUNK < w1) await new Promise((r) => requestAnimationFrame(r));
+      }
+      // ③ 日期点列按整段消息建——窗口只有目标附近行，DOM 扫描会缺日期。
+      if (!isAi) rebuildDateRailFromMsgs(msgs);
+      // ④ 落点复核：等落定再量，偏了才平滑补滚（最多两轮），准了不再滚。
+      await correctLocateOffset(container, el);
       if (myGen !== state.locateGen) return;
-      container.innerHTML = "";
-      container.appendChild(frag);
-      // QA 312：整段重铺后日期点列按新行重建，否则仍是旧 100 条的日期
-      // （聊天页才有日期点列，AI 页没有）。彩签签条同理补建——
-      // loadChatMessages 在定位期间让行（见上），它的 refreshRibbon
-      // 不再跑，定位完签条会凭空缺失，这里补上（自带代号防重入）。
-      if (!isAi) { rebuildDateRail(); refreshRibbon(); }
-      // 彩签小片批量补画，不阻塞滚动落点。
+      setTimeout(() => { el.classList.remove("flash"); el.style.removeProperty("--flash-ring"); }, 1600);
+      // ⑤ 窗口期装饰：彩签小片与签条此时刷，不抢滚动。
+      if (!isAi) refreshRibbon();
       refreshBulkCategoryChips(container);
+      // ⑥ 后台补行：先补窗下（直接追，不动滚动条），再补窗上（临时容器建片、
+      // 接缝修正、前插加位置补偿；用户滚走了就停，翻页会接着补）。
+      // 期望值跟跑：前插补偿本就会动 scrollTop，须跟跑补偿后的期望值比，
+      // 不能跟落点原值比（否则第一片前插后立刻误判停补）。
+      let expectedTop = container.scrollTop;
+      for (let i = w1; i < msgs.length; i += LOCATE_CHUNK) {
+        if (myGen !== state.locateGen) return;
+        const frag = document.createDocumentFragment();
+        for (let j = i; j < Math.min(i + LOCATE_CHUNK, msgs.length); j++) {
+          appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+        }
+        container.appendChild(frag);
+        if (i + LOCATE_CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
+      }
+      for (let i = w0 - 1; i >= 0; i -= LOCATE_CHUNK) {
+        if (myGen !== state.locateGen) return;
+        if (Math.abs(container.scrollTop - expectedTop) > 4) break;
+        const lo = Math.max(0, i - LOCATE_CHUNK + 1);
+        const tmp = document.createElement("div");
+        for (let j = lo; j <= i; j++) appendMessage(tmp, msgs[j], set, { ai: isAi, bulk: true });
+        // 接缝：与 loadOlderChat 同口径——新片末行与现有首行同日时，摘掉现有多余
+        // 的日期分隔；同发送者 5 分钟内则首行加 grouped。
+        const nextRow = container.querySelector(".msg-row");
+        const rows = tmp.querySelectorAll(".msg-row");
+        const lastNewRow = rows.length ? rows[rows.length - 1] : null;
+        if (lastNewRow && nextRow) {
+          const prevSep = nextRow.previousElementSibling;
+          if (fmtDay(Number(lastNewRow.dataset.ts)) === fmtDay(Number(nextRow.dataset.ts))) {
+            if (prevSep && prevSep.classList.contains("date-sep")) prevSep.remove();
+            if (nextRow.dataset.sender === lastNewRow.dataset.sender
+              && Number(nextRow.dataset.ts) - Number(lastNewRow.dataset.ts) < 5 * 60 * 1000) {
+              nextRow.classList.add("grouped");
+            }
+          }
+        }
+        const h0 = container.scrollHeight, top0 = container.scrollTop;
+        container.prepend(...tmp.childNodes);
+        expectedTop = top0 + (container.scrollHeight - h0);
+        container.scrollTop = expectedTop;
+        if (lo > 0) await new Promise((r) => requestAnimationFrame(r));
+      }
+      // ⑦ 收尾：日期点列按 DOM 重建一次（与整段一致），彩签小片补全，
+      // 回到底部按钮状态同步。
+      if (!isAi) { rebuildDateRail(); refreshRibbon(); }
+      refreshBulkCategoryChips(container);
+      if (!isAi) syncBottomBtn();
+      return;
     }
+    // 目标已在渲染集合里：平滑滚过去，落定后再复核（旧的固定 600ms 校正常在
+    // 动画中途误判，已落准也再滚一次）。
     const el = container.querySelector(`[data-mid="${messageId}"]`);
     if (el) {
-      // 等布局落定（双 rAF）再滚：Markdown 渲染后的高度要一两帧才稳，
-      // 提前滚必偏；滚后在短窗口内再校正一次（图片等异步撑高时补正）。
+      // 等布局落定（双 rAF）再滚：Markdown 渲染后的高度要一两帧才稳，提前滚必偏。
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      // QA 312：与日期点列同口径——平滑滚动，跨段跳跃不再瞬间闪切。
       el.scrollIntoView({ block: "center", behavior: "smooth" });
       if (colorHex) el.style.setProperty("--flash-ring", colorHex);
       el.classList.add("flash");
-      // 校正等平滑滚动落定后再量（600ms），仍偏才再平滑补滚一次。
-      setTimeout(() => {
-        if (!el.isConnected) return;
-        const r = el.getBoundingClientRect();
-        const cr = container.getBoundingClientRect();
-        const off = (r.top + r.height / 2) - (cr.top + cr.height / 2);
-        if (Math.abs(off) > 48) el.scrollIntoView({ block: "center", behavior: "smooth" });
-      }, 600);
+      await correctLocateOffset(container, el);
       setTimeout(() => { el.classList.remove("flash"); el.style.removeProperty("--flash-ring"); }, 1600);
     }
   } finally {
@@ -1486,16 +1605,10 @@ function layoutDateRail() {
 
 /** 日期锚点栏：当前会话出现过的日期，常态小点、悬浮展开成签，
  * 点击滚到当天第一条消息。 */
-function rebuildDateRail() {
+/** QA 325：日期点列绘制（重建与按消息建共用）：按去重后的日期画点列按钮。 */
+function paintDateRail(seen) {
   const rail = $("date-rail");
   if (!rail) return;
-  const seen = new Map();
-  for (const row of document.querySelectorAll("#messages .msg-row")) {
-    const ts = Number(row.dataset.ts || 0);
-    if (!ts) continue;
-    const key = new Date(ts).toDateString();
-    if (!seen.has(key)) seen.set(key, { ts, mid: row.dataset.mid });
-  }
   rail.innerHTML = "";
   if (seen.size >= 2) {
     for (const { ts, mid } of seen.values()) {
@@ -1515,6 +1628,33 @@ function rebuildDateRail() {
     }
   }
   layoutDateRail();
+}
+
+function rebuildDateRail() {
+  const rail = $("date-rail");
+  if (!rail) return;
+  const seen = new Map();
+  for (const row of document.querySelectorAll("#messages .msg-row")) {
+    const ts = Number(row.dataset.ts || 0);
+    if (!ts) continue;
+    const key = new Date(ts).toDateString();
+    if (!seen.has(key)) seen.set(key, { ts, mid: row.dataset.mid });
+  }
+  paintDateRail(seen);
+}
+
+/** QA 325：定位窗口期按整段消息建日期点列——窗口只挂目标附近行，DOM 扫描会缺日期。 */
+function rebuildDateRailFromMsgs(msgs) {
+  const rail = $("date-rail");
+  if (!rail) return;
+  const seen = new Map();
+  for (const m of msgs) {
+    const ts = Number(m.created_at || 0);
+    if (!ts) continue;
+    const key = new Date(ts).toDateString();
+    if (!seen.has(key)) seen.set(key, { ts, mid: m.id });
+  }
+  paintDateRail(seen);
 }
 window.addEventListener("resize", () => layoutDateRail());
 
@@ -3804,6 +3944,10 @@ watchScrollDiscipline($("ai-messages"), "ai");
  * 跟随已关（用户手势停过）绝不贴——滚动定版不破。容器内图片迟
  * 加载定型同理：load 后跟随开着就补一拍。 */
 function resnapIfFollowing() {
+  // QA 325：定位期间不重贴底——locateMessage 先调 switchView，switchView 调
+  // 本函数会把滚动条三拍贴到旧内容的底部（“先滚一点”），再与定位的跳跃打架；
+  // 定位自己管滚动位置。
+  if (state.locateInProgress) return;
   for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
     if (!c || c.offsetParent === null || !state.follow[key]) continue;
     const snap = () => { if (state.follow[key]) c.scrollTop = c.scrollHeight; };
@@ -3818,8 +3962,10 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) resn
 for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
   if (!c) continue;
   c.addEventListener("load", (e) => {
-    if (e.target && e.target.tagName === "IMG" && state.follow[key]) {
-      requestAnimationFrame(() => { if (state.follow[key]) c.scrollTop = c.scrollHeight; });
+    // QA 325：定位期间不贴底（同 resnapIfFollowing：定位自己管滚动位置，
+    // 窗口里图片迟加载定型时不许把滚动条抢到底部）。
+    if (e.target && e.target.tagName === "IMG" && state.follow[key] && !state.locateInProgress) {
+      requestAnimationFrame(() => { if (state.follow[key] && !state.locateInProgress) c.scrollTop = c.scrollHeight; });
     }
   }, true);
 }
