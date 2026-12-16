@@ -6069,7 +6069,7 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null };
 // QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
 // 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
 // 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
@@ -6092,6 +6092,10 @@ function veilTrackEvent(e) {
       if (d) Veil.pairMap.set(t, d);
     }
     if (Veil.pairMap.has(t)) Veil.live.add(t);
+    // 揭纱期间真节点滚动/改值时记入滚动缓存：事件时刻布局干净，读便宜；
+    // 逐帧同步只按缓存写（见 veilSyncNode），绝不在 rAF 回调里读 scrollTop。
+    // 克隆层自身的事件已在函数开头拦掉，这里只剩真节点。
+    if (Veil.scrollCache) Veil.scrollCache.set(t, { top: t.scrollTop, left: t.scrollLeft });
   }
 }
 document.addEventListener("scroll", veilTrackEvent, true);
@@ -6165,9 +6169,19 @@ function paintThemeSeg(mode) {
 // 只翻 DOM 主题色（不碰偏好、不碰 seg 高亮）。翻色当帧压住全部过渡、
 // 两帧后摘类（QA 320 的做法），翻色落在同一帧。代际号防旧的摘除回调
 // 抢在新一次翻色绘制前把类摘掉（揭纱收尾紧接着又点主题时会出现）。
+// instant=false：只翻 data-theme，不挂 theme-instant。揭开新开时真界面
+// 全程盖在纱下才翻色，应用内过渡最长 0.3s、1.2s 揭开完成前早已落定，
+// 压制无意义；挂类又摘类会在动画中途脏掉 5076 个元素样式，下一次读
+// scrollTop 时强制全量重算（QA 329 trace：+267ms 尖峰的直接成因），
+// 故直接跳过。中途倒放仍用默认压制——纱已半开，翻色在已揭示角可见。
 let themeInstantGen = 0;
-function setThemeMode(mode) {
+function setThemeMode(mode, instant = true) {
   const root = document.documentElement;
+  if (!instant) {
+    if (mode === "system") root.removeAttribute("data-theme");
+    else root.setAttribute("data-theme", mode);
+    return;
+  }
   root.classList.add("theme-instant");
   if (mode === "system") root.removeAttribute("data-theme");
   else root.setAttribute("data-theme", mode);
@@ -6178,10 +6192,24 @@ function setThemeMode(mode) {
 }
 // 单节点状态同步：滚动位置 + 表单实时值 + 禁用态。cloneNode 只抄属性，
 // 输入框里打的字、开关的勾选、禁用的按钮须另抄，否则克隆层与真界面错位。
-// 滚动用不等才写：真界面滚回 0 时克隆层也要跟回 0。
+// 滚动位置只按缓存写，绝不读真节点也不读克隆：读 scrollTop 会在样式脏
+// 时强制同步布局重算（QA 329 trace：揭开中途 theme-instant 摘类后的一
+// 读拖出 UpdateLayoutTree 78–105ms / 5076 元素 + Layout 15–21ms；建遮
+// 罩时的一读拖出 36–53ms / 2158 元素）。缓存由建遮罩时（布局干净）与
+// veilTrackEvent（事件时刻）维护；克隆层 inert、只由这里写，写同值是
+// 空操作、无须先读比对。
 function veilSyncNode(s, d) {
-  if (d.scrollTop !== s.scrollTop) d.scrollTop = s.scrollTop;
-  if (d.scrollLeft !== s.scrollLeft) d.scrollLeft = s.scrollLeft;
+  const c = Veil.scrollCache ? Veil.scrollCache.get(s) : null;
+  if (c) {
+    d.scrollTop = c.top;
+    d.scrollLeft = c.left;
+  } else {
+    // 防御分支：无缓存时读一次并记入缓存，之后不再读。
+    const top = s.scrollTop, left = s.scrollLeft;
+    if (Veil.scrollCache) Veil.scrollCache.set(s, { top, left });
+    d.scrollTop = top;
+    d.scrollLeft = left;
+  }
   if (s.tagName === "INPUT" || s.tagName === "TEXTAREA") {
     // file input 的 value 只读，设值会抛错，直接跳过（应用里目前无此元素，防御用）
     if (s.type !== "file") d.value = s.value;
@@ -6202,6 +6230,13 @@ function veilSyncNode(s, d) {
 // 最多把克隆节点也算进去（日期栏按日期去重、主题高亮双份切换，结果
 // 不变）；克隆不带监听器、遮罩本身 pointer-events:none，点按直达真界面。
 function veilBuildOverlay() {
+  // 先收集活集并在布局干净时读滚动位置：读 scrollTop 会在样式/布局脏时
+  // 强制同步计算，克隆挂上后布局已脏，挂后再读会把一次全量重算拖进点击
+  // 任务（QA 329 trace：36–53ms / 2158 元素）。只读这一回、记入缓存；
+  // 挂载后只按缓存写克隆，不再读（见 veilSyncNode）。
+  Veil.live = veilCollectLive();
+  Veil.scrollCache = new Map();
+  for (const s of Veil.live) Veil.scrollCache.set(s, { top: s.scrollTop, left: s.scrollLeft });
   const wrap = document.createElement("div");
   wrap.id = "veil-overlay";
   wrap.setAttribute("data-theme", "dark"); // 深色变量走 [data-theme="dark"]，克隆层同样生效
@@ -6217,7 +6252,6 @@ function veilBuildOverlay() {
   // 内完成，下一帧绘制前已就位，不闪。只给活集建源→克隆映射（QA 327
   // 终版，按路径找）：旧版全量遍历 28666 对 + 建 Map 约 55ms，是建遮
   // 罩的最贵一段；活集通常几十个，映射成本约 1ms。
-  Veil.live = veilCollectLive();
   Veil.pairMap = new Map();
   for (const s of Veil.live) {
     const d = veilCloneOf(wrap, s);
@@ -6259,7 +6293,7 @@ function veilFinish() {
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
-  Veil.pairMap = null; Veil.live = null;
+  Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   Veil.dir = null; Veil.target = null;
 }
@@ -6287,7 +6321,7 @@ function requestTheme(mode) {
   Veil.target = mode;
   Veil.dir = target === "dark" ? "cover" : "uncover";
   if (!Veil.overlay) Veil.overlay = veilBuildOverlay();
-  if (Veil.dir === "uncover") setThemeMode(mode); // 揭开：真界面先翻浅色
+  if (Veil.dir === "uncover") setThemeMode(mode, false); // 揭开：真界面先翻浅色（藏在纱下），翻色不压过渡——过渡 0.3s 内落定、揭示在 1.2s 后，压制只会多一次 5076 元素重算（QA 329）
   // 揭开必须从满幅起：Veil.q 初值是 0，用它会零面积空转 1.2 秒（F1 回归）
   veilSetClip(Veil.dir === "cover" ? 0 : 1);
   veilAnimate();
