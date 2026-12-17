@@ -1249,6 +1249,10 @@ section { display: flex; flex-direction: column; height: 100%; }
   display: flex; flex-direction: column; }
 .viewer-top { display: flex; align-items: center; gap: 10px; padding: 8px 12px;
   background: var(--panel); border-bottom: 1px solid var(--border); flex: none; }
+/* QA 355：查看器打开时窗口拖不动——#viewer 全屏盖住标题栏拖拽区，顶栏空白处
+   （.flex-spacer）挂拖拽区。spacer 是空 span、父级 align-items: center，实测高为 0，
+   须 stretch 撑满顶栏高度，否则拖拽区无命中面积。按钮是 spacer 的兄弟元素、不在拖拽区内。 */
+.viewer-top .flex-spacer { align-self: stretch; }
 #viewer-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; min-width: 0; }
 #viewer-sub { white-space: nowrap; flex: none; }
 #viewer-tools { display: inline-flex; align-items: center; gap: 6px; flex: none; }
