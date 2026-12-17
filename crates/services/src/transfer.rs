@@ -1,6 +1,6 @@
-use crate::ServiceError;
 use crate::log;
-use bluelink_protocol::{COMP_NONE, COMP_ZSTD, COMP_ZLIB_LEGACY};
+use crate::ServiceError;
+use bluelink_protocol::{COMP_NONE, COMP_ZLIB_LEGACY, COMP_ZSTD};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
