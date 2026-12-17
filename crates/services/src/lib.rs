@@ -12523,7 +12523,6 @@ mod p0_1_path_tests {
     }
 }
 
-
 #[cfg(test)]
 mod asset_allow_tests {
     use super::*;
