@@ -908,20 +908,24 @@ section { display: flex; flex-direction: column; height: 100%; }
   border-left-color: rgba(255, 255, 255, 0.65); }
 .msg-row.me .quote-block:hover { border-left-color: #fff; }
 /* 回到底部/回跳原消息：同款浮动圆钮，定位与阴影共用一份，只差 bottom。
-   QA 347：旧写法锚到 composer 顶缘（bottom: calc(100% + 12px)），输入框一变高
-   （多行输入、代码检测横条，composer 可到 260px）顶缘上移，按钮被一起顶到
-   消息区中间（rig 实测：超多行+横条态按钮底缘在视口底上方 314/272px，顶缘
-   y=454，正贴在被压短的消息区底缘下，看着像飘在 SQL 消息上）。现改锚到
-   composer 底缘固定位置：按钮底缘在视口底上方 86px（单钮）/128px（双钮上层），
-   不跟 composer 顶缘走，输入框再高按钮也待在正常位置。QA 332 的教训已保留：
-   浮钮显示时 #messages 仍留 44/86px 专属条带（见下），常规态按钮坐在列表视口
-   之外，不盖任何消息行；输入框很高的状态下按钮会叠在输入框区上（用户正上滑
-   看消息、未在输入，不挡打字），属可接受 trade-off。back-to-reply 叠放位
-   128px（86+钮高 32+间距 10）；#btn-bottom 藏着时（引用模式常态）降回主位 86px。
-   与 QA 340 并排布局的合并点：并排时两钮同在 86px 主位，right 分 18/155px。 */
-#back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: 86px; z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-#back-to-reply { bottom: 128px; }
-#chat-view:has(#btn-bottom.hidden) #back-to-reply { bottom: 86px; }
+   QA 348：QA 347 的固定底缘锚点（bottom: 86/128px）已撤回——它只在输入框
+   单行时正确，输入框一变高就把按钮钉在输入框上（rig 实测：5 行输入两钮盖
+   输入框 1554/2858px²、盖文本框 364/1386px²；离线横条单现回到底部也盖
+   2858/1082px²；超多行+横条两钮全盖）。离线横条是历史场景特有的触发条
+   件：它在输入行之下，不像代码/回复横条那样把输入行往下顶，输入行留在
+   高处，固定锚点正落在它上面。鼠标悬浮与否与此无关（同态悬浮/移开逐像素
+   相同，探针已证）。现改回锚到 composer 顶缘（QA 332 原口径）：按钮底缘在
+   composer 顶缘之上 12px，叠放位 54px（12+钮高 32+间距 10）；#btn-bottom
+   藏时降回 12px。单行态位置与 QA 347 修后逐像素相同（74px 输入框时
+   86=74+12）。此锚点是唯一在任何输入框高度下都不盖输入框、横条与消息行
+   的位置：按钮永远坐在 #messages 之下的 44/86px 专属条带里；输入框很
+   高时条带本身随 composer 顶缘上移，按钮跟着上移、看着位置偏高，但不盖
+   任何内容——这是输入框高带来的必然位置，不是跑偏。与 QA 340 并排布局
+   的合并点：并排时两钮同在 calc(100% + 12px) 主位，right 分 18/155px，
+   margin 用 QA 340 的常驻 44px。 */
+#back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
+#back-to-reply { bottom: calc(100% + 54px); }
+#chat-view:has(#btn-bottom.hidden) #back-to-reply { bottom: calc(100% + 12px); }
 /* QA 332：浮钮显示时给列表留出专属条带——列表视口底缘抬到浮钮带之上，
    浮钮坐在列表视口之外的 44px 空隙里，任何滚动位置下都不盖任何消息行。
    margin 只改视口高度、不改内容高度，scrollHeight / scrollTop / 落点
