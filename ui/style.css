@@ -830,6 +830,14 @@ section { display: flex; flex-direction: column; height: 100%; }
 .settings-body, #viewer-scroll, #search-results, #ribbon-list, #pin-list, #ai-pin-list,
 #update-notes, .page-list, .field textarea, #bt-device-list, .connect-side, #date-rail {
   scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+/* QA 341：#messages 滚动条平时隐藏、悬浮才显示（只改 #messages，
+   #ai-messages 不动——用户只点了右侧消息列表）。透明 thumb + 透明
+   track，宽度仍 8px，不引起内容重排；Firefox 用 scrollbar-color 同口径。 */
+#messages::-webkit-scrollbar-thumb { background: transparent; }
+#messages::-webkit-scrollbar-track { background: transparent; }
+#messages:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
+#messages { scrollbar-color: transparent transparent; }
+#messages:hover { scrollbar-color: var(--border-strong) transparent; }
 
 /* ===== v2.1.0：列表收起 / 长文本折叠 / 文档提示条 / 拖放层 / 标签彩签 ===== */
 .msg-text.collapsed { max-height: 168px; overflow: hidden; }
