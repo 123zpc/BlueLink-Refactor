@@ -932,38 +932,26 @@ section { display: flex; flex-direction: column; height: 100%; }
 .msg-row.me .quote-block { color: rgba(255, 255, 255, 0.88); background: rgba(255, 255, 255, 0.14);
   border-left-color: rgba(255, 255, 255, 0.65); }
 .msg-row.me .quote-block:hover { border-left-color: #fff; }
-/* 回到底部/回跳原消息：同款浮动圆钮，定位与阴影共用一份，只差 bottom。
-   QA 332：旧写法用固定 bottom（118/160px）锚在整个视图底边，输入框一长
-   高（单行 76px→满长 170–206px）就把按钮整个吞进输入框区，常规态也浮
-   在消息列表底部条带上盖住己方气泡（rig 实测盖 83×30px）。现改锚到输入
-   框顶：按钮是输入框区的子元素，bottom: calc(100% + 12px) 永远在其顶缘
-   上 12px，输入框再长也吞不掉。
-   QA 347/348：QA 347 曾改锚到 composer 底缘固定位置（86/128px），只在
-   输入框单行时正确，输入框一变高就把按钮钉在输入框上（rig 实测：5 行
-   输入两钮盖输入框 1554/2858px²；离线横条单现回到底部也盖 2858/
-   1082px²）。离线横条在输入行之下、不顶输入行下移，是历史场景特有的
-   触发条件；鼠标悬浮与否无关。QA 348 已撤回固定锚点，改回锚到 composer 顶缘——
-   它是唯一在任何输入框高度下都不盖输入框、横条与消息行的位置；输入框
-   很高时按钮跟着顶缘上移、看着位置偏高，但不盖任何内容。
-   QA 340：双钮由叠放改并排（见下），不再有 54px 叠放位。 */
-#back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-/* QA 340：双钮并排——两钮同处 12px 主位，back-to-reply 移到 btn-bottom 左侧，
-   不再叠放要 86px 纵向空间；配合动态浮钮带（QA 353：有钮时 44px），单/双钮态滑块相同。
-   右侧偏移按最宽的英文 btn-bottom（约 129px）取 155px，中文钮较窄时间距
-   会大一些，双钮态正常流程互斥（见 syncBottomBtn），属罕见态，可接受。 */
-#chat-view:has(#btn-bottom:not(.hidden)) #back-to-reply { bottom: calc(100% + 12px); right: 155px; }
-/* QA 353：浮钮带改动态——无钮时不预留（列表贴到 composer，气泡到输入框
-   间隙只剩时间戳行 + 两个内边距约 41px），有钮时才留 44px。底边距跟
-   按钮显隐走 :has()（任一浮钮可见即留带），margin 过渡 0.15s，滑块随
-   之渐变而非突跳；但三态滑块尺寸仍会变（无钮最大、有钮较小，单/双钮
-   相同），见 hidden_files/qa353/verification.md 实测数。稳态下按钮
-   出现时底边距已是 44px、不盖行；过渡的约 0.15s 内按钮与底行有短暂
-   交叠（量测见 verification.md），属带展开的过程态。
-   QA 340 的常驻 44px 至此撤回（无钮时不再空占 44px）。 */
-#messages, #ai-messages { transition: margin-bottom 0.15s ease; }
-#chat-view:has(#btn-bottom:not(.hidden)) #messages,
-#chat-view:has(#back-to-reply:not(.hidden)) #messages,
-#ai-view:has(#btn-ai-bottom:not(.hidden)) #ai-messages { margin-bottom: 44px; }
+/* QA 356：浮钮改进入 composer 顶部的行内位置（#composer-float-row /
+   #ai-composer-float-row），不再浮于列表上方。
+   背景：QA 332–353 的浮钮 + margin-bottom 专属带路线，带是 margin（容器外
+   死空间）——气泡滚不到里面、点按与滚轮在那里够不着列表；用户 2026-12-17
+   明令底带应显示气泡且可交互。改行内后底带彻底取消：无钮时行高 0 不占空间，
+   列表贴到 composer，气泡可显示到输入框顶缘、整段列表可交互；任一钮可见时
+   行高 44px（32px 钮 + 12px 下间距，与原浮钮 12px 间隙同款），过渡 0.15s；
+   按钮行内右对齐、双钮并排（gap 8px，取代 QA 340 的 right:155px 偏移）。
+   按钮在 composer 行内，永不盖列表行；#messages 不再留 margin 专属带。
+   QA 340 的常驻 44px、QA 353 的 :has() 动态 margin 规则至此全部撤回。
+   （QA 332/347/348 的锚点史见 git：浮钮曾锚视图底边、composer 底缘固定位，
+   均因盖输入框/盖行被撤回；QA 347 的固定锚点在离线横条现身时把按钮钉在
+   输入框上，QA 348 撤回后改锚 composer 顶缘；行内是唯一既不盖行、底带又
+   可用的位置。） */
+#composer-float-row, #ai-composer-float-row { display: flex; align-items: flex-start; gap: 8px;
+  height: 0; overflow: hidden; transition: height 0.15s ease; flex: none; }
+#composer:has(#btn-bottom:not(.hidden)) #composer-float-row,
+#composer:has(#back-to-reply:not(.hidden)) #composer-float-row { height: 44px; }
+#ai-composer:has(#btn-ai-bottom:not(.hidden)) #ai-composer-float-row { height: 44px; }
+#composer-float-row .btn, #ai-composer-float-row #btn-ai-bottom { flex: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
 
 #attach-bar, #ai-attach-bar { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; margin-bottom: 6px;
   background: var(--accent-soft); border-radius: 8px; font-size: 12.5px; }
@@ -1429,13 +1417,10 @@ section { display: flex; flex-direction: column; height: 100%; }
 .ai-conv-chip input { width: 130px; font: inherit;
   border-radius: 8px; padding: 2px 8px; }
 #btn-ai-new-conv { flex: none; }
-#btn-ai-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8;
-  border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
-  border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-/* QA 332：AI 页同款——按钮显示时列表留出 44px 专属条带，不盖消息行。
-   QA 353：与聊天页同款动态规则，见 #messages 处的 QA 353 注释（有钮时 44px、
-   无钮时 0；QA 340 的常驻 44px 已撤回）。 */
+#btn-ai-bottom { border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
+  border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer; }
+/* QA 356：AI 页同款行内浮钮行，见 #composer-float-row 处注释；absolute 定位与
+   44px 专属条带已撤回（阴影由行内共用规则给）。 */
 #ai-think-note { padding: 4px 14px; font-size: 11.5px; color: var(--muted); }
 /* v1.0.1 思考胶囊定版（用户点验效果图）：去掉裸勾选框，状态由胶囊
    自身表达——开=强调色实底+白字，关=弱化灰面+灰字。checkbox 本体按
