@@ -1330,7 +1330,18 @@ async function locateMessage(conversationId, messageId, colorHex) {
   } finally {
     // QA 312：只由最新一轮落旗——旧一轮被接管后提前返回，不许把
     // 新一轮的定位保护旗也清掉。
-    if (myGen === state.locateGen) state.locateInProgress = false;
+    if (myGen === state.locateGen) {
+      state.locateInProgress = false;
+      // QA 346：定位落点定后，按实际位置同步跟随——用户点引用是主
+      // 动离开最新，落在旧消息上时跟随须关；否则跟随仍为真，随后新
+      // 消息到达、迟加载图片定型、窗口恢复都会把视图抢回最新。
+      // 落在底部（回到回复到最新）时跟随保持开，新消息照常跟随。
+      const lc = isAi ? $("ai-messages") : $("messages");
+      if (lc) {
+        const ldist = lc.scrollHeight - lc.scrollTop - lc.clientHeight;
+        state.follow[isAi ? "ai" : "chat"] = ldist <= followTolerancePx(lc);
+      }
+    }
   }
   closeDrawer();
 }
@@ -1861,8 +1872,11 @@ function paintDateRail(seen) {
   const rail = $("date-rail");
   if (!rail) return;
   rail.innerHTML = "";
+  // QA 345：倒叙画点——最新日期在最上面、最旧在最下面；点按仍跳到
+  // 当天第一条消息（mid 不变）。两条建栏路径（DOM 行 / 全量消息）
+  // 都汇到此处，一处改即全覆盖。
   if (seen.size >= 2) {
-    for (const { ts, mid } of seen.values()) {
+    for (const { ts, mid } of [...seen.values()].reverse()) {
       const b = document.createElement("button");
       b.className = "rail-item";
       const dot = document.createElement("span");
@@ -1980,6 +1994,11 @@ function renderPinBar(pins, convId, bar) {
 function placeMenuAt(menu, x, y) {
   menu.style.visibility = "hidden";
   menu.classList.remove("hidden");
+  // QA 343：量自然宽——菜单若已贴在右缘，offsetWidth 会被视口剩余宽
+  // 夹住（比内容窄），文案变长后重定位仍量不到自然宽；先把 left/top
+  // 归零再量，可用量即内容自然宽，定位时再按自然宽钳回视口内。
+  menu.style.left = "0px";
+  menu.style.top = "0px";
   const w = menu.offsetWidth, h = menu.offsetHeight;
   menu.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 4)) + "px";
   menu.style.top = Math.max(4, Math.min(y, window.innerHeight - h - 4)) + "px";
@@ -4066,6 +4085,9 @@ function openAiChipMenu(chip, conv, x, y) {
         if (!b.dataset.armed) {
           b.dataset.armed = "1";
           b.textContent = I18N.t("chat.deleteItAllMessagesWillBeIncluded");
+          // QA 343：确认文案比原按钮长，菜单须按新文案重算宽并重定位，
+          // 否则靠右缘打开时可用宽不够、文案折行。
+          placeMenuAt(menu, x, y);
           return;
         }
         menu.classList.add("hidden");
@@ -4234,7 +4256,10 @@ function resnapIfFollowing() {
     // QA 333：跟随开着但尾部被裁时，挂载底不是真底——跳到真最新
     // （与旧行为一致：以前全量挂载时这里贴的就是真底）。
     if (key === "chat" && state.chatHasNewer) { jumpToLatestChat(); continue; }
-    const snap = () => { if (state.follow[key]) c.scrollTop = c.scrollHeight; };
+    // QA 346：三拍里的 rAF/180ms 延时拍只认 follow，不认定位旗——
+    // 定位开始前已排上的延时拍会在定位中途触发，把视图抢回最新。
+    // 延时拍也要认定位旗，定位期间一律不贴底。
+    const snap = () => { if (state.follow[key] && !state.locateInProgress) c.scrollTop = c.scrollHeight; };
     snap();
     requestAnimationFrame(snap);
     setTimeout(snap, 180);
@@ -7440,8 +7465,14 @@ async function initTitlebar() {
   // 主题快速切换（QA 334）：切到与当前生效主题相反的显式模式——system 态
   // 下点按即离开“跟随系统”（system+浅色→显式深色，system+深色→显式浅色），
   // 想回跟随系统走设置页三段开关。只调现有 requestTheme，无新增 plugin:* 调用。
-  $("tb-theme").addEventListener("click", () =>
-    requestTheme(domTheme() === "dark" ? "light" : "dark"));
+  // QA 342：动画进行中按进行中的目标取反——盖纱时 DOM 仍是旧主题，按
+  // domTheme() 算会算回同一端、被 requestTheme 的提前返回吞掉（盖纱中途
+  // 点按断不了）；揭纱时 DOM 已先翻，两边不对称。进行中取 Veil.target
+  // 的有效主题为准，停稳后仍按 domTheme()。
+  $("tb-theme").addEventListener("click", () => {
+    const cur = Veil.raf && Veil.target ? effTheme(Veil.target) : domTheme();
+    requestTheme(cur === "dark" ? "light" : "dark");
+  });
   $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); } });
   const toggleMax = async () => {
     const w = tbWindow(); if (!w) return;
