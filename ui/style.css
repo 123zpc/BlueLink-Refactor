@@ -37,6 +37,16 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
      will-change 曾加过：4x 节流 A/B 对照中途帧 p95 33.4→33.3ms 无变化，
      证实不生效，已删。 */
   color: var(--text); background: var(--bg); }
+/* QA 350：克隆层里的消息行不许用 content-visibility 占位。真列表的
+   .msg-row 是 content-visibility:auto + contain-intrinsic-size 72px，
+   占位只在行未渲染时生效；克隆行是全新节点、无“上次记住的尺寸”，
+   首帧一律按 72px 占位排（真高 63px 的短消息每行虚高 9px，越往下
+   错位越大，末条约 +37px），一两帧后真渲染才缩回 63px——揭纱开
+   头纱还是满幅、用户正看着深色克隆，气泡就这么跳一下，即本项
+   的“闪一下”。克隆层只活 1.2 秒且行数受窗口化挂载所限（聊天页
+   约 121 行），全量渲染成本可忽略；不碰 theme-instant，不脏全
+   量样式（QA 329 不回归）。 */
+#veil-overlay .msg-row { content-visibility: visible; }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
