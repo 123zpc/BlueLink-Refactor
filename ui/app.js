@@ -44,6 +44,11 @@ const state = {
   // 为 true；用户手势（滚轮/触摸/拖滚动条/键盘）一出立即置 false，
   // 不靠位置猜；恢复只由自滚回底/点回到最新/本人发送触发。
   follow: { chat: true, ai: true },
+  // QA 359：每容器最后一次 scroll 事件时的滚动锚点 { top, height, client }
+  // ——窗口恢复时判“真贴底”用。容差内上滑（follow 仍真）时锚点距底 >0，
+  // 恢复须按锚点还原阅读位置、不许三拍贴底；真贴底时锚点距底约 0，
+  // 恢复才贴底（新消息/图片定型仍贴得住，v1.0.4 #7 原用途不变）。
+  scrollAnchor: { chat: null, ai: null },
   aiWaitRows: {}, // #3：各消息容器当前的 AI 等待行（按 container.id 登记），问题行落库渲染时锚定到其正下方
   quoteFrom: null,
   favIds: new Set(),
@@ -4231,6 +4236,10 @@ function watchScrollDiscipline(el, key) {
   window.addEventListener("pointercancel", () => { barDragging = false; }); // 评审整改：指针被系统取消也要复位，否则 barDragging 永真、程序性变高会误停跟随
   el.addEventListener("scroll", () => {
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    // QA 359：记滚动锚点——每次 scroll 事件都记（程序贴底/跟随同样
+    // 触发 scroll），锚点恒为关窗前的最后位置；clientHeight 一并记，
+    // 恢复时用离开时的视口高判真贴底，关窗期间窗口尺寸变了也不误判。
+    state.scrollAnchor[key] = { top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight };
     if (dist <= followTolerancePx(el)) {
       state.follow[key] = true;
     } else if (barDragging || Date.now() - lastGestureAt < 500) {
@@ -4240,12 +4249,24 @@ function watchScrollDiscipline(el, key) {
 }
 watchScrollDiscipline($("messages"), "chat");
 watchScrollDiscipline($("ai-messages"), "ai");
+/** QA 359：恢复时判“真贴底”——按离开前的滚动锚点算距底，约 0 才算
+ * 贴底；容差内但非零（如上滑 3 行，距底 180px < 240px 容差）是有意
+ * 阅读位置，不许贴底。2px 容忍亚像素取整，一行气泡至少约 40px，
+ * 不会误判。无锚点（从未滚过）沿旧行为返回 true：跟随即贴底。
+ * 距底用锚点自带的 clientHeight 算——关窗期间窗口尺寸变了也不误判。 */
+function wasAtBottom(key) {
+  const a = state.scrollAnchor[key];
+  if (!a) return true;
+  return a.height - a.top - a.client <= 2;
+}
 /** 窗口恢复/重新获焦时把跟随中的容器重贴底（v1.0.4 验后 #7）：后台
  * 收到消息时追加只做一次同步贴底，可窗口隐藏/最小化期间 WebView2
  * 挂起布局、scrollHeight 停在旧值，图片等元素恢复后才定型变高，
  * 底就贴不住、看着像没跟随。恢复时按即时+rAF+180ms 三拍补贴；
  * 跟随已关（用户手势停过）绝不贴——滚动定版不破。容器内图片迟
- * 加载定型同理：load 后跟随开着就补一拍。 */
+ * 加载定型同理：load 后跟随开着就补一拍。
+ * QA 359：三拍贴底只在“真贴底”（锚点距底约 0）时做；容差内上滑
+ * （锚点距底 >0）按锚点还原离开时的阅读位置、不贴底。 */
 function resnapIfFollowing() {
   // QA 325：定位期间不重贴底——locateMessage 先调 switchView，switchView 调
   // 本函数会把滚动条三拍贴到旧内容的底部（“先滚一点”），再与定位的跳跃打架；
@@ -4256,6 +4277,13 @@ function resnapIfFollowing() {
     // QA 333：跟随开着但尾部被裁时，挂载底不是真底——跳到真最新
     // （与旧行为一致：以前全量挂载时这里贴的就是真底）。
     if (key === "chat" && state.chatHasNewer) { jumpToLatestChat(); continue; }
+    // QA 359：容差内上滑不贴底，按锚点还原阅读位置（单次还原；
+    // 视口上方图片迟定型会让内容略移，但绝不抢到底部）。
+    if (!wasAtBottom(key)) {
+      const a = state.scrollAnchor[key];
+      if (a) c.scrollTop = a.top;
+      continue;
+    }
     // QA 346：三拍里的 rAF/180ms 延时拍只认 follow，不认定位旗——
     // 定位开始前已排上的延时拍会在定位中途触发，把视图抢回最新。
     // 延时拍也要认定位旗，定位期间一律不贴底。
@@ -4273,8 +4301,10 @@ for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
   c.addEventListener("load", (e) => {
     // QA 325：定位期间不贴底（同 resnapIfFollowing：定位自己管滚动位置，
     // 窗口里图片迟加载定型时不许把滚动条抢到底部）。
-    if (e.target && e.target.tagName === "IMG" && state.follow[key] && !state.locateInProgress) {
-      requestAnimationFrame(() => { if (state.follow[key] && !state.locateInProgress) c.scrollTop = c.scrollHeight; });
+    // QA 359：同类——图片迟加载定型时只在真贴底才补贴，容差内上滑
+    // 阅读时不许把视图抢到底部。
+    if (e.target && e.target.tagName === "IMG" && state.follow[key] && !state.locateInProgress && wasAtBottom(key)) {
+      requestAnimationFrame(() => { if (state.follow[key] && !state.locateInProgress && wasAtBottom(key)) c.scrollTop = c.scrollHeight; });
     }
   }, true);
 }
