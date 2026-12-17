@@ -1,10 +1,12 @@
 // ⑧ 回归测试（v2.6.1）：文本查看器解码严格链。
-// 从 ui/app.js 抽出真实的 decodeTextBytes（不复制代码，防漂移），喂合成
+// 从 ui/app-shell.js 抽出真实的 decodeTextBytes（不复制代码，防漂移），喂合成
 // 文件：纯 GBK、UTF-8 混个别坏字节、纯 UTF-8 对照。
 // 用法：node qa/decode_regression.mjs（退出码 0 = 通过）
+// 注意（P2-1）：app.js 已拆成 app-core/chat/shell 三文件，
+// decodeTextBytes 与 utf8DamageCount 均在 app-shell.js。
 import { readFileSync } from "node:fs";
 
-const src = readFileSync(new URL("../ui/app.js", import.meta.url), "utf8");
+const src = readFileSync(new URL("../ui/app-shell.js", import.meta.url), "utf8");
 const start = src.indexOf("function decodeTextBytes(");
 const end = src.indexOf("\n}\n", start) + 3;
 if (start < 0) {

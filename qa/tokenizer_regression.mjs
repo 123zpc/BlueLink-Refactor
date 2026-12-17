@@ -1,23 +1,27 @@
 // ⑪ 回归测试（v2.6.1）：查看器高亮 tokenizer 死循环。
-// 从 ui/app.js 抽出真实的 tvTokenizeLine 及其依赖（TV_KW / esc /
-// tvTokenizeJson / tvTokenizeMarkup，不复制代码，防漂移），喂 v2.6.0
+// 从 ui/app-shell.js 抽出真实的 tvTokenizeLine 及其依赖（TV_KW /
+// tvTokenizeJson / tvTokenizeMarkup，esc 从 ui/app-core.js 抽出，
+// 不复制代码，防漂移），喂 v2.6.0
 // 会冻死界面的毒行：中文标识符、裸中文行、CSS 中文字体名、SQL 中文
 // 注释。每行必须毫秒级返回。
 // 用法：node qa/tokenizer_regression.mjs（退出码 0 = 通过）
+// 注意（P2-1）：app.js 已拆成 app-core/chat/shell 三文件，
+// esc 在 app-core.js，TV_KW 与 tokenizer 函数在 app-shell.js。
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
-const src = readFileSync(new URL("../ui/app.js", import.meta.url), "utf8");
-const kwStart = src.indexOf("const TV_KW = {");
-const endMark = src.indexOf("// ---------- 选择/复制", kwStart);
-const escStart = src.indexOf("function esc(");
-const escEnd = src.indexOf("\n}", escStart) + 2;
+const shellSrc = readFileSync(new URL("../ui/app-shell.js", import.meta.url), "utf8");
+const coreSrc = readFileSync(new URL("../ui/app-core.js", import.meta.url), "utf8");
+const kwStart = shellSrc.indexOf("const TV_KW = {");
+const endMark = shellSrc.indexOf("// ---------- 选择/复制", kwStart);
+const escStart = coreSrc.indexOf("function esc(");
+const escEnd = coreSrc.indexOf("\n}", escStart) + 2;
 if (kwStart < 0 || endMark < 0 || escStart < 0) {
   console.error("抽取失败：标记缺失（TV_KW / 选择复制节 / esc）");
   process.exit(1);
 }
 const code =
-  src.slice(escStart, escEnd) + "\n" + src.slice(kwStart, endMark);
+  coreSrc.slice(escStart, escEnd) + "\n" + shellSrc.slice(kwStart, endMark);
 const tvTokenizeLine = new Function(`${code}; return tvTokenizeLine;`)();
 
 const cases = [
