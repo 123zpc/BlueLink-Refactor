@@ -1345,12 +1345,18 @@ section { display: flex; flex-direction: column; height: 100%; }
    改定高 44px + 顶对齐 + padding-top: 6px（胶囊顶缘固定 6px，与内容区
    高度无关）；bar 内边距收为 2px，总高仍 49px；有滚动条时内容区
    44−6−6=32px，胶囊底缘 6+31.38=37.38 ≤ 6+32=38px，不裁切。
-   QA 349：overflow-x: auto 会让 overflow-y 算成 auto；经典模式下横向
-   滚动条占掉底部 6px，clientHeight 44→38，胶囊底缘 37.38 只余 0.63px，
-   Windows 上胶囊稍高（字体行高）即纵向溢出、冒出上下滚动条。故显式
+   QA 349：overflow-x: auto 会让 overflow-y 算成 auto；故显式
    overflow-y: hidden——本列表只横向滚动，纵向永不滚动，任何状态下
-   都不出现纵向滚动条；胶囊底缘仍在可见区内，不裁切。 */
-#ai-conv-list { display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; flex: 1; scrollbar-width: thin;
+   都不出现纵向滚动条。
+   QA 349（根因）：上条“6px”算术是错的——#ai-conv-list 上同时写了
+   scrollbar-width: thin 与 scrollbar-color，二者在 Chromium 里会接管
+   滚动条、使 ::-webkit-scrollbar { height: 6px } 失效，实测经典模式
+   下横向滚动条实际 10px（只留 scrollbar-color 时 15px），clientHeight
+   44−10=34 < 37.38，纵向溢出 3.38px 于是冒出纵向滚动条。本修删掉
+   #ai-conv-list 上的 scrollbar-width / scrollbar-color，改回 webkit
+   规则说了算（实测 6px），clientHeight 回到 38px，余量 0.62px。
+   两修共存：删属性修根因、overflow-y: hidden 兜底。 */
+#ai-conv-list { display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; flex: 1;
   height: 44px; align-items: flex-start; padding-top: 6px; }
 /* #5 会话条美化（v2.6.5）：胶囊从素面细边改成有层次的药丸——未选是
    浅底+中性字，悬停微抬，选中用强调色实底白字（远看一眼能认出当前
@@ -1488,8 +1494,12 @@ section { display: flex; flex-direction: column; height: 100%; }
 
 /* #3 AI 会话条：细滚动条（常态弱化、悬停加深）；拖拽中的胶囊半透明。
    v2.6.6 #6：容器补 min-width:0 允许在 flex 行内收缩出滚动（此前
-   溢出胶囊被挤出不可达）；滚轮纵向滚动转横向（JS 接管，见 app.js）。 */
-#ai-conv-list { min-width: 0; scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+   溢出胶囊被挤出不可达）；滚轮纵向滚动转横向（JS 接管，见 app.js）。
+   QA 350：此处原有的 scrollbar-width: thin 与 scrollbar-color 已删——
+   二者在 Chromium 里接管滚动条、使下面 ::-webkit-scrollbar 的 6px
+   失效（实测 thin→10px、只留 color→15px），是纵向滚动条的根因；
+   细滚动条外观仍由 webkit 规则（高 6px、滑块色）保证。 */
+#ai-conv-list { min-width: 0; }
 #ai-conv-list::-webkit-scrollbar { height: 6px; }
 #ai-conv-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 #ai-conv-list:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
