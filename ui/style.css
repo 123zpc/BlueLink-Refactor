@@ -908,15 +908,20 @@ section { display: flex; flex-direction: column; height: 100%; }
   border-left-color: rgba(255, 255, 255, 0.65); }
 .msg-row.me .quote-block:hover { border-left-color: #fff; }
 /* 回到底部/回跳原消息：同款浮动圆钮，定位与阴影共用一份，只差 bottom。
-   QA 332：旧写法用固定 bottom（118/160px）锚在整个视图底边，输入框一长
-   高（单行 76px→满长 170–206px）就把按钮整个吞进输入框区，常规态也浮
-   在消息列表底部条带上盖住己方气泡（rig 实测盖 83×30px）。现改锚到输入
-   框顶：按钮是输入框区的子元素，bottom: calc(100% + 12px) 永远在其顶缘
-   上 12px，输入框再长也吞不掉。back-to-reply 叠放位 54px（12+钮高 32+
-   间距 10）；#btn-bottom 藏着时（引用模式常态）降回主位 12px。 */
-#back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-#back-to-reply { bottom: calc(100% + 54px); }
-#chat-view:has(#btn-bottom.hidden) #back-to-reply { bottom: calc(100% + 12px); }
+   QA 347：旧写法锚到 composer 顶缘（bottom: calc(100% + 12px)），输入框一变高
+   （多行输入、代码检测横条，composer 可到 260px）顶缘上移，按钮被一起顶到
+   消息区中间（rig 实测：超多行+横条态按钮底缘在视口底上方 314/272px，顶缘
+   y=454，正贴在被压短的消息区底缘下，看着像飘在 SQL 消息上）。现改锚到
+   composer 底缘固定位置：按钮底缘在视口底上方 86px（单钮）/128px（双钮上层），
+   不跟 composer 顶缘走，输入框再高按钮也待在正常位置。QA 332 的教训已保留：
+   浮钮显示时 #messages 仍留 44/86px 专属条带（见下），常规态按钮坐在列表视口
+   之外，不盖任何消息行；输入框很高的状态下按钮会叠在输入框区上（用户正上滑
+   看消息、未在输入，不挡打字），属可接受 trade-off。back-to-reply 叠放位
+   128px（86+钮高 32+间距 10）；#btn-bottom 藏着时（引用模式常态）降回主位 86px。
+   与 QA 340 并排布局的合并点：并排时两钮同在 86px 主位，right 分 18/155px。 */
+#back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: 86px; z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
+#back-to-reply { bottom: 128px; }
+#chat-view:has(#btn-bottom.hidden) #back-to-reply { bottom: 86px; }
 /* QA 332：浮钮显示时给列表留出专属条带——列表视口底缘抬到浮钮带之上，
    浮钮坐在列表视口之外的 44px 空隙里，任何滚动位置下都不盖任何消息行。
    margin 只改视口高度、不改内容高度，scrollHeight / scrollTop / 落点
