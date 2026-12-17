@@ -2123,6 +2123,70 @@ fn open_file(path: String) -> Result<String, String> {
     }
 }
 
+/// QA 354：把文本查看器弹到独立系统窗口（边看边聊）。
+/// 新窗口与主窗口同源（index.html），靠初始化脚本注入 __VIEWER_REQ__
+/// 进入查看器模式，复用同一套 TV 文本模型/查找/格式化逻辑，不另写分叉。
+/// 位置按主窗口右下级联错开，避免完全重叠；建窗失败返回原文，前端报出。
+#[tauri::command]
+fn open_viewer_window(app: tauri::AppHandle, path: String, name: String) -> Result<String, String> {
+    use tauri::{Manager, WebviewUrl};
+    static VIEWER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = VIEWER_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let label = format!("viewer-{n}");
+    let req = serde_json::json!({ "path": path, "name": name, "label": label });
+    let init_script = format!(
+        "window.__VIEWER_REQ__={};",
+        serde_json::to_string(&req).map_err(|e| e.to_string())?
+    );
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App("index.html".into()))
+            .title(&name)
+            .inner_size(1000.0, 650.0)
+            .min_inner_size(600.0, 400.0)
+            .decorations(true)
+            .initialization_script(&init_script);
+    // 级联位置：主窗口右下错开 48px 起，每多一个已开的查看器窗口再加 48px；
+    // 取不到主窗口位置时居中。注意：outer_position 是物理像素，position
+    // 要逻辑像素，须按主窗口缩放换算。
+    if let Some(main) = app.get_webview_window("main") {
+        if let Ok(pos) = main.outer_position() {
+            let count = app
+                .webview_windows()
+                .keys()
+                .filter(|l| l.starts_with("viewer-"))
+                .count() as i32;
+            let off = 48 + 48 * count;
+            let scale = main.scale_factor().unwrap_or(1.0);
+            builder = builder.position((pos.x + off) as f64 / scale, (pos.y + off) as f64 / scale);
+        } else {
+            builder = builder.center();
+        }
+    } else {
+        builder = builder.center();
+    }
+    builder.build().map_err(|e| e.to_string())?;
+    Ok(label)
+}
+
+/// QA 354：查看器窗口内关闭自己。前端 window 插件未给查看器窗口授权
+/// （capability 只覆 main 窗口），故走核心命令由 Rust 侧关窗；主窗口
+/// 的遮罩关闭不走这里（只藏遮罩，不调此命令）。
+#[tauri::command]
+fn close_viewer_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.close().map_err(|e| e.to_string())
+}
+
+/// QA 354：关掉所有查看器弹出窗口（label 前缀 viewer-）。主窗口关闭
+/// （藏托盘/退出）时调用，不留孤儿窗口；弹出窗口自己关闭不走这里。
+fn close_viewer_windows(main: &tauri::WebviewWindow) {
+    use tauri::Manager as _;
+    for (label, win) in main.app_handle().webview_windows() {
+        if label.starts_with("viewer-") {
+            let _ = win.close();
+        }
+    }
+}
+
 /// 文本查看器的数据上限（v2.6.2 修订）：#9 定版——文本/代码大文件
 /// 在查看器内降级打开（关高亮+虚拟渲染），不再以 10MB 为由回退
 /// 系统打开（脚本类回退系统打开等于执行）。上限放宽到 100MB，
@@ -4558,9 +4622,12 @@ fn main() {
                     // 再走，拦下关闭、优雅退出接管（与托盘退出同路）。
                     if let Some(window) = app.get_webview_window("main") {
                         let handle = app.handle().clone();
+                        let win = window.clone();
                         window.on_window_event(move |event| {
                             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                                 api.prevent_close();
+                                // QA 354：退出前先关掉所有查看器弹出窗口，不留孤儿窗口。
+                                close_viewer_windows(&win);
                                 graceful_quit(&handle);
                             }
                         });
@@ -4572,6 +4639,8 @@ fn main() {
                         window.on_window_event(move |event| {
                             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                                 api.prevent_close();
+                                // QA 354：主窗口藏到托盘时一并关掉所有查看器弹出窗口，不留孤儿窗口。
+                                close_viewer_windows(&win);
                                 // #5：hide 成功才记「曾隐藏到托盘」（失败还
                                 // 置位会让下次普通获焦误发 window-restored，
                                 // 第三方评审采纳）；恢复获焦时补发该信号
@@ -4701,6 +4770,8 @@ fn main() {
             read_text_file,
             allow_asset_file,
             open_file,
+            open_viewer_window,
+            close_viewer_window,
             reveal_file,
             copy_file_as,
             copy_file_to_clipboard,

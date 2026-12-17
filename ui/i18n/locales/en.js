@@ -670,6 +670,8 @@ I18N.register("en", {
     "viewer.nextImage": "Next (→)",
     "viewer.noResults": "No results",
     "viewer.noTimestampFoundA10Or13DigitNumber": "No timestamp found (a 10- or 13-digit number)",
+    "viewer.popOutFailed": "Failed to pop out a new window: {v}",
+    "viewer.popOutToNewWindow": "Pop out to a new window (read on a second monitor while chatting)",
     "viewer.prevImage": "Previous (←)",
     "viewer.theFileIsLargeItWasOpenedInPlainTextModeSyntaxHighlightingOff": "The file is large. It was opened in plain text mode (syntax highlighting off)",
     "viewer.theFileIsTooLargeOver100MbItHasBeenLocatedInTheFolderPleaseUseA": "The file is too large (over 100 MB). It has been located in the folder. Please use a professional tool to view it",

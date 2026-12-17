@@ -7484,7 +7484,37 @@ async function initTitlebar() {
 }
 
 // ---------- 启动 ----------
+// QA 354：独立查看器窗口的启动——复用同一套查看器逻辑（TV 模型/查找/
+// 格式化/复制全文），不走主界面的连接、会话、事件订阅与拖放。
+// 改名不给入口（TV.msgId 为空，改名按钮自动隐藏）；弹出按钮在新窗口里
+// 无意义，一并藏掉。
+async function initViewerWindow() {
+  const req = window.__VIEWER_REQ__;
+  I18N.initLocale();
+  I18N.applyStatic(document);
+  const bootTheme = localStorage.getItem("bl-theme") || "system";
+  if (bootTheme !== "system") document.documentElement.setAttribute("data-theme", bootTheme);
+  applyTheme(bootTheme);
+  // 启动外壳 z-9999 会盖住查看器，查看器模式下直接摘掉。
+  const splash = $("splash");
+  if (splash) splash.remove();
+  $("viewer-popout").classList.add("hidden");
+  document.title = req.name || "BlueLink";
+  // 右键默认菜单在查看器里无用（浏览器式 Back/Reload/Inspect），与主界面
+  // 同口径屏蔽，输入框内保留（查找框粘贴）。
+  document.addEventListener("contextmenu", (e) => {
+    const t = e.target;
+    if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    e.preventDefault();
+  });
+  await openTextViewer({ name: req.name, path: req.path }, null);
+}
+
 (async function init() {
+  // QA 354：查看器模式（独立弹出窗口）——只初始化查看器，不走主界面。
+  // 注意：init 在脚本求值中途同步跑到这里，后面的顶层 let（如 viewerMode、
+  // TV）还没初始化，直接调 openTextViewer 会撞 TDZ；用微任务推迟到求值完成后再跑。
+  if (window.__VIEWER_REQ__) { queueMicrotask(() => { initViewerWindow().catch((e) => console.error(e)); }); return; }
   // QA 323：语言偏好先行（无保存值默认中文），静态文案按偏好回填；
   // 切换语言时经 onLocaleChange 走 rerenderAll 全界面重绘。
   I18N.initLocale();
@@ -8087,6 +8117,11 @@ function showViewer(mode, title, sub) {
 }
 function closeViewer() {
   viewerRenameHide();
+  // QA 354：查看器模式（独立窗口）下关闭即关窗；主窗口遮罩模式照旧只藏遮罩。
+  if (window.__VIEWER_REQ__) {
+    invoke("close_viewer_window").catch(() => {});
+    return;
+  }
   $("viewer").classList.add("hidden");
   // 关闭即释放：停播并摘掉媒体/图片源，文本模型整体丢弃
   for (const id of ["viewer-video", "viewer-audio"]) {
@@ -8099,6 +8134,17 @@ function closeViewer() {
   viewerMode = null;
 }
 $("viewer-close").addEventListener("click", closeViewer);
+// QA 354：顶栏“弹出”按钮——把当前文本弹到独立系统窗口（可拖到副屏边看边聊），
+// 主窗口遮罩随之关闭；建窗失败报原文、遮罩保持打开（文本仍在原处可继续看）。
+$("viewer-popout").addEventListener("click", async () => {
+  if (viewerMode !== "text" || !TV.path) return;
+  try {
+    await invoke("open_viewer_window", { path: TV.path, name: TV.name });
+    closeViewer();
+  } catch (e) {
+    showToast(I18N.t("viewer.popOutFailed", { v: String(e) }));
+  }
+});
 document.addEventListener("keydown", (e) => {
   if ($("viewer").classList.contains("hidden")) return;
   if (e.key === "Escape") {
@@ -8344,6 +8390,8 @@ async function openTextViewer(info, msgId) {
   showViewer("text", info.name, I18N.t("viewer.loading"));
   tvReset();
   TV.name = info.name;
+  // QA 354：记住文件路径——顶栏“弹出”按钮要把它传给新窗口。
+  TV.path = info.path;
   // #8：记住来源消息 id——查看器改名要落到这条消息的文件身份上；
   // 没有来源消息（理论上不存在此路径）时不给改名入口
   TV.msgId = msgId || null;

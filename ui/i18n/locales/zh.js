@@ -670,6 +670,8 @@ I18N.register("zh", {
     "viewer.nextImage": "下一张 (→)",
     "viewer.noResults": "无结果",
     "viewer.noTimestampFoundA10Or13DigitNumber": "没有找到时间戳（10 或 13 位数字）",
+    "viewer.popOutFailed": "弹出新窗口失败：{v}",
+    "viewer.popOutToNewWindow": "弹出到新窗口（可在副屏边看边聊）",
     "viewer.prevImage": "上一张 (←)",
     "viewer.theFileIsLargeItWasOpenedInPlainTextModeSyntaxHighlightingOff": "文件较大，已以纯文本模式打开（关闭语法高亮）",
     "viewer.theFileIsTooLargeOver100MbItHasBeenLocatedInTheFolderPleaseUseA": "文件过大（超过 100 MB），已在文件夹中定位，请用专业工具查看",
