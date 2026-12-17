@@ -3,6 +3,9 @@
 // 验证：标题/粗体/列表/分隔线/链接渲染、原始 HTML 被转义不注入、代码块
 // 带语言名与复制按钮且暂存的是原始代码、流式半截围栏（未闭合）容错。
 // 用法：node qa/markdown_regression.mjs（退出码 0 = 通过）
+// 注意（P1-5）：QA 323 后 md() 的代码块头引用 I18N.t（common.copy /
+// common.code），抽取片段不含 I18N 定义，故注入与中文语言包一致的
+// 最小桩，只覆盖抽取片段实际用到的两个 key；断言逻辑不动。
 import { readFileSync } from "node:fs";
 
 const src = readFileSync(new URL("../ui/app.js", import.meta.url), "utf8");
@@ -16,9 +19,12 @@ if (escStart < 0 || mdStart < 0 || mdEnd < 0) {
 }
 const code =
   src.slice(escStart, escEnd) + "\n" + src.slice(mdStart, mdEnd);
+// 最小桩：值与 ui/i18n/locales/zh.js 中文语言包一致
+const I18N_STUB = { t: (k) => ({ "common.copy": "复制", "common.code": "代码" })[k] ?? k };
 const { md, MD_CODE_BLOCKS } = new Function(
+  "I18N",
   `${code}; return { md, MD_CODE_BLOCKS };`
-)();
+)(I18N_STUB);
 
 let fail = 0;
 function check(name, cond, detail = "") {

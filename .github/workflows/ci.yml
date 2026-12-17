@@ -30,3 +30,24 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 单元与集成测试
         run: cargo test --workspace
+
+  # P1-5：qa/*.mjs 四个 JS 回归脚本此前只在本地跑，回归靠人工发现。
+  # 脚本均为纯 Node（无浏览器、无原生依赖，只读 ui/app.js 与
+  # ui/classify.js），与平台无关，故只在 ubuntu 上跑一遍；与 Rust
+  # 矩阵并行，不拉长关键路径。四脚本串行跑，避免互相干扰。
+  qa-regression:
+    name: JS 回归脚本（qa/*.mjs）
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: JS 回归脚本（串行）
+        run: |
+          node qa/classify-test.mjs
+          node qa/decode_regression.mjs
+          node qa/markdown_regression.mjs
+          node qa/tokenizer_regression.mjs
