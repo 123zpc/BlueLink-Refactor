@@ -2741,7 +2741,10 @@ fn refresh_clipboard_hotkey(app: &AppHandle, node: &Arc<Node>) {
     } else {
         None
     };
-    let mut active = CLIP_HOTKEY_ACTIVE.lock().unwrap();
+    let mut active = CLIP_HOTKEY_ACTIVE.lock().unwrap_or_else(|e| {
+        bluelink_services::log_line("clipboard", "快捷键状态锁中毒，已取回数据继续运行");
+        e.into_inner()
+    });
     if *active == want {
         return;
     }
