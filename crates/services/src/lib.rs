@@ -1944,6 +1944,10 @@ pub struct Node {
     download_dir: std::sync::RwLock<PathBuf>,
     /// 默认保存目录（数据目录下的 downloads），「恢复默认」时回到这里。
     default_download_dir: PathBuf,
+    /// asset 白名单（P0-2）：规范化后的文件绝对路径集——本机已发送文件
+    /// 的原路径与已接收文件的落地路径。allow_asset_file 只放行该集合
+    /// 或接收目录下的文件，绝不因前端传任意路径就放行本机文件。
+    asset_allowed: std::sync::RwLock<std::collections::HashSet<PathBuf>>,
     /// 默认日志目录（数据目录下的 logs），日志目录「恢复默认」时回到这里。
     default_log_dir: PathBuf,
     peer: Mutex<Option<Arc<PeerSession>>>,
@@ -2103,6 +2107,15 @@ mod transport_addr_tests {
     }
 }
 
+/// 路径是否落在任一根目录下（P0-2：asset 白名单的纯判定）。
+/// 按路径段逐段比对，所以兄弟前缀目录（如 downloads_evil 之于
+/// downloads）不会误判为子目录。调用方必须先把 target 与 roots
+/// 都规范化（canonicalize）再传进来——未规范化的 `..` 段在这里
+/// 是看不出来的，穿越拦截靠规范化那一步。
+pub fn is_path_under_roots(target: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|r| target.starts_with(r))
+}
+
 impl Node {
     /// 创建节点。identity_path 中持久化设备 ID，保证重启后连接码不变。
     pub fn new(data_dir: &Path, device_name: &str) -> Result<Arc<Self>, ServiceError> {
@@ -2222,12 +2235,13 @@ impl Node {
             }
         };
         let (events, _) = broadcast::channel(512);
-        Ok(Arc::new(Self {
+        let node = Arc::new(Self {
             device_id,
             device_name: device_name.to_string(),
             storage,
             download_dir: std::sync::RwLock::new(download_dir),
             default_download_dir,
+            asset_allowed: std::sync::RwLock::new(std::collections::HashSet::new()),
             default_log_dir,
             peer: Mutex::new(None),
             events,
@@ -2259,7 +2273,17 @@ impl Node {
             reconnect_dialer: Mutex::new(None),
             reconnect_suppress: Mutex::new(HashMap::new()),
             fault_history: Mutex::new(HashMap::new()),
-        }))
+        });
+        // P0-2：预热 asset 白名单——文件表里登记的路径（本机已发送文件
+        // 的原路径、已接收文件的落地路径）规范化后记入，重启后历史图
+        // 片仍可预览；接收目录本身另作根目录放行。预热失败不影响启
+        // 动（本次会话内新收/新发的照常登记）。
+        if let Ok(paths) = node.storage.list_file_paths() {
+            for p in &paths {
+                node.register_asset_path(Path::new(p));
+            }
+        }
+        Ok(node)
     }
 
     /// 本机连接码。
@@ -2273,6 +2297,39 @@ impl Node {
             .read()
             .map(|d| d.clone())
             .unwrap_or_else(|_| self.default_download_dir.clone())
+    }
+
+    /// 登记一条 asset 白名单路径（P0-2）：仅规范化后真实存在的文件
+    /// 才记入，不存在的路径直接丢弃，调用方无需处理结果。
+    pub fn register_asset_path(&self, path: &Path) {
+        if let Ok(canon) = std::fs::canonicalize(path) {
+            if let Ok(mut set) = self.asset_allowed.write() {
+                set.insert(canon);
+            }
+        }
+    }
+
+    /// asset 协议放行判定（P0-2）：目标路径规范化后，必须落在接收
+    /// 目录下，或在已登记的白名单（本机已发送/已接收文件的原路径）
+    /// 里；其余一律拒绝。规范化失败（文件不存在）或锁中毒都按拒绝
+    /// 处理，绝不放行。符号链接逃逸靠规范化拦截：链接在目录内但
+    /// 指向目录外时，规范化后的路径不在根下也不在白名单里。
+    pub fn is_asset_allowed(&self, path: &Path) -> bool {
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let root = self.download_dir();
+        let roots: Vec<PathBuf> = match std::fs::canonicalize(&root) {
+            Ok(c) => vec![c],
+            Err(_) => vec![root],
+        };
+        if is_path_under_roots(&target, &roots) {
+            return true;
+        }
+        self.asset_allowed
+            .read()
+            .map(|set| set.contains(&target))
+            .unwrap_or(false)
     }
 
     /// 修改保存目录：传 None 恢复默认。目录会被创建并持久化到设置，立即生效。
@@ -5284,6 +5341,8 @@ impl Node {
             path: path.to_string_lossy().to_string(),
             mime: None,
         })?;
+        // P0-2：已发送文件的原路径记入 asset 白名单，气泡/查看器预览才放行。
+        self.register_asset_path(path);
         let mut msg = Message {
             id: new_id(),
             conversation_id: session.conversation_id.clone(),
@@ -6767,6 +6826,10 @@ impl Node {
             }
         }
         if ok {
+            if !st.update_pkg {
+                // P0-2：刚落地的文件记入 asset 白名单（改了保存目录后旧文件仍可预览）。
+                self.register_asset_path(&final_path);
+            }
             self.emit(Event::TransferState {
                 transfer_id: transfer_id.clone(),
                 state: "done".into(),
@@ -12456,6 +12519,114 @@ mod p0_1_path_tests {
             .join(name);
         assert!(landed.exists(), "中文名文件应落盘：{}", landed.display());
         assert_eq!(std::fs::read(&landed).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+
+#[cfg(test)]
+mod asset_allow_tests {
+    use super::*;
+
+    fn temp_node(name: &str) -> (Arc<Node>, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("bl-asset-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        (node, base)
+    }
+
+    #[test]
+    fn is_path_under_roots_basic() {
+        let roots = vec![PathBuf::from("/data/downloads")];
+        // 正常子文件放行（含多级子目录）
+        assert!(is_path_under_roots(
+            Path::new("/data/downloads/a.jpg"),
+            &roots
+        ));
+        assert!(is_path_under_roots(
+            Path::new("/data/downloads/2026-12-17/a.jpg"),
+            &roots
+        ));
+        // 根目录本身放行
+        assert!(is_path_under_roots(Path::new("/data/downloads"), &roots));
+        // 目录外拒绝
+        assert!(!is_path_under_roots(Path::new("/etc/passwd"), &roots));
+        assert!(!is_path_under_roots(Path::new("/data/other/a.jpg"), &roots));
+        // 兄弟前缀目录拒绝（downloads_evil 不是 downloads 的子目录）
+        assert!(!is_path_under_roots(
+            Path::new("/data/downloads_evil/a.jpg"),
+            &roots
+        ));
+        // 多根：落在第二根下放行、落在根外拒绝
+        let roots2 = vec![PathBuf::from("/a"), PathBuf::from("/b")];
+        assert!(is_path_under_roots(Path::new("/b/x"), &roots2));
+        assert!(!is_path_under_roots(Path::new("/c/x"), &roots2));
+    }
+
+    #[test]
+    fn node_allows_download_dir_and_registered_paths() {
+        let (node, base) = temp_node("allow");
+        let dl = node.download_dir();
+        // 接收目录下的文件放行
+        let recv = dl.join("2026-12-17").join("pic.jpg");
+        std::fs::create_dir_all(recv.parent().unwrap()).unwrap();
+        std::fs::write(&recv, b"x").unwrap();
+        assert!(node.is_asset_allowed(&recv));
+        // 目录外文件拒绝
+        let outside = base.join("other").join("evil.txt");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(!node.is_asset_allowed(&outside));
+        // 兄弟前缀目录拒绝
+        let sib = base.join("downloads_evil").join("x.jpg");
+        std::fs::create_dir_all(sib.parent().unwrap()).unwrap();
+        std::fs::write(&sib, b"x").unwrap();
+        assert!(!node.is_asset_allowed(&sib));
+        // 登记后放行（模拟已发送文件的原路径）
+        node.register_asset_path(&outside);
+        assert!(node.is_asset_allowed(&outside));
+        // 不存在的文件拒绝（规范化失败）
+        assert!(!node.is_asset_allowed(&base.join("no-such-file.jpg")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn node_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let (node, base) = temp_node("symlink");
+        let dl = node.download_dir();
+        let outside = base.join("secret.txt");
+        std::fs::write(&outside, b"s").unwrap();
+        let link = dl.join("link.txt");
+        symlink(&outside, &link).unwrap();
+        // 链接在接收目录内，但规范化后指向目录外，必须拒绝
+        assert!(!node.is_asset_allowed(&link));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn node_preloads_registered_paths_from_db() {
+        let (node, base) = temp_node("preload");
+        // 模拟一条已发送文件的记录（原路径在接收目录外）
+        let sent = base.join("photos").join("sent.jpg");
+        std::fs::create_dir_all(sent.parent().unwrap()).unwrap();
+        std::fs::write(&sent, b"x").unwrap();
+        node.storage
+            .save_file(&FileMeta {
+                id: "f-preload".to_string(),
+                name: "sent.jpg".to_string(),
+                size: 1,
+                sha256: String::new(),
+                path: sent.to_string_lossy().to_string(),
+                mime: None,
+            })
+            .unwrap();
+        // 重建节点：预热应把该路径记入白名单
+        drop(node);
+        let node2 = Node::new(&base, "测试机").expect("重建节点");
+        assert!(node2.is_asset_allowed(&sent));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

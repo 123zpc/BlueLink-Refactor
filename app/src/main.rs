@@ -2225,10 +2225,19 @@ fn read_text_file(path: String) -> Result<TextFileView, String> {
 
 /// 把一个本地文件登记进 asset 协议可见范围（v2.6.0 查看器用）：
 /// 图片/音视频经 convertFileSrc 直读本地文件，不经内存拷贝。
-/// 协议范围默认不开大口子，这里按文件逐个放行。
+/// P0-2：只放行白名单内的文件——接收目录下的文件，或文件表里登记过
+/// 的已发送/已接收文件原路径；其余（包括符号链接逃逸）一律拒绝，
+/// 绝不因前端传入任意路径就放行本机文件。
 #[tauri::command]
-fn allow_asset_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
+fn allow_asset_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), String> {
     use tauri::Manager as _;
+    if !state.node.is_asset_allowed(std::path::Path::new(&path)) {
+        return Err("拒绝访问：该文件不在允许预览的范围内".into());
+    }
     app.asset_protocol_scope()
         .allow_file(std::path::Path::new(&path))
         .map_err(|e| e.to_string())
