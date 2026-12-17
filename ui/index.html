@@ -681,7 +681,8 @@
         <button data-i18n="file.save" id="viewer-rename-ok" class="btn small-btn">保存</button>
         <button data-i18n="common.cancel" id="viewer-rename-cancel" class="btn small-btn">取消</button>
       </span>
-      <span class="flex-spacer"></span>
+      <!-- QA 355：顶栏空白处挂拖拽区（查看器全屏盖住标题栏后窗口仍可拖动；按钮是兄弟元素、不在拖拽区内） -->
+      <span class="flex-spacer" data-tauri-drag-region="deep"></span>
       <span id="viewer-tools" class="hidden">
         <span id="viewer-fmt-wrap">
           <button data-i18n="viewer.formatMenu" data-i18n-title="viewer.formatAndQuickActionsDisplayOnlyTheOriginalTextIsUnchanged" id="viewer-fmt-btn" class="btn small-btn" title="格式化与快捷处理（只改显示，原文不动）">格式化 ▾</button>
