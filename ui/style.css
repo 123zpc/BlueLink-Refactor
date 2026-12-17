@@ -830,6 +830,14 @@ section { display: flex; flex-direction: column; height: 100%; }
 .settings-body, #viewer-scroll, #search-results, #ribbon-list, #pin-list, #ai-pin-list,
 #update-notes, .page-list, .field textarea, #bt-device-list, .connect-side, #date-rail {
   scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+/* QA 341：#messages 滚动条平时隐藏、悬浮才显示（只改 #messages，
+   #ai-messages 不动——用户只点了右侧消息列表）。透明 thumb + 透明
+   track，宽度仍 8px，不引起内容重排；Firefox 用 scrollbar-color 同口径。 */
+#messages::-webkit-scrollbar-thumb { background: transparent; }
+#messages::-webkit-scrollbar-track { background: transparent; }
+#messages:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
+#messages { scrollbar-color: transparent transparent; }
+#messages:hover { scrollbar-color: var(--border-strong) transparent; }
 
 /* ===== v2.1.0：列表收起 / 长文本折叠 / 文档提示条 / 拖放层 / 标签彩签 ===== */
 .msg-text.collapsed { max-height: 168px; overflow: hidden; }
@@ -904,8 +912,15 @@ section { display: flex; flex-direction: column; height: 100%; }
    高（单行 76px→满长 170–206px）就把按钮整个吞进输入框区，常规态也浮
    在消息列表底部条带上盖住己方气泡（rig 实测盖 83×30px）。现改锚到输入
    框顶：按钮是输入框区的子元素，bottom: calc(100% + 12px) 永远在其顶缘
-   上 12px，输入框再长也吞不掉。QA 340：双钮由叠放改并排（见下），不再
-   有 54px 叠放位。 */
+   上 12px，输入框再长也吞不掉。
+   QA 347/348：QA 347 曾改锚到 composer 底缘固定位置（86/128px），只在
+   输入框单行时正确，输入框一变高就把按钮钉在输入框上（rig 实测：5 行
+   输入两钮盖输入框 1554/2858px²；离线横条单现回到底部也盖 2858/
+   1082px²）。离线横条在输入行之下、不顶输入行下移，是历史场景特有的
+   触发条件；鼠标悬浮与否无关。QA 348 已撤回固定锚点，改回此顶缘锚点——
+   它是唯一在任何输入框高度下都不盖输入框、横条与消息行的位置；输入框
+   很高时按钮跟着顶缘上移、看着位置偏高，但不盖任何内容。
+   QA 340：双钮由叠放改并排（见下），不再有 54px 叠放位。 */
 #back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
 /* QA 340：双钮并排——两钮同处 12px 主位，back-to-reply 移到 btn-bottom 左侧，
    不再叠放要 86px 纵向空间；配合 #messages 常驻 44px，双钮态滑块也不动。
@@ -1321,12 +1336,17 @@ section { display: flex; flex-direction: column; height: 100%; }
 
 #ai-view { position: relative; }
 /* ㉕ AI 页内会话条：横向列出全部 AI 会话，当前高亮，双击改名 */
-#ai-conv-bar { display: flex; align-items: center; gap: 8px; padding: 5px 24px;
+#ai-conv-bar { display: flex; align-items: center; gap: 8px; padding: 2px 24px;
   border-bottom: 1px solid var(--border); background: var(--panel); }
 /* QA 335：列表定高 38px（胶囊约 31px + 横向滚动条 6px），滚动条出现与否
-   组件高度不变；bar 纵向内边距由 8px 收为 5px 补偿，总高仍为 49px。 */
+   组件高度不变；bar 纵向内边距由 8px 收为 5px 补偿，总高仍为 49px。
+   QA 344：定高 38px + align-items: center 是相对内容区居中，经典滚动条
+   占掉底部 6px 后内容区 38→32px，胶囊顶缘 3.31→0.31px、上移 3px。
+   改定高 44px + 顶对齐 + padding-top: 6px（胶囊顶缘固定 6px，与内容区
+   高度无关）；bar 内边距收为 2px，总高仍 49px；有滚动条时内容区
+   44−6−6=32px，胶囊底缘 6+31.38=37.38 ≤ 6+32=38px，不裁切。 */
 #ai-conv-list { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: thin;
-  height: 38px; align-items: center; }
+  height: 44px; align-items: flex-start; padding-top: 6px; }
 /* #5 会话条美化（v2.6.5）：胶囊从素面细边改成有层次的药丸——未选是
    浅底+中性字，悬停微抬，选中用强调色实底白字（远看一眼能认出当前
    会话），带小圆点标记；圆角与字阶与全应用胶囊口径一致。 */
