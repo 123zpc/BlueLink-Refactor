@@ -803,6 +803,21 @@ fn sanitize_received_filename(raw: &str) -> Result<String, ServiceError> {
     Ok(prefix_reserved_device_name(name))
 }
 
+/// 单文件接收上限（P1-4）：对端谎报的 size 直接决定 `set_len`
+/// 预占的稀疏文件大小，谎报几 TB 就能在接收方占出一个同等大小
+/// 的空洞文件。10GB 已远超蓝牙聊天场景的合理单文件（EDR 约
+/// 2Mbps，10GB 须连续传约 11 小时），超限视为异常对端、直接
+/// 拒收。固定上限而不用磁盘剩余空间：仓内无剩余空间查询（须
+/// 新增平台 FFI 或新依赖），且剩余空间在校验与落盘之间会变
+/// （TOCTOU），固定值可确定性单测。更新包下载同款固定上限
+/// 先例见 MAX_PKG_BYTES（200MB）。
+const MAX_RECV_FILE_SIZE: u64 = 10 * 1024 * 1024 * 1024;
+
+/// 对端报的文件大小是否在接收上限内（含上限本身）。
+fn is_acceptable_file_size(size: u64) -> bool {
+    size <= MAX_RECV_FILE_SIZE
+}
+
 /// 尝试压缩分片（zstd）：已知压缩格式或压不动时返回 None（直传）。
 fn try_compress(data: &[u8], file_name: &str) -> Option<Vec<u8>> {
     let ext = Path::new(file_name).extension()?.to_str()?.to_lowercase();
@@ -6183,6 +6198,19 @@ impl Node {
                 return Ok(());
             }
         };
+        // P1-4：对端谎报的 size 直接决定 set_len 预占的磁盘大小，
+        // 先验上限再落盘：超限按现成拒收舞步拒收，不建接收账、
+        // 不落 .part、不建组行。放在 id/名校验之后、组清单落库
+        // 之前——拒收前不留任何半截状态。更新包同样走此口径
+        // （官方包远小于上限，正常更新不受影响）。
+        if !is_acceptable_file_size(size) {
+            log::log_line(
+                "files",
+                &format!("拒绝超大文件要约：{size} 字节超上限 {MAX_RECV_FILE_SIZE}"),
+            );
+            self.reject_file_offer(session, &transfer_id, size).await?;
+            return Ok(());
+        }
         // 整组已取消（v1.0.7）：后续成员要约秒拒。先回 FileCancel
         // 让对端把该成员记入取消集，再回「已全收」的 FileAccept 让
         // 对端等待立刻返回、随即自查取消集收尾——顺序不能反：对端
@@ -12528,6 +12556,99 @@ mod p0_1_path_tests {
             .join(name);
         assert!(landed.exists(), "中文名文件应落盘：{}", landed.display());
         assert_eq!(std::fs::read(&landed).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- P1-4：set_len 上限（MAX_RECV_FILE_SIZE = 10GB）---
+
+    #[test]
+    fn 文件大小上限边界() {
+        assert!(is_acceptable_file_size(0));
+        assert!(is_acceptable_file_size(4));
+        assert!(is_acceptable_file_size(MAX_RECV_FILE_SIZE - 1));
+        assert!(is_acceptable_file_size(MAX_RECV_FILE_SIZE));
+        assert!(!is_acceptable_file_size(MAX_RECV_FILE_SIZE + 1));
+        assert!(!is_acceptable_file_size(5 * 1024 * 1024 * 1024 * 1024));
+        assert!(!is_acceptable_file_size(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn 谎报5tb文件要约拒收不落盘() {
+        let (node, base) = temp_node("谎报大");
+        let (session, mut peer_conn) = test_session();
+        node.on_file_offer(
+            &session,
+            "tid-big".to_string(),
+            "m1".to_string(),
+            "movie.mkv".to_string(),
+            5 * 1024 * 1024 * 1024 * 1024,
+            "sha".to_string(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("拒收不应报错");
+        // 接收账未建、.part 未落盘
+        assert!(!node.recv_files.lock().await.contains_key("tid-big"));
+        assert!(!node.download_dir().join("tid-big.part").exists());
+        // 对端收到拒收舞步（FileCancel + 已全收 FileAccept）
+        expect_reject(&mut peer_conn).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn 上限整10gb文件正常接收() {
+        let (node, base) = temp_node("上限整");
+        let (session, _peer_conn) = test_session();
+        node.on_file_offer(
+            &session,
+            "tid-max".to_string(),
+            "m1".to_string(),
+            "big.bin".to_string(),
+            MAX_RECV_FILE_SIZE,
+            "sha".to_string(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("上限内应正常接收");
+        // 接收账已建、.part 已预占（稀疏文件，不实际占块）
+        let guard = node.recv_files.lock().await;
+        let st = guard.get("tid-max").expect("接收账已建");
+        assert_eq!(st.total, MAX_RECV_FILE_SIZE);
+        assert!(st.part_path.exists());
+        assert_eq!(
+            std::fs::metadata(&st.part_path).unwrap().len(),
+            MAX_RECV_FILE_SIZE
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn 超大更新包要约同样拒收() {
+        // 上限在 id/名校验后、组清单落库前统一检查，更新包不例外
+        // （官方包远小于上限，正常更新不受影响）。
+        let (node, base) = temp_node("超大包");
+        let (session, mut peer_conn) = test_session();
+        node.on_file_offer(
+            &session,
+            "tid-upd".to_string(),
+            "m1".to_string(),
+            "update-package.bin".to_string(),
+            11 * 1024 * 1024 * 1024,
+            "sha".to_string(),
+            None,
+            None,
+            true,
+        )
+        .await
+        .expect("拒收不应报错");
+        assert!(!node.recv_files.lock().await.contains_key("tid-upd"));
+        assert!(!node.download_dir().join("tid-upd.part").exists());
+        expect_reject(&mut peer_conn).await;
         let _ = std::fs::remove_dir_all(&base);
     }
 }
