@@ -904,18 +904,18 @@ section { display: flex; flex-direction: column; height: 100%; }
    高（单行 76px→满长 170–206px）就把按钮整个吞进输入框区，常规态也浮
    在消息列表底部条带上盖住己方气泡（rig 实测盖 83×30px）。现改锚到输入
    框顶：按钮是输入框区的子元素，bottom: calc(100% + 12px) 永远在其顶缘
-   上 12px，输入框再长也吞不掉。back-to-reply 叠放位 54px（12+钮高 32+
-   间距 10）；#btn-bottom 藏着时（引用模式常态）降回主位 12px。 */
+   上 12px，输入框再长也吞不掉。QA 340：双钮由叠放改并排（见下），不再
+   有 54px 叠放位。 */
 #back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-#back-to-reply { bottom: calc(100% + 54px); }
-#chat-view:has(#btn-bottom.hidden) #back-to-reply { bottom: calc(100% + 12px); }
-/* QA 332：浮钮显示时给列表留出专属条带——列表视口底缘抬到浮钮带之上，
-   浮钮坐在列表视口之外的 44px 空隙里，任何滚动位置下都不盖任何消息行。
-   margin 只改视口高度、不改内容高度，scrollHeight / scrollTop / 落点
-   数学不受影响；显示/隐藏的伸缩发生在滚动手势中，行位置不动。 */
-#chat-view:has(#btn-bottom:not(.hidden)) #messages,
-#chat-view:has(#back-to-reply:not(.hidden)) #messages { margin-bottom: 44px; }
-#chat-view:has(#btn-bottom:not(.hidden)):has(#back-to-reply:not(.hidden)) #messages { margin-bottom: 86px; }
+/* QA 340：双钮并排——两钮同处 12px 主位，back-to-reply 移到 btn-bottom 左侧，
+   不再叠放要 86px 纵向空间；配合 #messages 常驻 44px，双钮态滑块也不动。
+   右侧偏移按最宽的英文 btn-bottom（约 129px）取 155px，中文钮较窄时间距
+   会大一些，双钮态正常流程互斥（见 syncBottomBtn），属罕见态，可接受。 */
+#chat-view:has(#btn-bottom:not(.hidden)) #back-to-reply { bottom: calc(100% + 12px); right: 155px; }
+/* QA 340：#messages 常驻 44px 底边距（浮钮带永久预留），取代 QA 332 的动态 :has() margin。
+   按钮显隐不再改变列表可视高度，滑块长度恒定；浮钮始终坐在列表视口之外的 44px 空隙里，
+   任何滚动位置下都不盖任何消息行。代价：无钮时列表也短 44px（约 7%），换滑块全程稳定。 */
+#messages { margin-bottom: 44px; }
 
 #attach-bar, #ai-attach-bar { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; margin-bottom: 6px;
   background: var(--accent-soft); border-radius: 8px; font-size: 12.5px; }
@@ -1365,8 +1365,9 @@ section { display: flex; flex-direction: column; height: 100%; }
   border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
   border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
-/* QA 332：AI 页同款——按钮显示时列表留出 44px 专属条带，不盖消息行。 */
-#ai-view:has(#btn-ai-bottom:not(.hidden)) #ai-messages { margin-bottom: 44px; }
+/* QA 332：AI 页同款——按钮显示时列表留出 44px 专属条带，不盖消息行。
+   QA 340：同聊天页，改常驻 44px（动态 margin 会让滑块跟着变短）。 */
+#ai-messages { margin-bottom: 44px; }
 #ai-think-note { padding: 4px 14px; font-size: 11.5px; color: var(--muted); }
 /* v1.0.1 思考胶囊定版（用户点验效果图）：去掉裸勾选框，状态由胶囊
    自身表达——开=强调色实底+白字，关=弱化灰面+灰字。checkbox 本体按
