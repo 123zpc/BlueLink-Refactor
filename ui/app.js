@@ -3353,11 +3353,13 @@ async function loadFavList() {
 // QA 262：点颜色只选中、不落库，备注填好点「保存」才归类——旧版点一下
 // 颜色立即保存关层，想补备注还得重开。待保存颜色放 catSelColor。
 let catSelColor = -1;
+let catPopListWasOpen = false; // QA 339：改色层打开前彩签列表是否开着，取消时按 QA 330 口径恢复。
 async function openCatPop(mid, anchor) {
   // 评审（QA 321）：菜单点「修改」后菜单先藏、色盘异步才开，中间窗口里
   // file-menu 的 mouseleave 可能已把隐藏定时器排上，250ms 后会在改色
   // 过程中把后面的彩签面板藏掉；色盘入口先清定时器，堵住这道缝。
   clearTimeout(ribbonHideTimer);
+  catPopListWasOpen = !$("ribbon-list").classList.contains("hidden");
   state.catEditId = mid;
   await loadCategories();
   const mc = await invoke("get_message_category", { messageId: mid }).catch(() => null);
@@ -3418,15 +3420,22 @@ $("cat-clear").addEventListener("click", async () => {
 });
 $("cat-cancel").addEventListener("click", () => {
   $("cat-pop").classList.add("hidden");
-  // QA 322：取消关色盘后恢复正常隐藏逻辑（与 file-menu 点空白关菜单同口径）——
-  // 鼠标已离开面板时不许一直悬浮；还停在面板/签条上时 scheduleHideRibbonList 内会拦下。
+  // QA 339：取消 = 一切照旧（与 QA 330 删除点取消同口径）——打开前列表
+  // 开着就保持开着：先清掉隐藏定时器、把列表恢复原样，不许藏掉；
+  // 打开前列表本就关着才恢复正常隐藏逻辑。
+  if (catPopListWasOpen) {
+    clearTimeout(ribbonHideTimer);
+    $("ribbon-list").classList.remove("hidden");
+    return;
+  }
   scheduleHideRibbonList();
 });
 document.addEventListener("click", (e) => {
   const pop = $("cat-pop");
   if (pop && !pop.classList.contains("hidden") && !pop.contains(e.target)) {
     pop.classList.add("hidden");
-    // QA 322：同 cat-cancel，点空白关色盘后恢复正常隐藏逻辑。
+    // QA 322：点空白关色盘后恢复正常隐藏逻辑（QA 339 不改此处——
+    // 空白关闭是邻路，须保持 QA 322 原行为：鼠标已离开面板时 250ms 后藏掉）。
     scheduleHideRibbonList();
   }
 });
@@ -3447,7 +3456,11 @@ async function openCatItemMenu(it, color, anchorEl, x, y) {
     const b = document.createElement("button");
     b.textContent = label;
     if (danger) b.className = "fm-danger";
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", async (e) => {
+      // QA 339：菜单点按不许冒泡到 document——改色层是异步才开，
+      // 开完后这下点按若落到 document 的色盘空白关闭处理里，会把
+      // 刚打开的色盘当场关掉（rig 实测开后 1ms 即被藏）。
+      e.stopPropagation();
       menu.classList.add("hidden");
       await fn();
     });
