@@ -81,12 +81,30 @@ let MD_CODE_SEQ = 0;
 
 function mdInline(t) {
   // t 必须已 esc；在此基础上套行内格式（代码/粗体/斜体/链接）
-  return t
-    .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+  // P1-3：裸 URL 自动链接的正则若在 Markdown 链接与行内代码转换之后跑，
+  // 会把链接文本里的 URL 再包一层 <a>（嵌套链接）、把 <code> 里的 URL 也
+  // 链化。先把行内代码与已生成的 <a> 用 NUL 占位符保护起来（NUL 无法由
+  // 用户输入打出，不会与正文冲突），跑完裸 URL 正则再还原；<b>/<i> 里
+  // 的裸 URL 不保护（仍应链化）。
+  const held = [];
+  const hold = (html) => {
+    held.push(html);
+    return "\u0000P1-3-HOLD-" + (held.length - 1) + "\u0000";
+  };
+  let s = t
+    .replace(/`([^`\n]+)`/g, (_, c) => hold("<code>" + c + "</code>"))
     .replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>")
     .replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<i>$2</i>")
-    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+    .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, (_, text, url) => hold('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + text + "</a>"))
     .replace(/(^|[\s（(])((?:https?:\/\/)[^\s<）)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+  // 占位符可能嵌套（行内代码在 Markdown 链接文本里时，代码占位符被包进
+  // 链接占位符）：单遍 replace 不重扫替换结果，须循环还原直到无占位符。
+  let prev;
+  do {
+    prev = s;
+    s = s.replace(/\u0000P1-3-HOLD-(\d+)\u0000/g, (_, i) => held[+i]);
+  } while (s !== prev);
+  return s;
 }
 
 function md(s) {
