@@ -1861,8 +1861,11 @@ function paintDateRail(seen) {
   const rail = $("date-rail");
   if (!rail) return;
   rail.innerHTML = "";
+  // QA 345：倒叙画点——最新日期在最上面、最旧在最下面；点按仍跳到
+  // 当天第一条消息（mid 不变）。两条建栏路径（DOM 行 / 全量消息）
+  // 都汇到此处，一处改即全覆盖。
   if (seen.size >= 2) {
-    for (const { ts, mid } of seen.values()) {
+    for (const { ts, mid } of [...seen.values()].reverse()) {
       const b = document.createElement("button");
       b.className = "rail-item";
       const dot = document.createElement("span");
