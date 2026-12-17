@@ -25,6 +25,19 @@ pub fn mark_stopped() {
     RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// 请求头读取上限（与既有口径一致）。
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// 请求体上限（与既有口径一致）。
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// 请求头读取总超时（P1-1）：回环本机客户端毫秒级即到，10 秒
+/// 只防慢速占连接的 slowloris；按整段计时、不按单次读，滴灌也逃不掉。
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// 请求体读取总超时（P1-1）：同上。
+const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 最大并发连接数（P1-1）：超限直接 503，不让慢速/失控客户端
+/// 把连接槽占满、饿死正常调用。
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
 /// 启动服务（返回任务句柄，上层持有以便按设置开关启停）。
 /// 必须走 Tauri 的异步运行时：setup 阶段主线程上没有 Tokio 上下文，
 /// 直接 tokio::spawn 会 panic（开启本地 API 后重启应用必崩，已实测）。
@@ -41,14 +54,41 @@ pub fn spawn(node: Arc<Node>) -> tauri::async_runtime::JoinHandle<()> {
             }
         };
         RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
-        while let Ok((sock, _)) = listener.accept().await {
-            let n = node.clone();
-            tokio::spawn(async move {
-                let _ = handle(n, sock).await;
-            });
-        }
+        serve(
+            listener,
+            node,
+            Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+        )
+        .await;
         RUNNING.store(false, std::sync::atomic::Ordering::Relaxed);
     })
+}
+
+/// 接受循环（P1-1：从 spawn() 抽出，供测试用临时端口与小信号量
+/// 驱动）。每个连接先抢一个许可，抢不到直接 503；许可由处理
+/// 任务持有、连接结束释放。
+async fn serve(listener: TcpListener, node: Arc<Node>, semaphore: Arc<tokio::sync::Semaphore>) {
+    while let Ok((sock, _)) = listener.accept().await {
+        let permit = match semaphore.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                let mut sock = sock;
+                let _ = respond_error(
+                    &mut sock,
+                    503,
+                    "本地接口繁忙，请稍后重试",
+                    "service_unavailable",
+                )
+                .await;
+                continue;
+            }
+        };
+        let n = node.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle(n, sock).await;
+        });
+    }
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
@@ -228,38 +268,94 @@ async fn write_sse(sock: &mut TcpStream, data: &str) -> std::io::Result<()> {
     sock.flush().await
 }
 
-async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
-    // 读请求（头上限 64 KB、体上限 4 MB，本地接口足够）
-    let mut buf: Vec<u8> = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 8192];
-    let header_end = loop {
-        let n = sock.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find(&buf, b"\r\n\r\n") {
-            break pos + 4;
-        }
-        if buf.len() > 64 * 1024 {
-            return Ok(());
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+/// 常量时间字节比较（P1-1）：按较长一方的长度全程异或累加，
+/// 不因某字节不同提前返回；长度不同也比完再判不等。防 API key
+/// 比较的时序侧信道。不引 subtle crate——一个比较单独加依赖
+/// 不合算，本地接口本就是纵深防御层。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len = a.len().max(b.len());
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 只接受回环 Host（P1-1）：防 DNS 重绑定——外网页面诱使浏览器
+/// 向 127.0.0.1:8321 发请求时 Host 是攻击者域名。接受 127.0.0.1 /
+/// localhost，带不带 :8321 都可；其余一律拒绝。
+fn is_allowed_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "127.0.0.1" | "127.0.0.1:8321" | "localhost" | "localhost:8321"
+    )
+}
+
+/// 解析出的请求头（P1-1：鉴权、Host、Content-Length 校验全部
+/// 在读 body 之前完成）。
+#[derive(Debug)]
+struct RequestHead {
+    method: String,
+    path: String,
+    /// None = 未给；由调用方按方法决定是否要求。
+    content_length: Option<usize>,
+    chunked: bool,
+    authorization: String,
+    host: Option<String>,
+}
+
+/// 请求头校验失败（P1-1）：携带要回的状态码与错误体。
+#[derive(Debug)]
+struct HeadError {
+    code: u16,
+    message: &'static str,
+    err_code: &'static str,
+}
+
+/// 解析请求头（P1-1：从 handle() 抽出，供单测直接覆盖校验口径）。
+/// Content-Length 非法（非数字/负数/溢出/空值/重复不一致）→ Err；
+/// 缺失记为 None。重复 CL 值相同容忍、不同拒绝（请求走私）。
+fn parse_request_head(head: &str) -> Result<RequestHead, HeadError> {
     let mut lines = head.lines();
     let first = lines.next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let mut content_length = 0usize;
+    let mut content_length: Option<usize> = None;
     let mut chunked = false;
     let mut authorization = String::new();
+    let mut host: Option<String> = None;
     for line in lines {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
         match k.trim().to_ascii_lowercase().as_str() {
-            "content-length" => content_length = v.trim().parse().unwrap_or(0),
+            "content-length" => {
+                // 旧版 unwrap_or(0) 把非法值静默当 0；现直接拒绝
+                let n: usize = match v.trim().parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        return Err(HeadError {
+                            code: 400,
+                            message: "Content-Length 不合法",
+                            err_code: "invalid_content_length",
+                        });
+                    }
+                };
+                if let Some(prev) = content_length {
+                    if prev != n {
+                        return Err(HeadError {
+                            code: 400,
+                            message: "Content-Length 不一致",
+                            err_code: "invalid_content_length",
+                        });
+                    }
+                }
+                content_length = Some(n);
+            }
             // QA 282（A10）：chunked 请求体必须认——只认 Content-Length
             // 时 chunked 客户端的请求体被当空体（messages 为空 400）
             "transfer-encoding" => {
@@ -268,33 +364,144 @@ async fn handle(node: Arc<Node>, mut sock: TcpStream) -> std::io::Result<()> {
                 chunked = chunked || v.to_ascii_lowercase().contains("chunked");
             }
             "authorization" => authorization = v.trim().to_string(),
+            "host" => host = Some(v.trim().to_string()),
             _ => {}
         }
     }
-    if !chunked && content_length > 4 * 1024 * 1024 {
-        return respond_error(&mut sock, 413, "请求体过大", "request_too_large").await;
-    }
-    let rest: Vec<u8> = buf.split_off(header_end);
-    let body = match read_request_body(&mut sock, rest, content_length, chunked).await {
-        BodyRead::Ok(b) => b,
-        BodyRead::TooLarge => {
-            return respond_error(&mut sock, 413, "请求体过大", "request_too_large").await;
-        }
-        BodyRead::Closed => return Ok(()),
-    };
+    Ok(RequestHead {
+        method,
+        path,
+        content_length,
+        chunked,
+        authorization,
+        host,
+    })
+}
 
-    // 本机访问密钥：设置了才校验（留空 = 本机任何软件可调）
+/// 读请求头结果。
+enum HeadRead {
+    Ok { head: Vec<u8>, rest: Vec<u8> },
+    Closed,
+    TooLarge,
+}
+
+/// 读请求头到 \r\n\r\n（头上限 64 KB）；返回头字节与已缓冲的
+/// 体前导字节。超时由调用方包 tokio::time::timeout。
+async fn read_head_bytes(sock: &mut TcpStream) -> std::io::Result<HeadRead> {
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 8192];
+    loop {
+        let n = sock.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(HeadRead::Closed);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find(&buf, b"\r\n\r\n") {
+            let rest = buf.split_off(pos + 4);
+            return Ok(HeadRead::Ok { head: buf, rest });
+        }
+        if buf.len() > MAX_HEADER_BYTES {
+            return Ok(HeadRead::TooLarge);
+        }
+    }
+}
+
+async fn handle(node: Arc<Node>, sock: TcpStream) -> std::io::Result<()> {
+    handle_with_timeouts(node, sock, HEADER_READ_TIMEOUT, BODY_READ_TIMEOUT).await
+}
+
+/// 单个连接处理（P1-1：校验顺序——读头 → 解析头 → Host 校验 →
+/// Content-Length 校验 → 鉴权 → 读 body → 路由；鉴权在读 body
+/// 之前，未鉴权直接 401、不读 body）。
+async fn handle_with_timeouts(
+    node: Arc<Node>,
+    mut sock: TcpStream,
+    header_timeout: std::time::Duration,
+    body_timeout: std::time::Duration,
+) -> std::io::Result<()> {
+    // 读请求头（总超时，防 slowloris 滴灌占连接）
+    let (head_bytes, rest) =
+        match tokio::time::timeout(header_timeout, read_head_bytes(&mut sock)).await {
+            Ok(Ok(HeadRead::Ok { head, rest })) => (head, rest),
+            Ok(Ok(HeadRead::Closed)) | Ok(Ok(HeadRead::TooLarge)) | Ok(Err(_)) => {
+                return Ok(());
+            }
+            Err(_) => {
+                let _ = respond_error(&mut sock, 408, "请求头读取超时", "request_timeout").await;
+                return Ok(());
+            }
+        };
+    let head_text = String::from_utf8_lossy(&head_bytes).to_string();
+    let head = match parse_request_head(&head_text) {
+        Ok(h) => h,
+        Err(e) => {
+            return respond_error(&mut sock, e.code, e.message, e.err_code).await;
+        }
+    };
+    // Host 校验：只接受回环 Host（防 DNS 重绑定）
+    match head.host.as_deref() {
+        Some(h) if is_allowed_host(h) => {}
+        _ => {
+            return respond_error(&mut sock, 400, "请求 Host 不合法", "invalid_host").await;
+        }
+    }
+    // Content-Length 校验：POST 必须带长度或 chunked；超大仍 413
+    //（既有口径，413 语义比 400 更准，不改）。
+    if head.method == "POST" && head.content_length.is_none() && !head.chunked {
+        return respond_error(
+            &mut sock,
+            400,
+            "缺少 Content-Length",
+            "missing_content_length",
+        )
+        .await;
+    }
+    if !head.chunked {
+        if let Some(cl) = head.content_length {
+            if cl > MAX_BODY_BYTES {
+                return respond_error(&mut sock, 413, "请求体过大", "request_too_large").await;
+            }
+        }
+    }
+    // 本机访问密钥：设置了才校验（留空 = 本机任何软件可调）。
+    // P1-1：校验移到读 body 之前，未鉴权直接 401、不读 body；
+    // 比较用常量时间（防时序侧信道）。
     let expect_key = node
         .storage
         .get_setting("local_api_key")
         .ok()
         .flatten()
         .unwrap_or_default();
-    if !expect_key.is_empty() && authorization != format!("Bearer {expect_key}") {
-        return respond_error(&mut sock, 401, "本地接口访问密钥不正确", "invalid_api_key").await;
+    if !expect_key.is_empty() {
+        let expected = format!("Bearer {expect_key}");
+        if !constant_time_eq(head.authorization.as_bytes(), expected.as_bytes()) {
+            return respond_error(&mut sock, 401, "本地接口访问密钥不正确", "invalid_api_key")
+                .await;
+        }
     }
+    // 读请求体（总超时，防 slowloris 滴灌占连接）
+    let body = match tokio::time::timeout(
+        body_timeout,
+        read_request_body(
+            &mut sock,
+            rest,
+            head.content_length.unwrap_or(0),
+            head.chunked,
+        ),
+    )
+    .await
+    {
+        Ok(BodyRead::Ok(b)) => b,
+        Ok(BodyRead::TooLarge) => {
+            return respond_error(&mut sock, 413, "请求体过大", "request_too_large").await;
+        }
+        Ok(BodyRead::Closed) => return Ok(()),
+        Err(_) => {
+            return respond_error(&mut sock, 408, "请求体读取超时", "request_timeout").await;
+        }
+    };
 
-    match (method.as_str(), path.as_str()) {
+    match (head.method.as_str(), head.path.as_str()) {
         ("GET", "/v1/models") => {
             let model = node.gateway_model().await;
             respond_json(
@@ -439,7 +646,7 @@ async fn read_request_body(
         // 减法形态防溢出：size 是客户端可控的十六进制数，可达
         // usize::MAX，`out.len() + size` 在 release 下回绕绕过
         // 上限（评审 QA 282）
-        if size > 4 * 1024 * 1024 - out.len() {
+        if size > MAX_BODY_BYTES - out.len() {
             return BodyRead::TooLarge;
         }
         match reader.read_exact_n(size).await {
@@ -2549,5 +2756,329 @@ mod tests {
             v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             参数
         );
+    }
+
+    /// P1-1：读到响应头结束（或连接关闭），带总时限；返回已读字节。
+    async fn 读响应头(client: &mut TcpStream, secs: u64) -> Vec<u8> {
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 4096];
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(secs), async {
+            loop {
+                match client.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .await;
+        got
+    }
+
+    /// P1-1：常量时间比较只看值对不对（时序性质是结构保证：
+    /// 单遍异或累加、无提前返回，无法用单测直接量时间）。
+    #[test]
+    fn 常量时间比较口径() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
+        assert!(!constant_time_eq(b"", b"a"));
+        assert!(!constant_time_eq(b"Bearer secret", b"Bearer secreu"));
+        assert!(constant_time_eq(
+            b"Bearer test-secret",
+            b"Bearer test-secret"
+        ));
+    }
+
+    /// P1-1：回环 Host 白名单。
+    #[test]
+    fn 回环主机白名单() {
+        assert!(is_allowed_host("127.0.0.1"));
+        assert!(is_allowed_host("127.0.0.1:8321"));
+        assert!(is_allowed_host("localhost"));
+        assert!(is_allowed_host("localhost:8321"));
+        assert!(is_allowed_host("LOCALHOST:8321"));
+        assert!(is_allowed_host("  127.0.0.1  "));
+        assert!(!is_allowed_host("evil.example.com"));
+        assert!(!is_allowed_host("127.0.0.1:9999"));
+        assert!(!is_allowed_host("127.0.0.2"));
+        assert!(!is_allowed_host(""));
+    }
+
+    /// P1-1：请求头解析拒绝非法 Content-Length；缺失记为 None。
+    #[test]
+    fn 请求头解析拒绝非法长度() {
+        let base = "POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\n";
+        // 非数字
+        let e = parse_request_head(&format!("{base}content-length: abc\r\n\r\n")).unwrap_err();
+        assert_eq!(e.code, 400);
+        // 负数
+        let e = parse_request_head(&format!("{base}content-length: -5\r\n\r\n")).unwrap_err();
+        assert_eq!(e.code, 400);
+        // 溢出
+        let e = parse_request_head(&format!(
+            "{base}content-length: 99999999999999999999999\r\n\r\n"
+        ))
+        .unwrap_err();
+        assert_eq!(e.code, 400);
+        // 空值
+        let e = parse_request_head(&format!("{base}content-length:\r\n\r\n")).unwrap_err();
+        assert_eq!(e.code, 400);
+        // 重复且不一致
+        let e = parse_request_head(&format!(
+            "{base}content-length: 5\r\ncontent-length: 6\r\n\r\n"
+        ))
+        .unwrap_err();
+        assert_eq!(e.code, 400);
+        // 重复且一致容忍
+        let h = parse_request_head(&format!(
+            "{base}content-length: 5\r\ncontent-length: 5\r\n\r\n"
+        ))
+        .unwrap();
+        assert_eq!(h.content_length, Some(5));
+        // 缺失记为 None（由调用方按方法决定是否要求）
+        let h = parse_request_head("GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n").unwrap();
+        assert_eq!(h.content_length, None);
+        assert_eq!(h.method, "GET");
+        assert_eq!(h.path, "/v1/models");
+        // chunked 标志与鉴权头照常解析
+        let h = parse_request_head(&format!(
+            "{base}transfer-encoding: chunked\r\nauthorization: Bearer x\r\n\r\n"
+        ))
+        .unwrap();
+        assert!(h.chunked);
+        assert_eq!(h.authorization, "Bearer x");
+    }
+
+    /// P1-1：设了 key 后只发请求头（宣称 100 字节体、故意不发
+    /// body），3 秒内必须收到 401——旧代码先读体会等 body 而超时。
+    #[tokio::test]
+    async fn 未鉴权不读请求体直接401() {
+        let node = 桩节点(用量桩上游(), false, "鉴权前置").await;
+        node.storage
+            .set_setting("local_api_key", "test-secret")
+            .expect("设 key");
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        client
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("401"), "未鉴权应 3 秒内回 401，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：正确密钥放行，不回归。
+    #[tokio::test]
+    async fn 正确密钥放行() {
+        let node = 桩节点(用量桩上游(), false, "正确密钥").await;
+        node.storage
+            .set_setting("local_api_key", "test-secret")
+            .expect("设 key");
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        client
+            .write_all(
+                b"GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer test-secret\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("200 OK"), "正确密钥应放行，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：非法 Host 不发 body 即回 400。
+    #[tokio::test]
+    async fn 非法主机直接400() {
+        let node = 桩节点(用量桩上游(), false, "非法主机").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        client
+            .write_all(b"GET /v1/models HTTP/1.1\r\nhost: evil.example.com\r\n\r\n")
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("400"), "非法 Host 应回 400，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：缺 Host 直接 400。
+    #[tokio::test]
+    async fn 缺主机直接400() {
+        let node = 桩节点(用量桩上游(), false, "缺主机").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        client
+            .write_all(b"GET /v1/models HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("400"), "缺 Host 应回 400，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：非法 Content-Length 不发 body 即回 400。
+    #[tokio::test]
+    async fn 非法请求体长度直接400() {
+        let node = 桩节点(用量桩上游(), false, "非法长度").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        client
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: abc\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("400"), "非法 CL 应回 400，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：POST 缺 Content-Length 且非 chunked 直接 400。
+    #[tokio::test]
+    async fn 提交缺长度直接400() {
+        let node = 桩节点(用量桩上游(), false, "缺长度").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move { handle(node, server).await });
+        client
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("400"), "POST 缺 CL 应回 400，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：只建连接、一个字节不发，200ms 头超时后 3 秒内应收到 408。
+    #[tokio::test]
+    async fn 请求头超时回408() {
+        let node = 桩节点(用量桩上游(), false, "头超时").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move {
+            handle_with_timeouts(
+                node,
+                server,
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_millis(200),
+            )
+            .await
+        });
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("408"), "头超时应回 408，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：宣称 100 字节体只发 10 字节就停住，200ms 体超时后
+    /// 3 秒内应收到 408。
+    #[tokio::test]
+    async fn 请求体超时回408() {
+        let node = 桩节点(用量桩上游(), false, "体超时").await;
+        let (mut client, server) = 套接字对().await;
+        let task = tokio::spawn(async move {
+            handle_with_timeouts(
+                node,
+                server,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(200),
+            )
+            .await
+        });
+        client
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n0123456789",
+            )
+            .await
+            .unwrap();
+        client.flush().await.unwrap();
+        let got = 读响应头(&mut client, 3).await;
+        let resp = String::from_utf8_lossy(&got).to_string();
+        assert!(resp.contains("408"), "体超时应回 408，实际：{resp}");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+            .await
+            .expect("处理应收尾");
+    }
+
+    /// P1-1：cap=1 的信号量 + 延迟桩占住唯一许可，第二连接 GET
+    /// 应回 503。带重试：若连接 1 尚未占住许可，连接 2 会先拿到
+    /// 许可而得 200，重试即可。
+    #[tokio::test]
+    async fn 并发超限回503() {
+        let (addr, _stub) = 延迟桩上游();
+        let node = 桩节点(addr, false, "并发上限").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let serve_task = tokio::spawn(serve(listener, node.clone(), sem));
+        // 连接 1：发有效 POST，上游 20 秒以上才回，占住唯一许可
+        let mut c1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let body = r#"{"messages":[{"role":"user","content":"在吗"}]}"#;
+        c1.write_all(
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        c1.flush().await.unwrap();
+        let mut got_503 = false;
+        for _ in 0..10 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let mut c2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c2.write_all(b"GET /v1/models HTTP/1.1\r\nhost: 127.0.0.1\r\n\r\n")
+                .await
+                .unwrap();
+            c2.flush().await.unwrap();
+            let got = 读响应头(&mut c2, 2).await;
+            if String::from_utf8_lossy(&got).contains("503") {
+                got_503 = true;
+                break;
+            }
+        }
+        assert!(got_503, "并发占满后应回 503");
+        drop(c1);
+        serve_task.abort();
     }
 }
