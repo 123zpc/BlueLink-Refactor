@@ -29,3 +29,12 @@ Thumbs.db
 config.properties
 *.local.properties
 .env
+
+# Node
+node_modules/
+
+# App runtime data (created when the app runs locally)
+node-data/
+
+# Retired CI build log (simpleble-check workflow removed with it; do not commit)
+simpleble-build-log.txt

@@ -51,3 +51,16 @@ jobs:
           node qa/decode_regression.mjs
           node qa/markdown_regression.mjs
           node qa/tokenizer_regression.mjs
+
+  # P2-5：版本号五处须一致（根 Cargo.toml、app/tauri.conf.json、
+  # package.json、package-lock.json 两处），发版时人工 bump，漏一处
+  # 就会重蹈 package.json 停在 1.0.7 的覆辙。本 job 只做校验，不改
+  # 任何文件；红灯即版本号脱节，修齐再合入。校验脚本见
+  # scripts/check-versions.py，本地可直接跑。
+  version-check:
+    name: 版本号一致性检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查五处版本号一致
+        run: python3 scripts/check-versions.py
