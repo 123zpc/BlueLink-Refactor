@@ -7440,8 +7440,14 @@ async function initTitlebar() {
   // 主题快速切换（QA 334）：切到与当前生效主题相反的显式模式——system 态
   // 下点按即离开“跟随系统”（system+浅色→显式深色，system+深色→显式浅色），
   // 想回跟随系统走设置页三段开关。只调现有 requestTheme，无新增 plugin:* 调用。
-  $("tb-theme").addEventListener("click", () =>
-    requestTheme(domTheme() === "dark" ? "light" : "dark"));
+  // QA 342：动画进行中按进行中的目标取反——盖纱时 DOM 仍是旧主题，按
+  // domTheme() 算会算回同一端、被 requestTheme 的提前返回吞掉（盖纱中途
+  // 点按断不了）；揭纱时 DOM 已先翻，两边不对称。进行中取 Veil.target
+  // 的有效主题为准，停稳后仍按 domTheme()。
+  $("tb-theme").addEventListener("click", () => {
+    const cur = Veil.raf && Veil.target ? effTheme(Veil.target) : domTheme();
+    requestTheme(cur === "dark" ? "light" : "dark");
+  });
   $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); } });
   const toggleMax = async () => {
     const w = tbWindow(); if (!w) return;
