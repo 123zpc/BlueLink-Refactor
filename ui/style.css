@@ -1344,8 +1344,13 @@ section { display: flex; flex-direction: column; height: 100%; }
    占掉底部 6px 后内容区 38→32px，胶囊顶缘 3.31→0.31px、上移 3px。
    改定高 44px + 顶对齐 + padding-top: 6px（胶囊顶缘固定 6px，与内容区
    高度无关）；bar 内边距收为 2px，总高仍 49px；有滚动条时内容区
-   44−6−6=32px，胶囊底缘 6+31.38=37.38 ≤ 6+32=38px，不裁切。 */
-#ai-conv-list { display: flex; gap: 6px; overflow-x: auto; flex: 1; scrollbar-width: thin;
+   44−6−6=32px，胶囊底缘 6+31.38=37.38 ≤ 6+32=38px，不裁切。
+   QA 349：overflow-x: auto 会让 overflow-y 算成 auto；经典模式下横向
+   滚动条占掉底部 6px，clientHeight 44→38，胶囊底缘 37.38 只余 0.63px，
+   Windows 上胶囊稍高（字体行高）即纵向溢出、冒出上下滚动条。故显式
+   overflow-y: hidden——本列表只横向滚动，纵向永不滚动，任何状态下
+   都不出现纵向滚动条；胶囊底缘仍在可见区内，不裁切。 */
+#ai-conv-list { display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; flex: 1; scrollbar-width: thin;
   height: 44px; align-items: flex-start; padding-top: 6px; }
 /* #5 会话条美化（v2.6.5）：胶囊从素面细边改成有层次的药丸——未选是
    浅底+中性字，悬停微抬，选中用强调色实底白字（远看一眼能认出当前
