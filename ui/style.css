@@ -545,7 +545,15 @@ section { display: flex; flex-direction: column; height: 100%; }
   font-size: 12.5px; color: var(--text-2); cursor: pointer; display: flex; gap: 7px; align-items: center; }
 #pin-bar .ico, #ai-pin-bar .ico { color: var(--accent); }
 #pin-bar:hover, #ai-pin-bar:hover { color: var(--accent); }
-#messages, #ai-messages { flex: 1; overflow-y: auto; padding: 20px 24px; }
+#messages, #ai-messages { flex: 1; overflow-y: auto; padding: 20px 24px 8px; }
+/* QA 352：末行不留底边距——行间 16px 是行与行之间的间距，末行之下
+   已无行，跟 padding-bottom 与 44px 浮钮带叠加会让最新气泡离输入框
+   凭空多出 16px 空白；:last-child 只影响当前末行，新消息来时旧末行
+   恢复 16px、行间距不变。末行 margin 大半不计入 scrollHeight，滑块
+   不受影响。另 padding-bottom 20→8px：列表底缘之下已有 44px 浮钮带，
+   20px 是双重留白；改后仍留 8px 呼吸位。两项共省 28px，44px 浮钮带
+   不动（QA 332/340），滑块三态恒定（rig 量测见 hidden_files/qa352）。 */
+#messages .msg-row:last-child, #ai-messages .msg-row:last-child { margin-bottom: 0; }
 /* QA 304/305 性能红线：长消息列表行级隔离——离屏行不参与逐帧重排
    （宽窗侧栏连续宽度推动时聊天区逐帧变宽，300 长气泡+CPU 节流 4x
    量测：无隔离 p95 33–50ms/超 25ms 帧 23，加隔离后 p95 16.7–33.4ms/
