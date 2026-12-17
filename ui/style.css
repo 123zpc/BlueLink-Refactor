@@ -1518,7 +1518,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* #3 AI 会话条：细滚动条（常态弱化、悬停加深）；拖拽中的胶囊半透明。
    v2.6.6 #6：容器补 min-width:0 允许在 flex 行内收缩出滚动（此前
    溢出胶囊被挤出不可达）；滚轮纵向滚动转横向（JS 接管，见 app.js）。
-   QA 350：此处原有的 scrollbar-width: thin 与 scrollbar-color 已删——
+   QA 349（根因）：此处原有的 scrollbar-width: thin 与 scrollbar-color 已删——
    二者在 Chromium 里接管滚动条、使下面 ::-webkit-scrollbar 的 6px
    失效（实测 thin→10px、只留 color→15px），是纵向滚动条的根因；
    细滚动条外观仍由 webkit 规则（高 6px、滑块色）保证。 */
