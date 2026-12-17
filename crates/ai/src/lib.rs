@@ -631,10 +631,13 @@ impl Utf8StreamDecoder {
                 Err(e) => {
                     let valid = e.valid_up_to();
                     if valid > 0 {
-                        // 安全：valid_up_to 之前的部分是合法 UTF-8
-                        out.push_str(unsafe {
-                            std::str::from_utf8_unchecked(&self.pending[..valid])
-                        });
+                        // valid_up_to 之前的部分按 Utf8Error 的约定必是合法
+                        // UTF-8（valid_up_to 即首个非法字节的位置），故此次
+                        // from_utf8 必成功；用 expect 而不用 unchecked：
+                        // 万一约定被打破也只 panic、不 UB（P2-3）。
+                        let s = std::str::from_utf8(&self.pending[..valid])
+                            .expect("valid_up_to 之前的字节必是合法 UTF-8");
+                        out.push_str(s);
                         self.pending.drain(..valid);
                     }
                     match e.error_len() {
@@ -3247,6 +3250,38 @@ mod tests {
         let mut out = dec.push(&[0xE4, 0xB8, 0x80, 0xFF, 0x61]);
         out.push_str(&dec.finish());
         assert_eq!(out, "一\u{FFFD}a");
+    }
+
+    /// P2-3 回归：替换 unsafe 解码后，合法前缀 + 尾部未完
+    /// 序列、合法前缀 + 中间非法字节、多非法字节夹合法文本三种
+    /// 情形必须与替换前逐字节一致，且不 panic、不丢字。
+    #[test]
+    fn p2_3_解码器合法前缀与非法字节组合() {
+        // 合法前缀（多字节汉字）+ 尾部未完序列：首块只出前缀，
+        // 补齐后拼回原文（走 valid > 0 + error_len None 分支）。
+        let mut dec = Utf8StreamDecoder::new();
+        let mut out = dec.push("你好".as_bytes());
+        out.push_str(&dec.push(&[0xE4, 0xB8]));
+        assert_eq!(out, "你好");
+        out.push_str(&dec.push(&[0x96]));
+        out.push_str(&dec.push("！".as_bytes()));
+        out.push_str(&dec.finish());
+        assert_eq!(out, "你好世！");
+
+        // 合法前缀 + 中间非法字节 + 后续合法文本（走 valid > 0 +
+        // error_len Some 分支，循环内再进一次同一分支）。
+        let mut dec = Utf8StreamDecoder::new();
+        let mut out = dec.push("你好".as_bytes());
+        out.push_str(&dec.push(&[0xFF]));
+        out.push_str(&dec.push("世界".as_bytes()));
+        out.push_str(&dec.finish());
+        assert_eq!(out, "你好\u{FFFD}世界");
+
+        // 多非法字节夹合法文本：每个非法字节各得一个替换符，
+        // 合法文本一段不少（同一 push 内多次进 valid > 0 分支）。
+        let mut dec = Utf8StreamDecoder::new();
+        let out = dec.push(b"a\xFFb\xFE\x80c");
+        assert_eq!(out, "a\u{FFFD}b\u{FFFD}\u{FFFD}c");
     }
 
     // ---- QA 283 编码/边界专项：多字节文本在任意字节切口不许出乱码 ----
