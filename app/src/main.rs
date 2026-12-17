@@ -2208,6 +2208,7 @@ struct TextFileView {
 /// GBK）——WebView 自带解码器，后端零新增依赖、零体积增量。
 #[tauri::command]
 fn read_text_file(path: String) -> Result<TextFileView, String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     let meta = std::fs::metadata(&path).map_err(|e| format!("文件不存在或不可读（{e}）"))?;
     if !meta.is_file() {
         return Err("不是文件".into());
@@ -2219,7 +2220,7 @@ fn read_text_file(path: String) -> Result<TextFileView, String> {
     Ok(TextFileView {
         size: bytes.len() as u64,
         degraded: meta.len() > TEXT_VIEWER_DEGRADE,
-        base64: base64_encode(&bytes),
+        base64: STANDARD.encode(&bytes),
     })
 }
 
@@ -2241,33 +2242,6 @@ fn allow_asset_file(
     app.asset_protocol_scope()
         .allow_file(std::path::Path::new(&path))
         .map_err(|e| e.to_string())
-}
-
-/// 标准 base64 编码（与既有 base64_decode 对称，手写避免新增依赖）。
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b = [
-            chunk[0] as u32,
-            *chunk.get(1).unwrap_or(&0) as u32,
-            *chunk.get(2).unwrap_or(&0) as u32,
-        ];
-        let n = (b[0] << 16) | (b[1] << 8) | b[2];
-        out.push(TABLE[(n >> 18) as usize & 63] as char);
-        out.push(TABLE[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[tauri::command]
@@ -5146,5 +5120,28 @@ mod tests {
             parse_direct_update(&nosig, "windows-x86_64-msi").is_err(),
             "缺签名应拒绝"
         );
+    }
+
+    /// P2-2：文本查看器走 base64 crate STANDARD 编码，RFC 4648 向量
+    /// 锁死行为（旧手写 base64_encode 已删；删前等价性由同名旧测试
+    /// base64_encode_matches_crate_standard 在 11 组输入上证过）。
+    #[test]
+    fn text_viewer_base64_is_standard_rfc4648() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let cases: [(&[u8], &str); 7] = [
+            (b"", ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(STANDARD.encode(input), expected);
+        }
+        // 二进制往返：编完能解回原字节。
+        let bin: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        assert_eq!(STANDARD.decode(STANDARD.encode(&bin)).unwrap(), bin);
     }
 }
