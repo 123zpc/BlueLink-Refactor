@@ -1330,7 +1330,18 @@ async function locateMessage(conversationId, messageId, colorHex) {
   } finally {
     // QA 312：只由最新一轮落旗——旧一轮被接管后提前返回，不许把
     // 新一轮的定位保护旗也清掉。
-    if (myGen === state.locateGen) state.locateInProgress = false;
+    if (myGen === state.locateGen) {
+      state.locateInProgress = false;
+      // QA 346：定位落点定后，按实际位置同步跟随——用户点引用是主
+      // 动离开最新，落在旧消息上时跟随须关；否则跟随仍为真，随后新
+      // 消息到达、迟加载图片定型、窗口恢复都会把视图抢回最新。
+      // 落在底部（回到回复到最新）时跟随保持开，新消息照常跟随。
+      const lc = isAi ? $("ai-messages") : $("messages");
+      if (lc) {
+        const ldist = lc.scrollHeight - lc.scrollTop - lc.clientHeight;
+        state.follow[isAi ? "ai" : "chat"] = ldist <= followTolerancePx(lc);
+      }
+    }
   }
   closeDrawer();
 }
@@ -4245,7 +4256,10 @@ function resnapIfFollowing() {
     // QA 333：跟随开着但尾部被裁时，挂载底不是真底——跳到真最新
     // （与旧行为一致：以前全量挂载时这里贴的就是真底）。
     if (key === "chat" && state.chatHasNewer) { jumpToLatestChat(); continue; }
-    const snap = () => { if (state.follow[key]) c.scrollTop = c.scrollHeight; };
+    // QA 346：三拍里的 rAF/180ms 延时拍只认 follow，不认定位旗——
+    // 定位开始前已排上的延时拍会在定位中途触发，把视图抢回最新。
+    // 延时拍也要认定位旗，定位期间一律不贴底。
+    const snap = () => { if (state.follow[key] && !state.locateInProgress) c.scrollTop = c.scrollHeight; };
     snap();
     requestAnimationFrame(snap);
     setTimeout(snap, 180);
