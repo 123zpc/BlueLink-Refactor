@@ -158,7 +158,10 @@ impl AsyncWrite for ChannelStream {
             self.out_acquire = Some(Box::pin(async move { slots.acquire_owned().await }));
         }
         let permit = {
-            let fut = self.out_acquire.as_mut().unwrap();
+            let fut = self
+                .out_acquire
+                .as_mut()
+                .expect("out_acquire 刚在上方判空赋值，不可能为 None");
             match fut.as_mut().poll(cx) {
                 Poll::Ready(Ok(p)) => {
                     self.out_acquire = None;
@@ -174,7 +177,12 @@ impl AsyncWrite for ChannelStream {
                 Poll::Pending => return Poll::Pending,
             }
         };
-        match self.outgoing.as_ref().unwrap().send((buf.to_vec(), permit)) {
+        match self
+            .outgoing
+            .as_ref()
+            .expect("outgoing 已在入口处判非空，不可能为 None")
+            .send((buf.to_vec(), permit))
+        {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(_) => Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -612,7 +620,10 @@ impl BleCentral {
         }
         // 稳定排序：按首次发现序排列（新发现的追加在后），信号只更新数值不改顺序
         {
-            let mut order = self.seen_order.lock().unwrap();
+            let mut order = self.seen_order.lock().unwrap_or_else(|e| {
+                crate::probe::log("ble", "seen_order 锁中毒，已取回数据继续运行");
+                e.into_inner()
+            });
             for d in &out {
                 if !order.contains(&d.id) {
                     order.push(d.id.clone());

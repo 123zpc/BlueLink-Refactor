@@ -115,7 +115,9 @@ mod imp {
             return; // 已在目标状态：幂等，不重复装卸、不重复记日志
         }
         if !active {
-            let (tid, handle) = slot.take().unwrap();
+            let (tid, handle) = slot
+                .take()
+                .expect("已判 slot.is_some()，take 不可能为 None");
             unsafe {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }

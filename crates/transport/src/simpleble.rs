@@ -41,6 +41,20 @@ mod imp {
         TransportError::Ble(e.to_string())
     }
 
+    /// 锁中毒时取回数据继续运行，绝不 panic（P1-2）：std Mutex 一旦中毒，
+    /// 后续每次 lock() 都返回 Err；直接 unwrap 会让持锁的蓝牙任务直接崩掉。
+    /// 中毒只说明曾有持锁线程 panic，数据本身仍可用，取回并记一笔日志
+    /// 继续跑（与 win_v_hotkey 的 THREAD_ID 同一口径）。
+    fn lock_recovered<'a, T>(m: &'a Mutex<T>, what: &str) -> std::sync::MutexGuard<'a, T> {
+        match m.lock() {
+            Ok(g) => g,
+            Err(poisoned) => {
+                crate::probe::log("simpleble", &format!("{what} 锁中毒，已取回数据继续运行"));
+                poisoned.into_inner()
+            }
+        }
+    }
+
     fn service_uuid() -> String {
         SERVICE_UUID.to_string()
     }
@@ -76,13 +90,13 @@ mod imp {
             // 重组解码器一次可带出 0..n 个按序载荷（乱序片入座等待时为 0，
             // 绝不按到达顺序喂流——v2.6.6 #19）
             let payloads = {
-                let mut dec = self.slicer.lock().unwrap();
+                let mut dec = lock_recovered(&self.slicer, "切片解码器");
                 dec.decode(&data)
             };
             if payloads.is_empty() {
                 return;
             }
-            let tx = self.tx.lock().unwrap().clone();
+            let tx = lock_recovered(&self.tx, "会话发送端").clone();
             if let Some(tx) = tx {
                 for bytes in payloads {
                     if tx.send(bytes).await.is_err() {
@@ -93,7 +107,7 @@ mod imp {
         }
 
         fn close(&self) {
-            self.tx.lock().unwrap().take();
+            lock_recovered(&self.tx, "会话发送端").take();
         }
     }
 
@@ -139,7 +153,7 @@ mod imp {
     impl SbleCentral {
         /// 当前适配器句柄的克隆（FFI 句柄本身是引用计数句柄，克隆廉价）。
         fn adapter(&self) -> Adapter {
-            self.adapter.lock().unwrap().clone()
+            lock_recovered(&self.adapter, "适配器句柄").clone()
         }
 
         /// 适配器重初始化（v2.6.5，#18）：丢弃现有适配器句柄、重新枚举
@@ -160,8 +174,8 @@ mod imp {
             .flatten();
             match fresh {
                 Some(a) => {
-                    *self.adapter.lock().unwrap() = a;
-                    let mut found = self.found.lock().unwrap();
+                    *lock_recovered(&self.adapter, "适配器句柄") = a;
+                    let mut found = lock_recovered(&self.found, "发现设备表");
                     found.order.clear();
                     found.map.clear();
                     crate::probe::log("simpleble", "适配器已重初始化（旧句柄与发现表已丢弃）");
@@ -238,7 +252,7 @@ mod imp {
             .map_err(|e| TransportError::Ble(format!("扫描读取失败：{e}")))??;
             let mut out = Vec::with_capacity(hits.len());
             {
-                let mut found = self.found.lock().unwrap();
+                let mut found = lock_recovered(&self.found, "发现设备表");
                 for (dev, peripheral) in hits {
                     if !found.map.contains_key(&dev.id) {
                         found.order.push(dev.id.clone());
@@ -268,7 +282,7 @@ mod imp {
         /// 广播地址/栈状态，不清掉重试只会再撞一次握手超时。
         pub async fn forget_device(&self, device_id: &str) {
             let peripheral = {
-                let mut found = self.found.lock().unwrap();
+                let mut found = lock_recovered(&self.found, "发现设备表");
                 found.order.retain(|x| x != device_id);
                 found.map.remove(device_id)
             };
@@ -297,7 +311,10 @@ mod imp {
             let lookup_start = std::time::Instant::now();
             let mut wait_logged = false;
             let peripheral = loop {
-                let found = self.found.lock().unwrap().map.get(device_id).cloned();
+                let found = lock_recovered(&self.found, "发现设备表")
+                    .map
+                    .get(device_id)
+                    .cloned();
                 if let Some(p) = found {
                     break p;
                 }
@@ -701,15 +718,15 @@ mod imp {
                                 "simpleble",
                                 &format!("服务端：有设备连入（对方 {addr}）"),
                             );
-                            *client_addr.lock().unwrap() = Some(addr);
+                            *lock_recovered(&client_addr, "客户端地址") = Some(addr);
                         }
                         ClientEvent::Disconnected(addr) => {
                             crate::probe::log_step(
                                 "simpleble",
                                 &format!("服务端：对方断开（对方 {addr}）"),
                             );
-                            *client_addr.lock().unwrap() = None;
-                            if let Some(session) = link.lock().unwrap().take() {
+                            *lock_recovered(&client_addr, "客户端地址") = None;
+                            if let Some(session) = lock_recovered(&link, "当前链路").take() {
                                 session.close();
                             }
                         }
@@ -732,7 +749,7 @@ mod imp {
                                 "simpleble",
                                 "服务端：对方已订阅通知，链路建立，等待握手",
                             );
-                            if link.lock().unwrap().is_some() {
+                            if lock_recovered(&link, "当前链路").is_some() {
                                 continue; // 已有链路，忽略重复订阅
                             }
                             let (stream, ends) = channel_stream();
@@ -742,7 +759,7 @@ mod imp {
                                 aired_bytes,
                             } = ends;
                             let session = SessionTx::new(incoming_tx);
-                            *link.lock().unwrap() = Some(session.clone());
+                            *lock_recovered(&link, "当前链路") = Some(session.clone());
                             // 出站泵：流字节 → 按 ATT_CHUNK 切片 set_value 通知对端
                             let out_char = outbox_pump.clone();
                             let w_session = session.clone();
@@ -771,9 +788,7 @@ mod imp {
                                 }
                                 w_session.close();
                             });
-                            let addr = client_addr
-                                .lock()
-                                .unwrap()
+                            let addr = lock_recovered(&client_addr, "客户端地址")
                                 .clone()
                                 .unwrap_or_else(|| "peer".to_string());
                             let conn = Conn::new_with_air(
@@ -786,7 +801,7 @@ mod imp {
                             }
                         }
                         Ev::Unsubscribed => {
-                            if let Some(session) = link.lock().unwrap().take() {
+                            if let Some(session) = lock_recovered(&link, "当前链路").take() {
                                 session.close();
                             }
                         }
@@ -803,7 +818,7 @@ mod imp {
                 use simplersble::LocalCharacteristicEvent as Ev;
                 while let Some(event) = inbox_events.next().await {
                     if let Ev::Written(data) = event {
-                        let session = link.lock().unwrap().clone();
+                        let session = lock_recovered(&link, "当前链路").clone();
                         if let Some(session) = session {
                             session.send(data).await;
                         }
@@ -837,6 +852,21 @@ mod imp {
             assert_eq!(service_uuid(), crate::ble::SERVICE_UUID.to_string());
             assert_eq!(inbox_uuid(), crate::ble::INBOX_UUID.to_string());
             assert_eq!(outbox_uuid(), crate::ble::OUTBOX_UUID.to_string());
+        }
+
+        /// 锁中毒后取回数据继续运行（P1-2）：持锁线程 panic 会让 Mutex
+        /// 中毒，lock_recovered 必须不 panic、取回原数据，而不是像
+        /// lock().unwrap() 那样把中毒扩散成新的 panic。
+        #[test]
+        fn 锁中毒后取回数据继续运行() {
+            let m = Mutex::new(42u32);
+            let _ = std::panic::catch_unwind(|| {
+                let _g = m.lock().unwrap();
+                panic!("故意中毒");
+            });
+            assert!(m.is_poisoned());
+            let g = lock_recovered(&m, "测试锁");
+            assert_eq!(*g, 42);
         }
     }
 }

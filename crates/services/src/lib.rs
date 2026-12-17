@@ -6512,7 +6512,10 @@ impl Node {
                 }
             }
         }
-        let f = st.file.as_mut().unwrap();
+        let f = st
+            .file
+            .as_mut()
+            .expect("半成品文件句柄刚打开成功，不可能为 None");
         let io_res = f
             .seek(SeekFrom::Start(chunk.offset))
             .and_then(|_| f.write_all(&data));
@@ -6652,7 +6655,13 @@ impl Node {
         // 失败、照常回执，绝不让发送端干等（故障隔离，审计补强）。
         let digest_res: Result<(String, &'static str), String> =
             if st.hasher.is_some() && st.hashed_upto == st.total {
-                let digest = format!("{:x}", st.hasher.take().unwrap().finalize());
+                let digest = format!(
+                    "{:x}",
+                    st.hasher
+                        .take()
+                        .expect("hasher 已判 is_some，不可能为 None")
+                        .finalize()
+                );
                 Ok((digest, "增量哈希"))
             } else {
                 // 整文件重算挪出接收循环：大文件要读数秒，堵在循环里

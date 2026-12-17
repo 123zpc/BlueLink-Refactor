@@ -660,7 +660,11 @@ impl FrameDecoder {
             if self.buffered() < 6 {
                 return None; // 魔数+长度还没到齐
             }
-            let len = u32::from_le_bytes(self.view()[2..6].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(
+                self.view()[2..6]
+                    .try_into()
+                    .expect("已校验 buffered() >= 6，[2..6] 恒为 4 字节"),
+            ) as usize;
             if !(5..=MAX_LEN_FIELD).contains(&len) {
                 // 长度离谱：这不是帧头，丢 1 字节继续扫描
                 self.frames_dropped += 1;
@@ -676,7 +680,11 @@ impl FrameDecoder {
             let (ok, parsed) = {
                 let typed = &self.view()[6..6 + len];
                 let (tp, crc_bytes) = typed.split_at(typed.len() - 4);
-                let crc_stored = u32::from_le_bytes(crc_bytes.try_into().unwrap());
+                let crc_stored = u32::from_le_bytes(
+                    crc_bytes
+                        .try_into()
+                        .expect("len 已校验 >= 5，CRC 尾部恒为 4 字节"),
+                );
                 if crc32(tp) != crc_stored {
                     (false, None)
                 } else {

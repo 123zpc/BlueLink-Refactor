@@ -93,7 +93,13 @@ pub fn parse_hdrop_data(data: &[u8]) -> Vec<String> {
     if data.len() < 20 {
         return Vec::new();
     }
-    let rd32 = |off: usize| u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+    let rd32 = |off: usize| {
+        u32::from_le_bytes(
+            data[off..off + 4]
+                .try_into()
+                .expect("已校验 data.len() >= 20，rd32 只取 0/16 两处，恒为 4 字节"),
+        )
+    };
     let p_files = rd32(0) as usize;
     let f_wide = rd32(16) != 0;
     if p_files >= data.len() {
