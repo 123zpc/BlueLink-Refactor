@@ -45,8 +45,14 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    头纱还是满幅、用户正看着深色克隆，气泡就这么跳一下，即本项
    的“闪一下”。克隆层只活 1.2 秒且行数受窗口化挂载所限（聊天页
    约 121 行），全量渲染成本可忽略；不碰 theme-instant，不脏全
-   量样式（QA 329 不回归）。 */
+   量样式（QA 329 不回归）。
+   QA 357：同一条规则扩展到 .list-item（会话/标签/收藏/搜索列表行，
+   content-visibility:auto + contain-intrinsic-size 57px）。克隆列表项
+   建遮罩那一刻全按真高排，设完 scrollTop、过几帧后远处行被跳过坍到
+   记忆尺寸，锚点上移、建时算好的滚动 delta 过期（实测 5 行），所以
+   克隆列表项也必须从建起就稳定真高；否则锚点映射只对 .msg-row 有效。 */
 #veil-overlay .msg-row { content-visibility: visible; }
+#veil-overlay .list-item { content-visibility: visible; }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;

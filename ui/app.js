@@ -6330,7 +6330,7 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null };
 // QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
 // 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
 // 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
@@ -6409,6 +6409,19 @@ function veilSyncLive() {
   for (const s of Veil.live) {
     const d = Veil.pairMap.get(s);
     if (d) veilSyncNode(s, d);
+  }
+  // QA 357：浮钮显隐同步——真列表的 44px 底边距（QA 353）由 :has() 跟浮钮
+  // 显隐走；动画中途用户滚动致浮钮翻转时，真列表 clientHeight 会变，克隆
+  // 浮钮若冻结在建遮罩时的状态，克隆视口就比真列表矮/高 44px、窗口边缘
+  // 差一行。只镜像 .hidden 类（纯 DOM 写，不读布局）；类实际翻转时 CSS
+  // 过渡与真列表同为 0.15s，克隆边距跟着走，逐帧只做 classList 检查，
+  // 翻转那一帧才有一次克隆子树样式重算（且只在用户中途滚动时发生），
+  // 不是 QA 329 那种逐帧读布局。
+  if (Veil.btnPairs) {
+    for (const pair of Veil.btnPairs) {
+      const hidden = pair[0].classList.contains('hidden');
+      if (pair[1].classList.contains('hidden') !== hidden) pair[1].classList.toggle('hidden', hidden);
+    }
   }
 }
 // 第一版曲线近似（演示同款）：cubic-bezier(.45,0,.2,1) 的 y 分量
@@ -6623,14 +6636,19 @@ function setThemeMode(mode, instant = true) {
 // 空操作、无须先读比对。
 function veilSyncNode(s, d) {
   const c = Veil.scrollCache ? Veil.scrollCache.get(s) : null;
+  // QA 357：克隆滚动位置按锚点 delta 平移（见 veilScrollDelta），不是直抄
+  // 真 scrollTop——真列表被跳过的行按占位（.msg-row 72px / .list-item 57px）
+  // 计入 scrollHeight，克隆行按真高渲染，两边 scrollHeight 不同，同一数值
+  // 对应不同的内容窗口。delta 在建遮罩时算好，逐帧只做减法、不读布局。
+  const delta = Veil.scrollDelta ? (Veil.scrollDelta.get(s) || 0) : 0;
   if (c) {
-    d.scrollTop = c.top;
+    d.scrollTop = c.top - delta;
     d.scrollLeft = c.left;
   } else {
     // 防御分支：无缓存时读一次并记入缓存，之后不再读。
     const top = s.scrollTop, left = s.scrollLeft;
     if (Veil.scrollCache) Veil.scrollCache.set(s, { top, left });
-    d.scrollTop = top;
+    d.scrollTop = top - delta;
     d.scrollLeft = left;
   }
   if (s.tagName === "INPUT" || s.tagName === "TEXTAREA") {
@@ -6644,6 +6662,42 @@ function veilSyncNode(s, d) {
     } else d.selectedIndex = s.selectedIndex;
   }
   if ("disabled" in s) d.disabled = s.disabled;
+}
+// QA 357：克隆滚动锚点映射——真列表 scrollTop 不能直抄给克隆。真列表被跳过
+// 的行按 contain-intrinsic-size 占位（.msg-row 72px / .list-item 57px）计入
+// scrollHeight，克隆行是全新节点、按真高渲染（.msg-row 另有 QA 350 的
+// content-visibility: visible），两边 scrollHeight 不同（短消息真高约 63px，
+// 每行差 9px，百来行累积差可达一屏）；同一 scrollTop 数值在克隆坐标系里对
+// 应更靠后的内容窗口，上滑读历史时克隆窗口往后错 5 行以上、历史越长错得
+// 越多（用户报“10 个气泡以上”“大概一屏”）。贴底时两边各自钳制到最大值、
+// 窗口恰好重合，所以跟随最新时看不出。修法：建遮罩时（布局干净，只读这
+// 一回）以首个可见子元素为锚点，把真窗口按内容映射到克隆——克隆 scrollTop
+// = 克隆锚行内容偏移 - 真锚行视口内偏移；返回 delta = 真 scrollTop - 克隆
+// scrollTop，逐帧同步时用 delta 平移（纯算术，不读布局，QA 329 不回归）。
+// 两边 scrollHeight 相等时 delta 为 0、沿用直抄。锚点找不到（空列表）也
+// 回 0。注意：delta 在建遮罩时算好，动画期间若真列表内容高度变化（新消息
+// 到达、图片迟加载定型），delta 会轻微过时——浏览器对 scrollTop 的上下限
+// 钳制兜底（顶/底两端仍对齐），比直抄的整屏错位严格更优。
+function veilScrollDelta(s, d) {
+  if (!(s instanceof Element) || s.scrollHeight <= s.clientHeight) return 0;
+  if (d.scrollHeight === s.scrollHeight) return 0;
+  const sr = s.getBoundingClientRect();
+  const dr = d.getBoundingClientRect();
+  let anchor = null, anchorTop = 0;
+  for (const child of s.children) {
+    const r = child.getBoundingClientRect();
+    if (r.height <= 0) continue;
+    if (r.bottom > sr.top + 1) { anchor = child; anchorTop = r.top; break; }
+  }
+  if (!anchor) return 0;
+  // 克隆是 faithful 拷贝，子元素顺序一致，按下标找同一锚点最稳妥
+  // （data-mid 只在 .msg-row 上有，日期分隔等节点没有）。
+  const idx = Array.prototype.indexOf.call(s.children, anchor);
+  const dAnchor = d.children[idx] || null;
+  if (!dAnchor) return 0;
+  const dAnchorTop = dAnchor.getBoundingClientRect().top;
+  const wantCloneTop = (dAnchorTop - dr.top + d.scrollTop) - (anchorTop - sr.top);
+  return s.scrollTop - wantCloneTop;
 }
 // 克隆整窗（标题栏 + 应用区）并强制深色。id 全部保留：全应用的布局
 // 规则大半是 id 选择器（#nav 宽 64px、#main flex:1、#aside 绝对定位…），
@@ -6679,6 +6733,24 @@ function veilBuildOverlay() {
   for (const s of Veil.live) {
     const d = veilCloneOf(wrap, s);
     if (d) Veil.pairMap.set(s, d);
+  }
+  // QA 357：先算滚动锚点 delta 再首次同步——veilSyncNode 写克隆 scrollTop
+  // 时用 delta 平移，否则首帧克隆窗口就是错的。
+  Veil.scrollDelta = new Map();
+  for (const s of Veil.live) {
+    const d = Veil.pairMap.get(s);
+    if (!d) continue;
+    const delta = veilScrollDelta(s, d);
+    if (delta) Veil.scrollDelta.set(s, delta);
+  }
+  // QA 357：浮钮真/克隆配对（回到底部 / 回到回复 / AI 回到最新），逐帧
+  // 同步显隐，见 veilSyncLive。
+  Veil.btnPairs = [];
+  for (const id of ['btn-bottom', 'back-to-reply', 'btn-ai-bottom']) {
+    const real = document.getElementById(id);
+    if (!real) continue;
+    const clone = veilCloneOf(wrap, real);
+    if (clone) Veil.btnPairs.push([real, clone]);
   }
   veilSyncLive();
   return wrap;
@@ -6717,7 +6789,7 @@ function veilFinish() {
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
-  Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null;
+  Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null; Veil.scrollDelta = null; Veil.btnPairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   Veil.dir = null; Veil.target = null;
 }
