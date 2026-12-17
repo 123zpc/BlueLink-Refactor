@@ -880,6 +880,14 @@ section { display: flex; flex-direction: column; height: 100%; }
 #date-rail:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
 #date-rail { scrollbar-color: transparent transparent; }
 #date-rail:hover { scrollbar-color: var(--border-strong) transparent; }
+/* QA 360：#ai-messages 滚动条平时隐藏、悬浮才显示（与 #messages 的 QA 341、
+   #date-rail 的 QA 358 同口径）。QA 358 横扫量出 AI 页滑块两态均为
+   rgb(216,213,207) 常年可见；用户 2026-12-17 21:27 拍板 AI 页也改。 */
+#ai-messages::-webkit-scrollbar-thumb { background: transparent; }
+#ai-messages::-webkit-scrollbar-track { background: transparent; }
+#ai-messages:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
+#ai-messages { scrollbar-color: transparent transparent; }
+#ai-messages:hover { scrollbar-color: var(--border-strong) transparent; }
 
 /* ===== v2.1.0：列表收起 / 长文本折叠 / 文档提示条 / 拖放层 / 标签彩签 ===== */
 .msg-text.collapsed { max-height: 168px; overflow: hidden; }
