@@ -931,7 +931,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 
 #file-menu { position: fixed; min-width: 168px; z-index: 40; padding: 4px; }
 #file-menu button { display: block; width: 100%; text-align: left; padding: 7px 10px; border: none; background: none;
-  color: var(--text); font-size: 13px; border-radius: 6px; cursor: pointer; }
+  color: var(--text); font-size: 13px; border-radius: 6px; cursor: pointer; white-space: nowrap; /* QA 343：菜单项不折行 */ }
 #file-menu button:hover:not(:disabled) { background: var(--hover); }
 #file-menu button:disabled { color: var(--muted); cursor: default; }
 #file-menu button.fm-danger { color: #E11D48; }

@@ -1980,6 +1980,11 @@ function renderPinBar(pins, convId, bar) {
 function placeMenuAt(menu, x, y) {
   menu.style.visibility = "hidden";
   menu.classList.remove("hidden");
+  // QA 343：量自然宽——菜单若已贴在右缘，offsetWidth 会被视口剩余宽
+  // 夹住（比内容窄），文案变长后重定位仍量不到自然宽；先把 left/top
+  // 归零再量，可用量即内容自然宽，定位时再按自然宽钳回视口内。
+  menu.style.left = "0px";
+  menu.style.top = "0px";
   const w = menu.offsetWidth, h = menu.offsetHeight;
   menu.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 4)) + "px";
   menu.style.top = Math.max(4, Math.min(y, window.innerHeight - h - 4)) + "px";
@@ -4066,6 +4071,9 @@ function openAiChipMenu(chip, conv, x, y) {
         if (!b.dataset.armed) {
           b.dataset.armed = "1";
           b.textContent = I18N.t("chat.deleteItAllMessagesWillBeIncluded");
+          // QA 343：确认文案比原按钮长，菜单须按新文案重算宽并重定位，
+          // 否则靠右缘打开时可用宽不够、文案折行。
+          placeMenuAt(menu, x, y);
           return;
         }
         menu.classList.add("hidden");
