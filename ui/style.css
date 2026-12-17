@@ -552,7 +552,9 @@ section { display: flex; flex-direction: column; height: 100%; }
    恢复 16px、行间距不变。末行 margin 大半不计入 scrollHeight，滑块
    不受影响。另 padding-bottom 20→8px：列表底缘之下已有 44px 浮钮带，
    20px 是双重留白；改后仍留 8px 呼吸位。两项共省 28px，44px 浮钮带
-   不动（QA 332/340），滑块三态恒定（rig 量测见 hidden_files/qa352）。 */
+   不动（QA 332/340），滑块三态恒定（rig 量测见 hidden_files/qa352）。
+   QA 353：44px 浮钮带改动态（有钮时留、无钮时 0），滑块三态不再恒定，
+   见 hidden_files/qa353/verification.md。 */
 #messages .msg-row:last-child, #ai-messages .msg-row:last-child { margin-bottom: 0; }
 /* QA 304/305 性能红线：长消息列表行级隔离——离屏行不参与逐帧重排
    （宽窗侧栏连续宽度推动时聊天区逐帧变宽，300 长气泡+CPU 节流 4x
@@ -946,14 +948,22 @@ section { display: flex; flex-direction: column; height: 100%; }
    QA 340：双钮由叠放改并排（见下），不再有 54px 叠放位。 */
 #back-to-reply, #btn-bottom { position: absolute; right: 18px; bottom: calc(100% + 12px); z-index: 8; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
 /* QA 340：双钮并排——两钮同处 12px 主位，back-to-reply 移到 btn-bottom 左侧，
-   不再叠放要 86px 纵向空间；配合 #messages 常驻 44px，双钮态滑块也不动。
+   不再叠放要 86px 纵向空间；配合动态浮钮带（QA 353：有钮时 44px），单/双钮态滑块相同。
    右侧偏移按最宽的英文 btn-bottom（约 129px）取 155px，中文钮较窄时间距
    会大一些，双钮态正常流程互斥（见 syncBottomBtn），属罕见态，可接受。 */
 #chat-view:has(#btn-bottom:not(.hidden)) #back-to-reply { bottom: calc(100% + 12px); right: 155px; }
-/* QA 340：#messages 常驻 44px 底边距（浮钮带永久预留），取代 QA 332 的动态 :has() margin。
-   按钮显隐不再改变列表可视高度，滑块长度恒定；浮钮始终坐在列表视口之外的 44px 空隙里，
-   任何滚动位置下都不盖任何消息行。代价：无钮时列表也短 44px（约 7%），换滑块全程稳定。 */
-#messages { margin-bottom: 44px; }
+/* QA 353：浮钮带改动态——无钮时不预留（列表贴到 composer，气泡到输入框
+   间隙只剩时间戳行 + 两个内边距约 41px），有钮时才留 44px。底边距跟
+   按钮显隐走 :has()（任一浮钮可见即留带），margin 过渡 0.15s，滑块随
+   之渐变而非突跳；但三态滑块尺寸仍会变（无钮最大、有钮较小，单/双钮
+   相同），见 hidden_files/qa353/verification.md 实测数。稳态下按钮
+   出现时底边距已是 44px、不盖行；过渡的约 0.15s 内按钮与底行有短暂
+   交叠（量测见 verification.md），属带展开的过程态。
+   QA 340 的常驻 44px 至此撤回（无钮时不再空占 44px）。 */
+#messages, #ai-messages { transition: margin-bottom 0.15s ease; }
+#chat-view:has(#btn-bottom:not(.hidden)) #messages,
+#chat-view:has(#back-to-reply:not(.hidden)) #messages,
+#ai-view:has(#btn-ai-bottom:not(.hidden)) #ai-messages { margin-bottom: 44px; }
 
 #attach-bar, #ai-attach-bar { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; margin-bottom: 6px;
   background: var(--accent-soft); border-radius: 8px; font-size: 12.5px; }
@@ -1420,8 +1430,8 @@ section { display: flex; flex-direction: column; height: 100%; }
   border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer;
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
 /* QA 332：AI 页同款——按钮显示时列表留出 44px 专属条带，不盖消息行。
-   QA 340：同聊天页，改常驻 44px（动态 margin 会让滑块跟着变短）。 */
-#ai-messages { margin-bottom: 44px; }
+   QA 353：与聊天页同款动态规则，见 #messages 处的 QA 353 注释（有钮时 44px、
+   无钮时 0；QA 340 的常驻 44px 已撤回）。 */
 #ai-think-note { padding: 4px 14px; font-size: 11.5px; color: var(--muted); }
 /* v1.0.1 思考胶囊定版（用户点验效果图）：去掉裸勾选框，状态由胶囊
    自身表达——开=强调色实底+白字，关=弱化灰面+灰字。checkbox 本体按
