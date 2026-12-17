@@ -869,6 +869,17 @@ section { display: flex; flex-direction: column; height: 100%; }
 #messages:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
 #messages { scrollbar-color: transparent transparent; }
 #messages:hover { scrollbar-color: var(--border-strong) transparent; }
+/* QA 358：#date-rail 滚动条平时隐藏、悬浮才显示（与 #messages 的 QA 341 同口径）。
+   根因（rig 实测）：日期栏滑块常年 var(--border-strong)，输入框升高 →
+   layoutDateRail() 缩小 maxHeight → 点列溢出 → 滚动条非悬浮现形；红框里的
+   正是日期栏滚动条（点列 + 滑块），不是 #messages 的（其滑块非悬浮透明）。
+   v1.3.3 的 QA 351 只藏了箭头，滑块仍会在输入框升高时现形，故此处补悬浮隐藏。
+   #ai-messages 不动（QA 341 定口径，用户只点了右侧消息列表）。 */
+#date-rail::-webkit-scrollbar-thumb { background: transparent; }
+#date-rail::-webkit-scrollbar-track { background: transparent; }
+#date-rail:hover::-webkit-scrollbar-thumb { background: var(--border-strong); }
+#date-rail { scrollbar-color: transparent transparent; }
+#date-rail:hover { scrollbar-color: var(--border-strong) transparent; }
 
 /* ===== v2.1.0：列表收起 / 长文本折叠 / 文档提示条 / 拖放层 / 标签彩签 ===== */
 .msg-text.collapsed { max-height: 168px; overflow: hidden; }
