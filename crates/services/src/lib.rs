@@ -758,6 +758,51 @@ fn receive_date_dir_name(now: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// 校验对端传入的 transfer_id，仅允许安全字符（P0-1）：
+/// 非空、长度 ≤128、只含 ASCII 字母数字/`-`/`_`。本机发出的
+/// transfer_id 由 derive_transfer_id 生成（36 位小写十六进制
+/// UUID 形），天然满足本规则；含 `../`、分隔符、超长者一律拒绝，
+/// 绝不拿它拼落盘路径。
+fn is_safe_transfer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Windows 保留设备名加 `_` 前缀（P0-1）：CON/PRN/AUX/NUL、
+/// COM1–COM9、LPT1–LPT9，比较时取第一个 `.` 之前的词干、忽略
+/// 大小写；带扩展名者同样处理（Windows 上 `CON.txt` 也是设备名）。
+fn prefix_reserved_device_name(name: &str) -> String {
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    let stem = name.split('.').next().unwrap_or_default();
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        format!("_{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// 净化对端传入的文件名，只保留末段文件名（P0-1），收发/落盘
+/// 统一复用：同时按 `/` 与 `\` 取最后一段（跨平台接收时 `\` 在
+/// Linux 上不是分隔符，必须显式处理），再过 `Path::file_name()`；
+/// 空串、`.`、`..` 一律拒绝；Windows 保留设备名加 `_` 前缀。
+/// 合法中文名、空格、多级扩展名原样保留。
+fn sanitize_received_filename(raw: &str) -> Result<String, ServiceError> {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let name = Path::new(last)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .ok_or_else(|| ServiceError::Other(format!("非法文件名：{raw}")))?;
+    Ok(prefix_reserved_device_name(name))
+}
+
 /// 尝试压缩分片（zstd）：已知压缩格式或压不动时返回 None（直传）。
 fn try_compress(data: &[u8], file_name: &str) -> Option<Vec<u8>> {
     let ext = Path::new(file_name).extension()?.to_str()?.to_lowercase();
@@ -6012,6 +6057,38 @@ impl Node {
         Ok(group_id)
     }
 
+    /// 拒收一个文件要约（P0-1 非法字段 / 整组已取消共用）：
+    /// 先回 FileCancel 让对端把该成员记入取消集，再回「已全收」的
+    /// FileAccept 让对端等待立刻返回、随即自查取消集收尾——顺序
+    /// 不能反：对端接收循环逐帧处理，先取消后唤醒才没有竞态。
+    /// 不建接收账、不落 .part、不建组行、不碰磁盘。
+    async fn reject_file_offer(
+        &self,
+        session: &Arc<PeerSession>,
+        transfer_id: &str,
+        size: u64,
+    ) -> Result<(), ServiceError> {
+        session
+            .conn
+            .send(&Frame::Control(Control::FileCancel {
+                transfer_id: transfer_id.to_string(),
+            }))
+            .await?;
+        let full: Ranges = if size > 0 {
+            vec![(0, size)]
+        } else {
+            Vec::new()
+        };
+        session
+            .conn
+            .send(&Frame::Control(Control::FileAccept {
+                transfer_id: transfer_id.to_string(),
+                received: full,
+            }))
+            .await?;
+        Ok(())
+    }
+
     // 参数与 FileOffer 帧字段一一对应，豁免参数个数检查
     #[allow(clippy::too_many_arguments)]
     async fn on_file_offer(
@@ -6026,6 +6103,27 @@ impl Node {
         group: Option<GroupRef>,
         update_pkg: bool,
     ) -> Result<(), ServiceError> {
+        // P0-1：对端字段先验后用——transfer_id 与 name 都直接决定
+        // 落盘路径（.part 路径、最终落地路径），非法值在建接收账、
+        // 打开 .part 之前就拒收：记日志、回 FileCancel + 已全收
+        // FileAccept（对端等待立刻返回并按取消收尾），不建接收账、
+        // 不落 .part、不建组行。会话本身不受影响（故障隔离）。
+        if !is_safe_transfer_id(&transfer_id) {
+            log::log_line(
+                "files",
+                &format!("拒绝非法传输 ID 的文件要约：{transfer_id}"),
+            );
+            self.reject_file_offer(session, &transfer_id, size).await?;
+            return Ok(());
+        }
+        let name = match sanitize_received_filename(&name) {
+            Ok(n) => n,
+            Err(e) => {
+                log::log_line("files", &format!("拒绝非法文件名的文件要约（{name}）：{e}"));
+                self.reject_file_offer(session, &transfer_id, size).await?;
+                return Ok(());
+            }
+        };
         // 整组已取消（v1.0.7）：后续成员要约秒拒。先回 FileCancel
         // 让对端把该成员记入取消集，再回「已全收」的 FileAccept 让
         // 对端等待立刻返回、随即自查取消集收尾——顺序不能反：对端
@@ -6037,24 +6135,7 @@ impl Node {
             let group_cancelled =
                 !update_pkg && self.cancelled_groups.lock().await.contains(&g.group_id);
             if group_cancelled {
-                session
-                    .conn
-                    .send(&Frame::Control(Control::FileCancel {
-                        transfer_id: transfer_id.clone(),
-                    }))
-                    .await?;
-                let full: Ranges = if size > 0 {
-                    vec![(0, size)]
-                } else {
-                    Vec::new()
-                };
-                session
-                    .conn
-                    .send(&Frame::Control(Control::FileAccept {
-                        transfer_id,
-                        received: full,
-                    }))
-                    .await?;
+                self.reject_file_offer(session, &transfer_id, size).await?;
                 return Ok(());
             }
         }
@@ -6569,19 +6650,35 @@ impl Node {
         // （自动创建）；半成品 .part 仍留在接收目录根下不挪窝。
         // 中继更新包例外：落更新暂存目录、文件名只取末段（防对端给的
         // 名字带路径穿越），且不走消息/文件库回写，只把传输账收尾。
-        let (land_dir, final_path) = if st.update_pkg {
-            let fname = Path::new(&st.name)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "update-package.bin".to_string());
+        // P0-1：落盘前再净化一次（纵深防御：RecvState.name 理论上
+        // 已在要约处净化过，这里防任何旁路构造出的脏名字）；更新包
+        // 分支与常规分支共用同一套净化函数。常规分支名字非法时绝不
+        // 落盘（占位路径不用于任何 IO，下面 ok 置 false 后跳过落盘）。
+        let mut name_rejected = false;
+        let (land_dir, final_path, land_root) = if st.update_pkg {
+            let fname = sanitize_received_filename(&st.name)
+                .unwrap_or_else(|_| "update-package.bin".to_string());
             let dir = self.updates_dir.clone();
             let p = dir.join(fname);
-            (dir, p)
+            (dir.clone(), p, dir)
         } else {
-            let dir = self.download_dir().join(receive_date_dir_name(now_ms()));
-            let p = dir.join(&st.name);
-            (dir, p)
+            match sanitize_received_filename(&st.name) {
+                Ok(fname) => {
+                    let dir = self.download_dir().join(receive_date_dir_name(now_ms()));
+                    let p = dir.join(fname);
+                    (dir, p, self.download_dir())
+                }
+                Err(e) => {
+                    log::log_line(
+                        "files",
+                        &format!("接收文件名非法，拒绝落盘（{}）：{e}", st.name),
+                    );
+                    name_rejected = true;
+                    let dir = self.download_dir().join(receive_date_dir_name(now_ms()));
+                    let p = dir.join(".rejected");
+                    (dir, p, self.download_dir())
+                }
+            }
         };
         // rename/落库失败同判该文件失败（不冒泡挂死发送端），但与
         // 哈希不符分开记 land_failed：字节是好的、只是没存下去，
@@ -6590,6 +6687,12 @@ impl Node {
         // 被报成校验失败，用户连重试三轮全灭）。
         let mut ok = ok;
         let mut land_failed = false;
+        if name_rejected {
+            // P0-1：名字非法，字节再好也绝不落盘，按保存失败处理，
+            // 半成品保留待续传（与其它落盘失败同一口径）。
+            ok = false;
+            land_failed = true;
+        }
         if ok {
             // 落盘与回写分开记账（评审 #2）：移动失败才是「半成品
             // 保留待续传」；移动成功但回写失败时终点已有一份无记录
@@ -6597,7 +6700,25 @@ impl Node {
             // 的现场干净（终点无完整副本、半成品该留的留）。
             let mut moved_ok = false;
             let landed = std::fs::create_dir_all(&land_dir)
-                .and_then(|_| move_file_land(&st.part_path, &final_path))
+                .and_then(|_| {
+                    // P0-1 落盘前最后核对：终点父目录规范化后必须等于
+                    // 落盘目录，且落盘目录必须在允许根目录内（常规文件
+                    // 是接收目录、更新包是更新暂存目录）；净化已保证
+                    // 文件名不含分隔符，这里是纵深防御的第二道锁。
+                    let root = std::fs::canonicalize(&land_root)?;
+                    let land = std::fs::canonicalize(&land_dir)?;
+                    if !land.starts_with(&root) {
+                        return Err(std::io::Error::other("落盘目录越出允许范围"));
+                    }
+                    let parent = final_path
+                        .parent()
+                        .ok_or_else(|| std::io::Error::other("落盘路径无父目录"))?;
+                    let parent_c = std::fs::canonicalize(parent)?;
+                    if parent_c != land {
+                        return Err(std::io::Error::other("落盘终点父目录与落盘目录不一致"));
+                    }
+                    move_file_land(&st.part_path, &final_path)
+                })
                 .and_then(|_| {
                     moved_ok = true;
                     if st.update_pkg {
@@ -12099,5 +12220,242 @@ mod qa280_usage_tests {
             参数,
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod p0_1_path_tests {
+    use super::*;
+
+    fn temp_node(name: &str) -> (Arc<Node>, PathBuf) {
+        let base =
+            std::env::temp_dir().join(format!("bl-p01-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let node = Node::new(&base, "测试机").expect("建节点");
+        node.storage
+            .create_conversation(&Conversation {
+                id: "conv-t".to_string(),
+                kind: ConversationKind::Peer,
+                peer_device_id: Some("peer-dev".to_string()),
+                title: "对端".to_string(),
+                draft: String::new(),
+                last_read_id: None,
+                created_at: 0,
+            })
+            .unwrap();
+        (node, base)
+    }
+
+    fn test_session() -> (Arc<PeerSession>, bluelink_transport::Conn) {
+        let (conn, peer_conn) = bluelink_transport::loopback_pair();
+        let session = Arc::new(PeerSession {
+            conn: Arc::new(conn),
+            peer: Device {
+                device_id: "peer-dev".to_string(),
+                name: "对端".to_string(),
+                code: "000000".to_string(),
+                last_seen: 0,
+            },
+            conversation_id: "conv-t".to_string(),
+            last_inbound_ms: AtomicU64::new(0),
+            peer_goodbye: AtomicBool::new(false),
+            peer_app_version: String::new(),
+            peer_relay_update: false,
+            peer_relay_update_v2: false,
+        });
+        (session, peer_conn)
+    }
+
+    /// 对端回的拒收帧：先 FileCancel、再 FileAccept（已全收），
+    /// 与整组已取消的拒收舞步一致。
+    async fn expect_reject(peer_conn: &mut bluelink_transport::Conn) {
+        let frame = peer_conn.recv().await.expect("应收到拒收帧");
+        assert!(matches!(frame, Frame::Control(Control::FileCancel { .. })));
+        let frame = peer_conn.recv().await.expect("应收到已全收确认");
+        assert!(matches!(frame, Frame::Control(Control::FileAccept { .. })));
+    }
+
+    #[test]
+    fn 传输id只认安全字符() {
+        // 本机派生格式（derive_transfer_id 产出，36 位 UUID 形）
+        assert!(is_safe_transfer_id("a1b2c3d4-e5f6-7890-abcd-ef1234567890"));
+        assert!(is_safe_transfer_id("abc-DEF_123"));
+        assert!(is_safe_transfer_id(&"a".repeat(128)));
+        assert!(!is_safe_transfer_id(""));
+        assert!(!is_safe_transfer_id("../escape"));
+        assert!(!is_safe_transfer_id("..\\escape"));
+        assert!(!is_safe_transfer_id("a/b"));
+        assert!(!is_safe_transfer_id("a b"));
+        assert!(!is_safe_transfer_id("a.b"));
+        assert!(!is_safe_transfer_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn 文件名只留末段穿越全拦() {
+        assert_eq!(
+            sanitize_received_filename("../../evil.exe").unwrap(),
+            "evil.exe"
+        );
+        assert_eq!(
+            sanitize_received_filename("C:\\Windows\\System32\\a.dll").unwrap(),
+            "a.dll"
+        );
+        assert_eq!(sanitize_received_filename("/etc/passwd").unwrap(), "passwd");
+        assert_eq!(
+            sanitize_received_filename("dir/sub/报告 2026.tar.gz").unwrap(),
+            "报告 2026.tar.gz"
+        );
+        assert_eq!(
+            sanitize_received_filename("报告 2026.tar.gz").unwrap(),
+            "报告 2026.tar.gz"
+        );
+        assert_eq!(
+            sanitize_received_filename("a b c.txt").unwrap(),
+            "a b c.txt"
+        );
+        assert!(sanitize_received_filename("..").is_err());
+        assert!(sanitize_received_filename(".").is_err());
+        assert!(sanitize_received_filename("").is_err());
+        assert!(sanitize_received_filename("   ").is_err());
+        assert!(sanitize_received_filename("../").is_err());
+        assert!(sanitize_received_filename("..\\").is_err());
+    }
+
+    #[test]
+    fn windows保留设备名加前缀() {
+        assert_eq!(sanitize_received_filename("CON").unwrap(), "_CON");
+        assert_eq!(sanitize_received_filename("con.txt").unwrap(), "_con.txt");
+        assert_eq!(sanitize_received_filename("NUL").unwrap(), "_NUL");
+        assert_eq!(sanitize_received_filename("com1").unwrap(), "_com1");
+        assert_eq!(sanitize_received_filename("LPT9.dat").unwrap(), "_LPT9.dat");
+        // 非保留名不动（词干不等于保留名）
+        assert_eq!(
+            sanitize_received_filename("CONCERT.mp3").unwrap(),
+            "CONCERT.mp3"
+        );
+        assert_eq!(sanitize_received_filename("mycon").unwrap(), "mycon");
+    }
+
+    #[tokio::test]
+    async fn 恶意传输id不落盘() {
+        let (node, base) = temp_node("恶意id");
+        let (session, mut peer_conn) = test_session();
+        node.on_file_offer(
+            &session,
+            "../../escape".to_string(),
+            "m1".to_string(),
+            "a.txt".to_string(),
+            4,
+            "sha".to_string(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("拒收不应报错");
+        // 接收账未建
+        assert!(!node.recv_files.lock().await.contains_key("../../escape"));
+        // 目录外无文件：修前这里会在 base 下生成 escape.part
+        assert!(!base.join("escape.part").exists());
+        assert!(!base.join("downloads").join("escape.part").exists());
+        // 对端收到拒收舞步（FileCancel + 已全收 FileAccept）
+        expect_reject(&mut peer_conn).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn 恶意文件名只留末段落盘不越界() {
+        let (node, base) = temp_node("恶意名");
+        let (session, _peer_conn) = test_session();
+        node.on_file_offer(
+            &session,
+            "tid-1".to_string(),
+            "m1".to_string(),
+            "../../evil.exe".to_string(),
+            4,
+            "sha".to_string(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("净化后应正常接收");
+        // 接收账里存的是净化后的名字，.part 在接收目录内
+        let guard = node.recv_files.lock().await;
+        let st = guard.get("tid-1").expect("接收账已建");
+        assert_eq!(st.name, "evil.exe");
+        assert!(st.part_path.starts_with(node.download_dir()));
+        assert!(!base.join("evil.exe").exists());
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn 无名可取的文件名直接拒收() {
+        let (node, base) = temp_node("无名");
+        let (session, mut peer_conn) = test_session();
+        node.on_file_offer(
+            &session,
+            "tid-2".to_string(),
+            "m1".to_string(),
+            "..".to_string(),
+            4,
+            "sha".to_string(),
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("拒收不应报错");
+        assert!(!node.recv_files.lock().await.contains_key("tid-2"));
+        assert!(!base.join("downloads").join("tid-2.part").exists());
+        expect_reject(&mut peer_conn).await;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn 合法中文名正常落盘() {
+        let (node, base) = temp_node("中文名");
+        let (session, _peer_conn) = test_session();
+        let data: &[u8] = b"hello bluelink";
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let sha = format!("{:x}", hasher.finalize());
+        let name = "报告 2026.tar.gz";
+        node.on_file_offer(
+            &session,
+            "tid-ok".to_string(),
+            "m1".to_string(),
+            name.to_string(),
+            data.len() as u64,
+            sha,
+            None,
+            None,
+            false,
+        )
+        .await
+        .expect("要约");
+        node.on_file_chunk(
+            &session,
+            FileChunk {
+                transfer_id: "tid-ok".to_string(),
+                offset: 0,
+                compression: COMP_NONE,
+                data: data.to_vec(),
+            },
+        )
+        .await
+        .expect("分片");
+        node.on_file_done(&session, "tid-ok".to_string(), None)
+            .await
+            .expect("收尾");
+        // 落在接收目录下按日分夹，内容一致
+        let landed = node
+            .download_dir()
+            .join(receive_date_dir_name(now_ms()))
+            .join(name);
+        assert!(landed.exists(), "中文名文件应落盘：{}", landed.display());
+        assert_eq!(std::fs::read(&landed).unwrap(), data);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
