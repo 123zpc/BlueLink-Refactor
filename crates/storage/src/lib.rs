@@ -312,6 +312,19 @@ impl Storage {
         }
     }
 
+    /// 列出文件表里登记的全部本地路径（P0-2：启动时预热 asset 白名单用）。
+    /// 只返回非空路径；文件是否仍在、是否可放行由调用方规范化时再校验。
+    pub fn list_file_paths(&self) -> Result<Vec<String>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare("SELECT path FROM files WHERE path <> ''")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     /// 按入账序（rowid）正序取会话消息；before 为分页游标（取 seq 小于它的
     /// 消息），配合 limit 取最近一页后在内存中翻正。排序只认本机落库序号，
     /// 永不按发送方墙钟 created_at——双机时钟差下墙钟序必然乱（v2.5.1 定案）。
