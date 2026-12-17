@@ -793,6 +793,11 @@ section { display: flex; flex-direction: column; height: 100%; }
 .nav-dot.on { background: var(--ok); }
 
 /* 滚动条：一份定义管全部主列表（设备列表/连接侧栏原先各有一份 8px 副本，已并入本组） */
+/* QA 351：全局滚动条两端不显示箭头按钮（纵向上下 / 横向左右均无）。
+   兜底规则：任何可滚动区域（包括未单列进下方名单的）都不出现箭头；
+   现有样式里没有显示箭头的规则（已排查，全文件无 ::-webkit-scrollbar-button），
+   本条是显式全局隐藏。Firefox 滚动条本来就没有箭头。 */
+::-webkit-scrollbar-button { display: none; width: 0; height: 0; }
 #messages::-webkit-scrollbar, #ai-messages::-webkit-scrollbar, #conv-list::-webkit-scrollbar,
 #tag-list::-webkit-scrollbar, #fav-list::-webkit-scrollbar, #drawer-list::-webkit-scrollbar,
 #palette-list::-webkit-scrollbar, .settings-body::-webkit-scrollbar,
