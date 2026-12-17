@@ -3039,8 +3039,9 @@ mod tests {
     }
 
     /// P1-1：cap=1 的信号量 + 延迟桩占住唯一许可，第二连接 GET
-    /// 应回 503。带重试：若连接 1 尚未占住许可，连接 2 会先拿到
-    /// 许可而得 200，重试即可。
+    /// 应回 503。先等连接 1 占住许可（轮询信号量），再测连接 2：
+    /// 否则 CI 负载下 accept 慢，连接 2 可能先拿到许可而得 200，
+    /// 重试 10 次（2 秒）仍不够，测试抖动失败。
     #[tokio::test]
     async fn 并发超限回503() {
         let (addr, _stub) = 延迟桩上游();
@@ -3048,7 +3049,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let serve_task = tokio::spawn(serve(listener, node.clone(), sem));
+        let serve_task = tokio::spawn(serve(listener, node.clone(), sem.clone()));
         // 连接 1：发有效 POST，上游 20 秒以上才回，占住唯一许可
         let mut c1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let body = r#"{"messages":[{"role":"user","content":"在吗"}]}"#;
@@ -3063,6 +3064,16 @@ mod tests {
         .await
         .unwrap();
         c1.flush().await.unwrap();
+        // 等连接 1 占住许可（5 秒上限），再测连接 2 应回 503。
+        let mut acquired = false;
+        for _ in 0..50 {
+            if sem.available_permits() == 0 {
+                acquired = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(acquired, "连接 1 应在 5 秒内占住唯一许可");
         let mut got_503 = false;
         for _ in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
