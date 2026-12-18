@@ -180,6 +180,10 @@ input.text-input.key-rec { height: 34px; } /* 录制框 34 为效果图定版，
    红底、其余按钮灰底都会残留到鼠标移进窗口；下次窗口内指针移动时摘掉。 */
 html.no-hover .tb-btn:hover { background: none; }
 html.no-hover .tb-btn.tb-close:hover { color: var(--text); }
+/* QA 367：no-hover 同步压 :active——点击瞬间按钮处 :active 底色也会
+   被提交进隐藏前最后一帧。 */
+html.no-hover .tb-btn:active { background: none; }
+html.no-hover .tb-btn.tb-close:active { background: none; color: var(--text); }
 /* 置顶激活态（QA 319）：只图钉变蓝、不加浅染底；激活时图钉转 45°
    斜置表示已置顶。悬停仍给 hover 底（交互反馈，与激活态无关）。 */
 .tb-btn.on { color: var(--accent); background: none; }

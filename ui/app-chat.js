@@ -2024,7 +2024,9 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) document.documentElement.classList.add("no-hover");
 });
 document.addEventListener("pointermove", () => {
-  document.documentElement.classList.remove("no-hover");
+  // QA 367：仅页面可见时摘 no-hover——隐藏期间的指针事件（若有）不应
+  // 提前摘掉，否则恢复首帧红底又回来；visibilitychange 仍作兜底。
+  if (!document.hidden) document.documentElement.classList.remove("no-hover");
 });
 const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden), #clip-auto-max-menu:not(.hidden), #clip-manual-max-menu:not(.hidden), #slice-mode-menu:not(.hidden)";
 function restoreComposerFocus(source, force) {
