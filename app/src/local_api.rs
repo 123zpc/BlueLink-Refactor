@@ -80,6 +80,11 @@ async fn serve(listener: TcpListener, node: Arc<Node>, semaphore: Arc<tokio::syn
                     "service_unavailable",
                 )
                 .await;
+                // 优雅关写端再丢弃：此分支未读请求，接收缓冲里留有
+                // 客户端已发的请求字节；直接 drop 会让 Windows 发
+                // RST，客户端可能收不到刚写的 503。先 shutdown
+                // 发 FIN，保证 503 先到对方再断。
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut sock).await;
                 continue;
             }
         };
