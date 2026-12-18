@@ -1684,7 +1684,24 @@ async function initTitlebar() {
     try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (e) { showToast(I18N.t("window.failedToMaximize") + winErrText(e)); }
   };
   $("tb-max").addEventListener("click", toggleMax);
-  $("tb-close").addEventListener("click", async () => { try { await tbWindow()?.close(); } catch (e) { showToast(I18N.t("window.failedToCloseTheWindow") + winErrText(e)); } });
+  $("tb-close").addEventListener("click", async () => {
+    // QA 367：点 X 时鼠标正悬在按钮上、:hover 红底已提交；后端 hide() 同步
+    // 执行，WebView2 保留隐藏前最后一帧（红底帧），托盘重开首帧仍是红底。
+    // 先挂 no-hover + 失焦按钮，等 2 个 rAF 让干净帧提交后再 close()。
+    const btn = $("tb-close");
+    document.documentElement.classList.add("no-hover");
+    if (btn) btn.blur();
+    try {
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const w = tbWindow();
+      if (!w) { document.documentElement.classList.remove("no-hover"); return; }
+      await w.close();
+    } catch (e) {
+      // 关闭失败回滚：摘掉 no-hover，hover 恢复正常。
+      document.documentElement.classList.remove("no-hover");
+      showToast(I18N.t("window.failedToCloseTheWindow") + winErrText(e));
+    }
+  });
   $("titlebar-drag").addEventListener("dblclick", toggleMax);
 }
 
