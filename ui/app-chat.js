@@ -280,7 +280,7 @@ async function loadCategoryList() {
   for (const c of state.categories) {
     const item = document.createElement("div");
     item.className = "list-item";
-    item.innerHTML = `<div class="li-title"><span><span class="tag-dot" style="background:${CAT_COLORS[c.color]}"></span>${esc(c.name)}</span><span class="muted">${c.count}</span></div>`;
+    item.innerHTML = `<div class="li-title"><span><span class="tag-dot" data-color="${c.color}"></span>${esc(c.name)}</span><span class="muted">${c.count}</span></div>`;
     item.addEventListener("click", () => openCategoryDrawer(c.color));
     item.addEventListener("contextmenu", (e) => { e.preventDefault(); openRenamePop(c.color, item); });
     list.appendChild(item);
@@ -462,7 +462,7 @@ function renderCatGrid(selected) {
   for (const c of state.categories) {
     const b = document.createElement("button");
     b.className = "cat-swatch" + (c.color === selected ? " sel" : "");
-    b.innerHTML = `<span class="cs-dot" style="background:${CAT_COLORS[c.color]}"></span><span class="cs-name">${esc(c.name)}</span>`;
+    b.innerHTML = `<span class="cs-dot" data-color="${c.color}"></span><span class="cs-name">${esc(c.name)}</span>`;
     b.addEventListener("click", () => {
       catSelColor = c.color;
       grid.querySelectorAll(".cat-swatch").forEach((x) => x.classList.remove("sel"));
@@ -835,7 +835,7 @@ function showRibbonList(color, tab) {
   box.innerHTML = "";
   const head = document.createElement("div");
   head.className = "rl-head";
-  head.innerHTML = `<span class="cs-dot" style="background:${CAT_COLORS[color]}"></span><b>${esc(catName(color))}</b><span class="muted">${items.length} ${I18N.t("common.items")}</span>`;
+  head.innerHTML = `<span class="cs-dot" data-color="${color}"></span><b>${esc(catName(color))}</b><span class="muted">${items.length} ${I18N.t("common.items")}</span>`;
   box.appendChild(head);
   for (const it of [...items].reverse()) {
     const d = document.createElement("div");

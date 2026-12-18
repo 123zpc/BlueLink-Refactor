@@ -95,6 +95,8 @@ body {
 ::selection { background: rgba(37, 99, 235, 0.30); }
 .msg-row.me .bubble:not(.file-card):not(.group-card) ::selection { background: rgba(0, 0, 0, 0.32); }
 .hidden { display: none !important; }
+/* QA 368：SVG 图标集容器改走 CSS——内联 style="position:absolute" 同被 P0-2 的 CSP 拦截。 */
+#svg-sprite { position: absolute; }
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .error-text { color: var(--err); min-height: 20px; font-size: 13px; }
@@ -364,6 +366,9 @@ section { display: flex; flex-direction: column; height: 100%; }
 .skel { border-radius: 6px; background: var(--hover); animation: skel-pulse 1.2s ease-in-out infinite; }
 .skel-ico { width: 40px; height: 40px; flex: none; }
 .skel-line { display: block; height: 12px; }
+/* QA 368：骨架屏行宽改走 class——内联 style="width:..%" 同被 P0-2 的 CSP 拦截（见上）。 */
+.skel-line.w45 { width: 45%; margin-bottom: 8px; }
+.skel-line.w28 { width: 28%; }
 /* 骨架行主列：占满剩余宽（原先模板里内联 flex:1，已收进类） */
 .skel-main { flex: 1; }
 @keyframes skel-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
@@ -936,6 +941,19 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* 分类色点：圆形一份定义，各处只定尺寸 */
 .cs-dot { border-radius: 50%; }
 .cat-swatch .cs-dot { width: 14px; height: 14px; flex: none; }
+/* QA 368：彩签颜色收口到 CSS（data-color 属性选择器）——P0-2（v1.3.4）启用 CSP 后，
+   Tauri 向 style-src 注入静态内联 <style>（#splash，index.html:8-25）的 sha256 哈希；
+   按 CSP 规范 style-src 一旦含哈希/nonce，'unsafe-inline' 即被静默忽略，WebView2 拦截
+   全部 HTML 内联 style="..."，圆点回落到 var(--muted) 灰 / 透明。颜色改走 CSS，不降级 CSP。 */
+.tag-dot[data-color="0"], .cs-dot[data-color="0"] { background: #6B7280; }
+.tag-dot[data-color="1"], .cs-dot[data-color="1"] { background: #E11D48; }
+.tag-dot[data-color="2"], .cs-dot[data-color="2"] { background: #EA580C; }
+.tag-dot[data-color="3"], .cs-dot[data-color="3"] { background: #CA8A04; }
+.tag-dot[data-color="4"], .cs-dot[data-color="4"] { background: #059669; }
+.tag-dot[data-color="5"], .cs-dot[data-color="5"] { background: #0891B2; }
+.tag-dot[data-color="6"], .cs-dot[data-color="6"] { background: #2563EB; }
+.tag-dot[data-color="7"], .cs-dot[data-color="7"] { background: #7C3AED; }
+.tag-dot[data-color="8"], .cs-dot[data-color="8"] { background: #DB2777; }
 .cat-swatch .cs-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 #rename-pop { position: absolute; width: 260px; padding: 12px; z-index: 30; }
