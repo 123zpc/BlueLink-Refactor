@@ -636,6 +636,20 @@ function setThemeMode(mode, instant = true) {
     if (gen === themeInstantGen) root.classList.remove("theme-instant");
   }));
 }
+// QA 361：写克隆 scrollTop 时把浏览器舍入丢掉的小数用 translateY 补回。
+// scrollTop 只认整数——实测设 1000.53 读回 1001、1000.49 读回 1000、
+// 1000.5 读回 1001，即四舍五入（Math.round）。delta 是小数时（行高
+// 分数累积），克隆 scrollTop 丢 0~0.5px，克隆行顶系统性比真行顶高
+// （150 行实测 -0.47px）；缩放屏上 0.5px 舍入成 1 设备像素，即用户
+// 说的主题切换时气泡与气泡内文字上下位移 1–2px。err =  rounding 后
+// 与目标的差（纯算术，不读 scrollTop，QA 329 不回归）；translateY
+// 是合成器属性，不触发布局。无误差时清掉 transform。
+function veilSetScrollTop(d, want) {
+  d.scrollTop = want;
+  const err = Math.round(want) - want;
+  const t = err ? `translateY(${err.toFixed(2)}px)` : "";
+  if (d.style.transform !== t) d.style.transform = t;
+}
 // 单节点状态同步：滚动位置 + 表单实时值 + 禁用态。cloneNode 只抄属性，
 // 输入框里打的字、开关的勾选、禁用的按钮须另抄，否则克隆层与真界面错位。
 // 滚动位置只按缓存写，绝不读真节点也不读克隆：读 scrollTop 会在样式脏
@@ -652,13 +666,13 @@ function veilSyncNode(s, d) {
   // 对应不同的内容窗口。delta 在建遮罩时算好，逐帧只做减法、不读布局。
   const delta = Veil.scrollDelta ? (Veil.scrollDelta.get(s) || 0) : 0;
   if (c) {
-    d.scrollTop = c.top - delta;
+    veilSetScrollTop(d, c.top - delta);
     d.scrollLeft = c.left;
   } else {
     // 防御分支：无缓存时读一次并记入缓存，之后不再读。
     const top = s.scrollTop, left = s.scrollLeft;
     if (Veil.scrollCache) Veil.scrollCache.set(s, { top, left });
-    d.scrollTop = top - delta;
+    veilSetScrollTop(d, top - delta);
     d.scrollLeft = left;
   }
   if (s.tagName === "INPUT" || s.tagName === "TEXTAREA") {
