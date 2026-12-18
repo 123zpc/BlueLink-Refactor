@@ -750,11 +750,39 @@ function setThemeMode(mode, instant = true) {
 // 说的主题切换时气泡与气泡内文字上下位移 1–2px。err =  rounding 后
 // 与目标的差（纯算术，不读 scrollTop，QA 329 不回归）；translateY
 // 是合成器属性，不触发布局。无误差时清掉 transform。
+// QA 366 跟进：主题切换诊断日志（临时，诊断完移除）。用户在 T490 装带日志
+// 的版本做主题切换、把当天日志发回来，用几何与时序数据验证机制：分数
+// translateY 是否真实存在、两个交接时点（黑→白点击瞬间翻真 DOM、浅→深
+// 完成时翻真 DOM 并卸载克隆层）是否与感知一致。
+// 走 log_frontend（essential、常开），用户不用开开发者模式也能拿到；
+// 每轮切换只记数行（点击/建遮罩/翻真 DOM/完成 + err 变化的同步行）。
+// 不记什么：不读 scrollTop 回读值——逐帧读布局是 QA 329 红线；real 值用
+// Math.round(want) 推导，QA 366 已证回读恒等于 Math.round。建遮罩快照
+// 的真/克隆几何只在建遮罩时读一回（该函数内 veilScrollDelta 已读布局，
+// 不新增逐帧成本）。日志只证几何与时序，不能证明 ClearType 切换。
+let __qa366Seq = 0; // 本轮切换序号（requestTheme 递增，同一轮的行共用）
+const __qa366LastErr = new Map(); // 元素描述 -> 上次记过的 err（变才记）
+function qa366log(msg) {
+  invoke("log_frontend", { msg: "[qa366-log] " + msg }).catch(() => {});
+}
+function __qa366ElDesc(d) {
+  if (d.id) return "#" + d.id;
+  const c = (typeof d.className === "string" ? d.className.split(" ")[0] : "") || "";
+  return d.tagName.toLowerCase() + (c ? "." + c : "");
+}
 function veilSetScrollTop(d, want) {
   d.scrollTop = want;
   const err = Math.round(want) - want;
   const t = err ? `translateY(${err.toFixed(2)}px)` : "";
   if (d.style.transform !== t) d.style.transform = t;
+  // QA 366 诊断：err 变化才记一行（首记 err=0 的输入框/整数位不记，防刷屏）；
+  // real 由 Math.round(want) 推导，不读 scrollTop（QA 329）。
+  const key = __qa366ElDesc(d);
+  const last = __qa366LastErr.get(key);
+  if (err !== last && !(err === 0 && last === undefined)) {
+    __qa366LastErr.set(key, err);
+    qa366log(`#${__qa366Seq} sync ${key} want=${want.toFixed(2)} real~${Math.round(want)} err=${err.toFixed(2)} ty=${t || "none"} t=${performance.now().toFixed(1)}`);
+  }
 }
 // 单节点状态同步：滚动位置 + 表单实时值 + 禁用态。cloneNode 只抄属性，
 // 输入框里打的字、开关的勾选、禁用的按钮须另抄，否则克隆层与真界面错位。
@@ -883,6 +911,15 @@ function veilBuildOverlay() {
     if (clone) Veil.btnPairs.push([real, clone]);
   }
   veilSyncLive();
+  // QA 366 诊断：建遮罩时真/克隆滚动几何快照（只记可滚动的对子；读数在建
+  // 遮罩时一回完成，该函数内 veilScrollDelta 已读布局，不新增逐帧成本）。
+  if (Veil.pairMap) {
+    for (const [s, d] of Veil.pairMap) {
+      if (s.scrollHeight > s.clientHeight) {
+        qa366log(`#${__qa366Seq} build ${__qa366ElDesc(s)} real{top=${s.scrollTop},sh=${s.scrollHeight},ch=${s.clientHeight}} clone{top=${d.scrollTop},sh=${d.scrollHeight},ch=${d.clientHeight}} delta=${(Veil.scrollDelta && Veil.scrollDelta.get(s)) || 0}`);
+      }
+    }
+  }
   return wrap;
 }
 function veilSetClip(q) {
@@ -916,17 +953,23 @@ function veilFinish() {
   // 审发现）。写同色属性不变色、不触发过渡，不挂 theme-instant。收尾不
   // 再同步摘 theme-instant：翻色时已排了两帧后摘，同步摘会让类活不到
   // 绘制、翻色失去压制（F2）。
-  if (Veil.dir === "cover") setThemeMode(Veil.target);
+  if (Veil.dir === "cover") { setThemeMode(Veil.target); qa366log(`#${__qa366Seq} flip-real to=${effTheme(Veil.target)} t=${performance.now().toFixed(1)}`); }
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
   Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null; Veil.scrollDelta = null; Veil.btnPairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
+  qa366log(`#${__qa366Seq} finish dir=${Veil.dir} unmount t=${performance.now().toFixed(1)}`);
   Veil.dir = null; Veil.target = null;
 }
 function requestTheme(mode) {
   // QA 364：切换开始时钉住图标视觉质心；中途点回同一端（提前返回）不重钉。
   if (!(Veil.raf && Veil.target && effTheme(mode) === effTheme(Veil.target))) thCentroidBegin();
+  // QA 366 诊断：每轮切换递增序号、清空 err 记录；点击行记方向/DPR/相对时间。
+  __qa366Seq++;
+  __qa366LastErr.clear();
+  const __qTarget = effTheme(mode);
+  qa366log(`#${__qa366Seq} click from=${domTheme()} to=${__qTarget} dir=${__qTarget === "dark" ? "cover" : "uncover"} dpr=${window.devicePixelRatio} t=${performance.now().toFixed(1)}`);
   paintThemeSeg(mode);
   paintThemeBtn(mode); // 标题栏主题按钮图标同步（QA 334）
   const target = effTheme(mode);
@@ -935,14 +978,15 @@ function requestTheme(mode) {
   if (Veil.raf) {
     // 又点回同一端：继续播，但目标模式要更新（点“跟随系统”时有效主题
     // 不变、偏好与高亮却已变；收尾存的须是新模式）。
-    if (target === effTheme(Veil.target)) { Veil.target = mode; return; }
+    if (target === effTheme(Veil.target)) { Veil.target = mode; qa366log(`#${__qa366Seq} retarget-same t=${performance.now().toFixed(1)}`); return; }
     Veil.target = mode;
     Veil.dir = target === "dark" ? "cover" : "uncover";
-    if (Veil.dir === "uncover") setThemeMode(mode); // 揭开：真界面先翻浅色（藏在纱下），翻色当帧压住、两帧后恢复
+    if (Veil.dir === "uncover") { setThemeMode(mode); qa366log(`#${__qa366Seq} flip-real to=${effTheme(mode)} t=${performance.now().toFixed(1)}`); } // 揭开：真界面先翻浅色（藏在纱下），翻色当帧压住、两帧后恢复
     veilAnimate();
     return;
   }
   if (target === domTheme() || reduced) {
+    qa366log(`#${__qa366Seq} noop target=${target} reduced=${reduced} t=${performance.now().toFixed(1)}`);
     applyTheme(mode); // 无变化 / 减弱动效：瞬切并立即保存
     localStorage.setItem("bl-theme", mode);
     return;
@@ -959,7 +1003,7 @@ function requestTheme(mode) {
   // 形状由 JS 循环逐帧写 d 属性同步（thShapeSet），不走类。减弱动效不走揭纱，不受影响。
   const cloneThemeBtn = Veil.overlay.querySelector("#tb-theme");
   if (cloneThemeBtn && target !== "dark") cloneThemeBtn.classList.add("is-dark"); // 揭开：克隆拨回旧态
-  if (Veil.dir === "uncover") setThemeMode(mode, false); // 揭开：真界面先翻浅色（藏在纱下），翻色不压过渡——过渡 0.3s 内落定、揭示在 1.2s 后，压制只会多一次 5076 元素重算（QA 329）
+  if (Veil.dir === "uncover") { setThemeMode(mode, false); qa366log(`#${__qa366Seq} flip-real to=${effTheme(mode)} t=${performance.now().toFixed(1)}`); } // 揭开：真界面先翻浅色（藏在纱下），翻色不压过渡——过渡 0.3s 内落定、揭示在 1.2s 后，压制只会多一次 5076 元素重算（QA 329）
   // 揭开必须从满幅起：Veil.q 初值是 0，用它会零面积空转 1.2 秒（F1 回归）
   veilSetClip(Veil.dir === "cover" ? 0 : 1);
   veilAnimate();
