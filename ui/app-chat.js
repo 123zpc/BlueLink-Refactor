@@ -1288,6 +1288,16 @@ function watchScrollDiscipline(el, key) {
   window.addEventListener("pointerup", () => { barDragging = false; });
   window.addEventListener("pointercancel", () => { barDragging = false; }); // 评审整改：指针被系统取消也要复位，否则 barDragging 永真、程序性变高会误停跟随
   el.addEventListener("scroll", () => {
+    // QA 362：以下状态的 scroll 事件不记锚点、不改跟随——位置不是
+    // 用户的阅读位置，记了就是脏锚点：最小化时视口塌陷，气泡换行
+    // 变高、浏览器滚动锚定把 scrollTop 抬上去（实测 1x1 塌陷：
+    // 7995→10403），再由本事件把锚点改写成塌陷布局值；恢复时布局
+    // 回落不完全（content-visibility 让屏外行保持塌陷高，实测一行
+    // 217px 未回落、总高多 152px），scrollTop 钉在过期总高的
+    // 底部，锚点距底约 0，resnap 便贴底、用户回到最新。clientHeight
+    // < 40 为放宽口径：真机最小化瞬间可能有非零过渡尺寸，极矮视口
+    // 下的滚动同样不是阅读位置。
+    if (document.hidden || el.offsetParent === null || el.clientHeight < 40 || el.scrollHeight <= 0) return;
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     // QA 359：记滚动锚点——每次 scroll 事件都记（程序贴底/跟随同样
     // 触发 scroll），锚点恒为关窗前的最后位置；clientHeight 一并记，
@@ -1310,6 +1320,9 @@ watchScrollDiscipline($("ai-messages"), "ai");
 function wasAtBottom(key) {
   const a = state.scrollAnchor[key];
   if (!a) return true;
+  // QA 362：脏锚点防御——client/height 非正（塌陷布局、零尺寸容器
+  // 下记的值）不能算贴底，否则 height-top-client 可能恰为 0 而误判。
+  if (a.client <= 0 || a.height <= 0) return false;
   return a.height - a.top - a.client <= 2;
 }
 /** 窗口恢复/重新获焦时把跟随中的容器重贴底（v1.0.4 验后 #7）：后台
