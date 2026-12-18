@@ -532,6 +532,7 @@ function thShapeAnimate(toDark) {
     }
     ThShape.cur = pts;
     thShapeSet(thShapeD(pts));
+    if (!Veil.raf) thCentroidSync(); // QA 364：无纱形变时也逐帧补偿质心
     if (p < 1) { ThShape.raf = requestAnimationFrame(step); return; }
     ThShape.raf = null;
   };
@@ -567,6 +568,7 @@ function paintThemeBtn(mode) {
   // 形变：首次按生效主题瞬切写对；主题变了按分段动画；只换语言主题不变不动
   if (first) thShapeSnap(dark);
   else if (changed) thShapeSchedule(dark);
+  thCentroidSync(); // QA 364：减弱动效瞬切时一次到位；动画路径下此时图标未变，是空操作
 }
 // 揭纱克隆层里的主题按钮光线与真按钮同步（QA 338）：克隆已渲染时改类
 // 即过渡，与真按钮同拍。光线由 is-dark 类驱动（CSS 过渡）；形状由 JS
@@ -604,12 +606,116 @@ function syncVeilThemeRays() {
     c.style.transform = "scale(" + sc.toFixed(3) + ")";
   }
 }
+// ---------- 主题按钮图标视觉质心补偿（QA 364） ----------
+// 太阳（带光线）与月亮（无光线）的视觉质心差约 1.06px：光线收放贡献
+// 约 0.92px、形状形变贡献约 0.14px。形变/收放期间质心上下漂移约 1px
+// （T490 150% 缩放下约 1.6 设备像素），即用户报的“点击那一刻上下浮动”。
+// 气泡、整窗、滚动条实测均为 0.00，浮动的是按钮图标本身。
+// 修法：切换开始时钉住图标可见质心，动画逐帧按各部件实测不透明度与
+// 包围盒算出质心漂移，反向 translateY 补回，使质心全程钉在原位。
+// 只动图标 SVG 的 transform（合成器属性），不触发布局；克隆按钮同步写。
+// 权重按描边长度近似：形状 22（圆周）、光线各 2、地平线 16。
+// 光线/地平线中心固定（缩放绕自身中心，中心不动），首次用时缓存；
+// 形状中心随形变逐帧算（ThShape.cur 的 32 点包围盒），不读布局——
+// 读包围盒会强制同步布局，揭纱逐帧读是 QA 329 类尖峰的成因。
+// 读数只涉按钮 SVG 小子树（光线不透明度 5 次 getComputedStyle，与
+// syncVeilThemeRays 同量级），不读 scrollTop。
+let ThSvgTop = null, ThSvgH = null; // 图标 SVG 自然顶缘与高（视口坐标，首次用时缓存）
+function thShapeCenterY() {
+  // 形状包围盒中心 y（自然值，视口坐标）：ThShape.cur 32 点在 SVG
+  // 坐标系（0–24），按 SVG 视口位置换算。SVG 位置固定，顶缘/高只读一回。
+  const pts = ThShape.cur;
+  if (!pts || pts.length < 2) return null;
+  if (ThSvgTop === null) {
+    const b = $("tb-theme");
+    const svg = b && b.querySelector("svg");
+    if (!svg) return null;
+    const r = svg.getBoundingClientRect();
+    ThSvgTop = r.top - ThCentroidCur;
+    ThSvgH = r.height;
+  }
+  let mn = Infinity, mx = -Infinity;
+  for (const pt of pts) { if (pt[1] < mn) mn = pt[1]; if (pt[1] > mx) mx = pt[1]; }
+  if (!isFinite(mn) || !isFinite(mx)) return null;
+  return ThSvgTop + ((mn + mx) / 2 / 24) * ThSvgH;
+}
+const TH_CENTROID_PARTS = [
+  { sel: ".th-shape", w: 22, dyn: false, cy: null },
+  { sel: ".th-ray.r-top", w: 2, dyn: true, cy: null },
+  { sel: ".th-ray.r-top-left", w: 2, dyn: true, cy: null },
+  { sel: ".th-ray.r-top-right", w: 2, dyn: true, cy: null },
+  { sel: ".th-ray.r-left", w: 2, dyn: true, cy: null },
+  { sel: ".th-ray.r-right", w: 2, dyn: true, cy: null },
+  { sel: ".th-horizon", w: 16, dyn: false, cy: null },
+];
+let ThCentroidAnchor = null; // 本轮钉住的可见质心 y（视口坐标）
+let ThCentroidCur = 0;       // 当前已施加的补偿 translateY（px）
+function thCentroidParts() {
+  const b = $("tb-theme");
+  if (!b) return null;
+  const out = [];
+  for (const p of TH_CENTROID_PARTS) {
+    const el = b.querySelector(p.sel);
+    if (!el) continue;
+    // 光线不透明度走 CSS 过渡，逐帧读；形状/地平线恒为 1，不读。
+    const op = p.dyn ? parseFloat(getComputedStyle(el).opacity) : 1;
+    if (op <= 0) continue;
+    let cy;
+    if (p.sel === ".th-shape") {
+      // 形状中心随形变逐帧算（ThShape.cur 包围盒）；取不到时回退到读包围盒。
+      cy = thShapeCenterY();
+      if (cy === null) {
+        const r = el.getBoundingClientRect();
+        cy = r.top + r.height / 2 - ThCentroidCur;
+      }
+    } else {
+      if (p.cy === null) {
+        const r = el.getBoundingClientRect();
+        p.cy = r.top + r.height / 2 - ThCentroidCur;
+      }
+      cy = p.cy;
+    }
+    out.push({ cy, w: p.w * op });
+  }
+  return out;
+}
+function thCentroidVisible() {
+  // 当前可见质心 y（已含补偿）；自然质心 = 可见质心 − 当前补偿。
+  const parts = thCentroidParts();
+  if (!parts) return null;
+  let sy = 0, sw = 0;
+  for (const p of parts) { sy += p.cy * p.w; sw += p.w; }
+  if (sw <= 0) return null;
+  return sy / sw + ThCentroidCur;
+}
+function thCentroidBegin() {
+  // 切换开始时钉住当前可见质心。
+  ThCentroidAnchor = thCentroidVisible();
+}
+function thCentroidSync() {
+  // 按自然质心与锚点的差反向补偿；真按钮与克隆按钮同步写。
+  // 锚点未钉时（如系统翻色直接调 paintThemeBtn）就地钉住当前值。
+  if (ThCentroidAnchor === null) { ThCentroidAnchor = thCentroidVisible(); return; }
+  const vis = thCentroidVisible();
+  if (vis === null) return;
+  let want = ThCentroidAnchor - (vis - ThCentroidCur);
+  if (Math.abs(want) < 0.005) want = 0; // 回零吸附：浮点余量不留 translateY(0.00px)
+  if (Math.abs(want - ThCentroidCur) < 0.005) return;
+  ThCentroidCur = want;
+  const t = want ? `translateY(${want.toFixed(2)}px)` : "";
+  const b = $("tb-theme");
+  if (b) { const svg = b.querySelector("svg"); if (svg) svg.style.transform = t; }
+  if (Veil.overlay) {
+    const cb = Veil.overlay.querySelector("#tb-theme");
+    if (cb) { const svg = cb.querySelector("svg"); if (svg) svg.style.transform = t; }
+  }
+}
 // 系统翻色监听（QA 334）：偏好为 system 时系统翻色只走 CSS @media，JS
 // 不知情，按钮图标会 stale。监听只重绘按钮图标，不触发揭纱、不碰偏好。
 const sysThemeMM = window.matchMedia("(prefers-color-scheme: dark)");
 if (sysThemeMM && typeof sysThemeMM.addEventListener === "function") {
   sysThemeMM.addEventListener("change", () => {
-    if (themePref() === "system") paintThemeBtn("system");
+    if (themePref() === "system") { thCentroidBegin(); paintThemeBtn("system"); }
   });
 }
 // 只翻 DOM 主题色（不碰偏好、不碰 seg 高亮）。翻色当帧压住全部过渡、
@@ -792,6 +898,7 @@ function veilAnimate() {
     // 只抄活集（QA 327），没动过的节点不碰。
     if (Veil.overlay && Veil.live) veilSyncLive();
     syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
+    thCentroidSync(); // QA 364：图标质心逐帧补偿，钉在点击时的位置
     veilSetClip(from + (to - from) * veilCurve(t));
     if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
@@ -818,6 +925,8 @@ function veilFinish() {
   Veil.dir = null; Veil.target = null;
 }
 function requestTheme(mode) {
+  // QA 364：切换开始时钉住图标视觉质心；中途点回同一端（提前返回）不重钉。
+  if (!(Veil.raf && Veil.target && effTheme(mode) === effTheme(Veil.target))) thCentroidBegin();
   paintThemeSeg(mode);
   paintThemeBtn(mode); // 标题栏主题按钮图标同步（QA 334）
   const target = effTheme(mode);
