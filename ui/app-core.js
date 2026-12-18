@@ -363,11 +363,16 @@ function makeTxRing() {
   el.innerHTML = `<svg class="tx-svg" width="32" height="32" viewBox="0 0 32 32">
     <circle class="tx-track" cx="16" cy="16" r="13.5" fill="none" stroke-width="3"/>
     <g transform="rotate(-90 16 16)"><g class="tx-spin"><circle class="tx-arc" cx="16" cy="16" r="13.5" fill="none" stroke-width="3" stroke-dasharray="${TX_CIRC}" stroke-dashoffset="${TX_CIRC}"/></g></g>
-    <path class="tx-grayflow" d="${TX_FLOW_D}" style="display:none"/>
-    <path class="tx-flow" d="${TX_FLOW_D}" style="display:none"/>
+    <path class="tx-grayflow" d="${TX_FLOW_D}"/>
+    <path class="tx-flow" d="${TX_FLOW_D}"/>
   </svg><span class="tx-num"></span><span class="tx-sym"></span>`;
   // 等待/校验的旋转相位按创建序错开（等待周期 2.4s，错半圈 = -1.2s）
   el.querySelector(".tx-spin").style.animationDelay = `${-(txRingSeq++ % 2) * 1.2}s`;
+  // QA 368：流转路径初始隐藏改走 CSSOM——内联 style="display:none" 会被 P0-2 的 CSP
+  //（style-src 含 <style> 哈希后 'unsafe-inline' 失效）拦截，路径默认可见；
+  // 显隐仍由 CSSOM（stopTxFlow/completeTxRing 的 style.display）控制，不受 CSP 影响。
+  el.querySelector(".tx-grayflow").style.display = "none";
+  el.querySelector(".tx-flow").style.display = "none";
   return el;
 }
 /** 传输状态小字行（气泡之外）：已取消/校验失败的说明与重试入口。 */
@@ -2836,7 +2841,7 @@ function renderBtDevices(devices) {
     for (let i = 0; i < skelCount; i++) {
       const skel = document.createElement("div");
       skel.className = "bt-skeleton";
-      skel.innerHTML = `<span class="skel skel-ico"></span><span class="skel-main"><span class="skel skel-line" style="width:45%;margin-bottom:8px"></span><span class="skel skel-line" style="width:28%"></span></span>`;
+      skel.innerHTML = `<span class="skel skel-ico"></span><span class="skel-main"><span class="skel skel-line w45"></span><span class="skel skel-line w28"></span></span>`;
       list.appendChild(skel);
     }
   }

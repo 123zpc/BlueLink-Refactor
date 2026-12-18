@@ -2731,6 +2731,13 @@ function tvRender() {
   }
   linesEl.innerHTML = lh;
   gutEl.innerHTML = gh;
+  // QA 368：高亮矩形位置改走 CSSOM——内联 style="left/width" 会被 P0-2 的 CSP
+  //（style-src 含 <style> 哈希后 'unsafe-inline' 失效）拦截，矩形归零宽不可见；
+  // data-l/data-w 只传数值，位置由 CSSOM 落到 style，不受 CSP 影响。
+  for (const r of linesEl.querySelectorAll(".tv-rect")) {
+    r.style.left = r.dataset.l + "px";
+    r.style.width = r.dataset.w + "px";
+  }
 }
 
 /** 一行的 HTML：语法色（缓存或纯文本）+ 选区/查找命中的矩形衬底
@@ -2743,7 +2750,7 @@ function tvLineHtml(i) {
     const from = i === sel.a.l ? sel.a.c : 0;
     const to = i === sel.f.l ? sel.f.c : line.length;
     if (to > from) {
-      rects.push(`<span class="tv-rect sel" style="left:${tvStrW(line.slice(0, from))}px;width:${tvStrW(line.slice(from, to))}px"></span>`);
+      rects.push(`<span class="tv-rect sel" data-l="${tvStrW(line.slice(0, from))}" data-w="${tvStrW(line.slice(from, to))}"></span>`);
     }
   }
   if (TV.findQ) {
@@ -2763,7 +2770,7 @@ function tvLineHtml(i) {
       } else {
         left = tvStrW(line.slice(0, at));
       }
-      rects.push(`<span class="tv-rect hit" style="left:${left}px;width:${hitW}px"></span>`);
+      rects.push(`<span class="tv-rect hit" data-l="${left}" data-w="${hitW}"></span>`);
       at = line.indexOf(TV.findQ, at + 1);
     }
   }
