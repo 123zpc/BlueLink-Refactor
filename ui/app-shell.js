@@ -742,31 +742,35 @@ function setThemeMode(mode, instant = true) {
     if (gen === themeInstantGen) root.classList.remove("theme-instant");
   }));
 }
-// QA 361：写克隆 scrollTop 时把浏览器舍入丢掉的小数用 translateY 补回。
-// scrollTop 只认整数——实测设 1000.53 读回 1001、1000.49 读回 1000、
-// 1000.5 读回 1001，即四舍五入（Math.round）。delta 是小数时（行高
-// 分数累积），克隆 scrollTop 丢 0~0.5px，克隆行顶系统性比真行顶高
-// （150 行实测 -0.47px）；缩放屏上 0.5px 舍入成 1 设备像素，即用户
-// 说的主题切换时气泡与气泡内文字上下位移 1–2px。err =  rounding 后
-// 与目标的差（纯算术，不读 scrollTop，QA 329 不回归）；translateY
-// 是合成器属性，不触发布局。无误差时清掉 transform。
-// QA 369：err 按 DPR 吸附到物理像素网格——小数 translateY 让克隆层文字
-// 落在非整设备像素位置，光栅化像素吸附时部分行跨阈值翻 1px、分段跳变
-// （用户录屏四次交接复现；QA 361 的几何补偿本身没错，但小数相位是祸根）。
-// 吸附后 translateY 恒为整数设备像素；极小残差直接归零（行高已整像素化，
-// delta 极少再有小数，残差归零即不补偿）。dpr 只读一次，不读布局。
+// QA 370：写克隆 scrollTop 后读回真值再补偿（取代 QA 361/QA 369 的模型补偿）。
+// QA 361 假设 scrollTop 只认整数 CSS px（存入 = Math.round(want)），QA 369
+// 在此假设上把 err 吸附到 DPR 网格；用户日志证伪了该假设：T490 的 WebView2
+// 把 scrollTop 存成整数设备像素——克隆读回 10384.6669921875，精确等于
+// float32(Math.round(10384.3337×1.5)/1.5)。后果是符号反、幅度大两倍
+// （该位置需要 +0.33，代码施加 -0.67，净位移 -1.00 CSS px），v1.3.6 在该
+// 位置比 v1.3.5 差约 1.5 倍。rig 的 Chromium（同版本 159）读回 Math.round，
+// 与 T490 相反——任何“浏览器怎么量化”的假设都不安全。
+// 修法：设完 scrollTop 立即读回 stored，ty = stored - want。实测而非假设，
+// 几何位移精确为 0，与量化模型无关，任何平台都正确（rig 上 Part 2 变体 C
+// 测得 +0.004，见 hidden_files/qa370/analysis.md §5）。
+// QA 329 红线：读回应只在 (element, want) 首次出现时做一次并缓存
+// （__veilTyCache，WeakMap，克隆随遮罩卸载自动失效），动画帧内走缓存；
+// want 变化时（揭纱中滚动、内容变化）缓存失效，重新读回一次（一次性读，
+// 非逐帧）。translateY 是合成器属性，不触发布局。
+// 死区 0.01px：读回值有 float32 噪声（rig 测得 ≤0.004），低于 0.01 即视
+// 为零、清空 transform——残留 <0.01 CSS px 不可见。
 // QA 366 跟进：主题切换诊断日志（临时，诊断完移除）。用户在 T490 装带日志
-// 的版本做主题切换、把当天日志发回来，用几何与时序数据验证机制：分数
-// translateY 是否真实存在、两个交接时点（黑→白点击瞬间翻真 DOM、浅→深
-// 完成时翻真 DOM 并卸载克隆层）是否与感知一致。
+// 的版本做主题切换、把当天日志发回来，用几何与时序数据验证机制。
 // 走 log_frontend（essential、常开），用户不用开开发者模式也能拿到；
-// 每轮切换只记数行（点击/建遮罩/翻真 DOM/完成 + err 变化的同步行）。
-// 不记什么：不读 scrollTop 回读值——逐帧读布局是 QA 329 红线；real 值用
-// Math.round(want) 推导，QA 366 已证回读恒等于 Math.round。建遮罩快照
-// 的真/克隆几何只在建遮罩时读一回（该函数内 veilScrollDelta 已读布局，
-// 不新增逐帧成本）。日志只证几何与时序，不能证明 ClearType 切换。
+// 每轮切换只记数行（点击/建遮罩/翻真 DOM/完成 + ty 变化的同步行）。
+// sync 行记 want/stored/ty（全精度，方便下一轮直接验证）；旧的
+// real~Math.round(want) 已删——它在 T490 上是错的（读回 10384.667，
+// 不是 10384）。建遮罩快照的真/克隆几何只在建遮罩时读一回（该函数内
+// veilScrollDelta 已读布局，不新增逐帧成本）。日志只证几何与时序，
+// 不能证明 ClearType 切换。
 let __qa366Seq = 0; // 本轮切换序号（requestTheme 递增，同一轮的行共用）
-const __qa366LastErr = new Map(); // 元素描述 -> 上次记过的 err（变才记）
+const __qa366LastTy = new Map(); // 元素描述 -> 上次记过的 translateY（变才记）
+const __veilTyCache = new WeakMap(); // 克隆元素 -> { want, ty, stored }（读回补偿缓存）
 function qa366log(msg) {
   invoke("log_frontend", { msg: "[qa366-log] " + msg }).catch(() => {});
 }
@@ -777,19 +781,25 @@ function __qa366ElDesc(d) {
 }
 function veilSetScrollTop(d, want) {
   d.scrollTop = want;
-  const dpr = window.devicePixelRatio || 1;
-  const rawErr = Math.round(want) - want;
-  const snappedErr = Math.round(rawErr * dpr) / dpr;
-  const t = Math.abs(snappedErr) >= 0.5 / dpr ? `translateY(${snappedErr.toFixed(2)}px)` : "";
+  let hit = __veilTyCache.get(d);
+  let ty, stored;
+  if (hit && hit.want === want) {
+    // 缓存命中：动画帧内不读布局，直接用上次读回算出的补偿。
+    ty = hit.ty; stored = hit.stored;
+  } else {
+    // 首次 / want 变化时读回一次（一次性读，非逐帧；QA 329 不回归）。
+    stored = d.scrollTop;
+    ty = stored - want;
+    __veilTyCache.set(d, { want, ty, stored });
+  }
+  const t = Math.abs(ty) < 0.01 ? "" : `translateY(${ty.toFixed(2)}px)`;
   if (d.style.transform !== t) d.style.transform = t;
-  // QA 366 诊断：snappedErr 变化才记一行（首记 snappedErr=0 的输入框/整数位不记，防刷屏）；
-  // real 由 Math.round(want) 推导，不读 scrollTop（QA 329）。记的是 QA 369
-  // 吸附后实际生效的 translateY 误差（snappedErr），不是吸附前的 rawErr。
+  // QA 366 诊断：ty 变化才记一行（首记 ty 为空的输入框/整数位不记，防刷屏）。
   const key = __qa366ElDesc(d);
-  const last = __qa366LastErr.get(key);
-  if (snappedErr !== last && !(snappedErr === 0 && last === undefined)) {
-    __qa366LastErr.set(key, snappedErr);
-    qa366log(`#${__qa366Seq} sync ${key} want=${want.toFixed(2)} real~${Math.round(want)} err=${snappedErr.toFixed(2)} ty=${t || "none"} t=${performance.now().toFixed(1)}`);
+  const last = __qa366LastTy.get(key);
+  if (t !== last && !(t === "" && last === undefined)) {
+    __qa366LastTy.set(key, t);
+    qa366log(`#${__qa366Seq} sync ${key} want=${want} stored=${stored} ty=${t || "none"} t=${performance.now().toFixed(1)}`);
   }
 }
 // 单节点状态同步：滚动位置 + 表单实时值 + 禁用态。cloneNode 只抄属性，
@@ -973,9 +983,9 @@ function veilFinish() {
 function requestTheme(mode) {
   // QA 364：切换开始时钉住图标视觉质心；中途点回同一端（提前返回）不重钉。
   if (!(Veil.raf && Veil.target && effTheme(mode) === effTheme(Veil.target))) thCentroidBegin();
-  // QA 366 诊断：每轮切换递增序号、清空 err 记录；点击行记方向/DPR/相对时间。
+  // QA 366 诊断：每轮切换递增序号、清空 ty 记录；点击行记方向/DPR/相对时间。
   __qa366Seq++;
-  __qa366LastErr.clear();
+  __qa366LastTy.clear();
   const __qTarget = effTheme(mode);
   qa366log(`#${__qa366Seq} click from=${domTheme()} to=${__qTarget} dir=${__qTarget === "dark" ? "cover" : "uncover"} dpr=${window.devicePixelRatio} t=${performance.now().toFixed(1)}`);
   paintThemeSeg(mode);
