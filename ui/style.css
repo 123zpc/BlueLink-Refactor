@@ -957,26 +957,24 @@ section { display: flex; flex-direction: column; height: 100%; }
 .msg-row.me .quote-block { color: rgba(255, 255, 255, 0.88); background: rgba(255, 255, 255, 0.14);
   border-left-color: rgba(255, 255, 255, 0.65); }
 .msg-row.me .quote-block:hover { border-left-color: #fff; }
-/* QA 356：浮钮改进入 composer 顶部的行内位置（#composer-float-row /
-   #ai-composer-float-row），不再浮于列表上方。
-   背景：QA 332–353 的浮钮 + margin-bottom 专属带路线，带是 margin（容器外
-   死空间）——气泡滚不到里面、点按与滚轮在那里够不着列表；用户 2026-12-17
-   明令底带应显示气泡且可交互。改行内后底带彻底取消：无钮时行高 0 不占空间，
-   列表贴到 composer，气泡可显示到输入框顶缘、整段列表可交互；任一钮可见时
-   行高 44px（32px 钮 + 12px 下间距，与原浮钮 12px 间隙同款），过渡 0.15s；
-   按钮行内右对齐、双钮并排（gap 8px，取代 QA 340 的 right:155px 偏移）。
-   按钮在 composer 行内，永不盖列表行；#messages 不再留 margin 专属带。
-   QA 340 的常驻 44px、QA 353 的 :has() 动态 margin 规则至此全部撤回。
-   （QA 332/347/348 的锚点史见 git：浮钮曾锚视图底边、composer 底缘固定位，
-   均因盖输入框/盖行被撤回；QA 347 的固定锚点在离线横条现身时把按钮钉在
-   输入框上，QA 348 撤回后改锚 composer 顶缘；行内是唯一既不盖行、底带又
-   可用的位置。） */
-#composer-float-row, #ai-composer-float-row { display: flex; align-items: flex-start; gap: 8px;
-  height: 0; overflow: hidden; transition: height 0.15s ease; flex: none; }
+/* QA 363：浮钮改为真正的悬浮元素——只占自身长宽高，不占行、不推挤布局。
+   背景：QA 356 的行内浮钮行（任一钮可见时高 44px）虽不盖行，却整行占位——
+   列表缩 44px（642→598，rig 实测），行内除按钮外的 ~1090px 空区拦截点击、
+   该带不显示气泡；用户 2026-12-18 定：按钮只占自身大小。改回悬浮锚点
+   （QA 348 锚点：composer 顶缘上 12px、右 24px，与列表右内边距对齐），但不恢复 margin 专属带
+   （QA 340 常驻 44px、QA 353 :has() 动态 margin 已撤回，不恢复）：行改
+   position: absolute 脱离文档流，列表有钮/无钮同高（642px 满高）；行本身
+   pointer-events: none、按钮 pointer-events: auto，行外区域点击直达列表；
+   无钮时行 display: none（:has() 三钮任一可见即 display: flex）。
+   按钮盖住的仅自身 footprint（右下角约 90×32）；日期栏在右 10px、按钮
+   右缘在右 24px，二者横向不交叠。 */
+#composer-float-row, #ai-composer-float-row { position: absolute; right: 24px; bottom: calc(100% + 12px);
+  display: none; align-items: flex-start; gap: 8px; z-index: 10; pointer-events: none;
+  height: auto; overflow: visible; background: transparent; }
 #composer:has(#btn-bottom:not(.hidden)) #composer-float-row,
-#composer:has(#back-to-reply:not(.hidden)) #composer-float-row { height: 44px; }
-#ai-composer:has(#btn-ai-bottom:not(.hidden)) #ai-composer-float-row { height: 44px; }
-#composer-float-row .btn, #ai-composer-float-row #btn-ai-bottom { flex: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); }
+#composer:has(#back-to-reply:not(.hidden)) #composer-float-row,
+#ai-composer:has(#btn-ai-bottom:not(.hidden)) #ai-composer-float-row { display: flex; }
+#composer-float-row .btn, #ai-composer-float-row #btn-ai-bottom { flex: none; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18); pointer-events: auto; }
 
 #attach-bar, #ai-attach-bar { display: flex; align-items: flex-start; gap: 8px; padding: 6px 10px; margin-bottom: 6px;
   background: var(--accent-soft); border-radius: 8px; font-size: 12.5px; }
@@ -1444,8 +1442,8 @@ section { display: flex; flex-direction: column; height: 100%; }
 #btn-ai-new-conv { flex: none; }
 #btn-ai-bottom { border: 1px solid var(--border-strong); background: var(--panel); color: var(--text);
   border-radius: 999px; padding: 5px 12px; font-size: 12px; cursor: pointer; }
-/* QA 356：AI 页同款行内浮钮行，见 #composer-float-row 处注释；absolute 定位与
-   44px 专属条带已撤回（阴影由行内共用规则给）。 */
+/* QA 363：AI 页同款悬浮钮行，见 #composer-float-row 处注释；行内 44px 高与
+   margin 专属带均已撤回（阴影由悬浮共用规则给）。 */
 #ai-think-note { padding: 4px 14px; font-size: 11.5px; color: var(--muted); }
 /* v1.0.1 思考胶囊定版（用户点验效果图）：去掉裸勾选框，状态由胶囊
    自身表达——开=强调色实底+白字，关=弱化灰面+灰字。checkbox 本体按
