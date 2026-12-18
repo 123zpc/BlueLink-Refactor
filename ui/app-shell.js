@@ -750,10 +750,17 @@ function setThemeMode(mode, instant = true) {
 // 说的主题切换时气泡与气泡内文字上下位移 1–2px。err =  rounding 后
 // 与目标的差（纯算术，不读 scrollTop，QA 329 不回归）；translateY
 // 是合成器属性，不触发布局。无误差时清掉 transform。
+// QA 369：err 按 DPR 吸附到物理像素网格——小数 translateY 让克隆层文字
+// 落在非整设备像素位置，光栅化像素吸附时部分行跨阈值翻 1px、分段跳变
+// （用户录屏四次交接复现；QA 361 的几何补偿本身没错，但小数相位是祸根）。
+// 吸附后 translateY 恒为整数设备像素；极小残差直接归零（行高已整像素化，
+// delta 极少再有小数，残差归零即不补偿）。dpr 只读一次，不读布局。
 function veilSetScrollTop(d, want) {
   d.scrollTop = want;
-  const err = Math.round(want) - want;
-  const t = err ? `translateY(${err.toFixed(2)}px)` : "";
+  const dpr = window.devicePixelRatio || 1;
+  const rawErr = Math.round(want) - want;
+  const snappedErr = Math.round(rawErr * dpr) / dpr;
+  const t = Math.abs(snappedErr) >= 0.5 / dpr ? `translateY(${snappedErr.toFixed(2)}px)` : "";
   if (d.style.transform !== t) d.style.transform = t;
 }
 // 单节点状态同步：滚动位置 + 表单实时值 + 禁用态。cloneNode 只抄属性，
