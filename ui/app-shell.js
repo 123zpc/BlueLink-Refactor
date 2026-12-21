@@ -854,6 +854,31 @@ function veilSyncNode(s, d) {
 // 回 0。注意：delta 在建遮罩时算好，动画期间若真列表内容高度变化（新消息
 // 到达、图片迟加载定型），delta 会轻微过时——浏览器对 scrollTop 的上下限
 // 钳制兜底（顶/底两端仍对齐），比直抄的整屏错位严格更优。
+// QA 371：设备网格垫高量（纯量算）——让 want 落在设备像素整数上。
+// r = (ceil(want0*dpr) - want0*dpr) / dpr，恒 ≥0，可直接当克隆 padding-top
+// 加量；want 已在设备网格上时 r=0。1e-6 容差盖浮点噪声（真分数最小约
+// 1/64=0.0156，远大于容差）；r ≤0.001 视为 0（低于 LayoutUnit 1/64px）。
+function veilDeviceGridPad(want0, dpr) {
+  if (!(dpr > 0) || !isFinite(want0)) return 0;
+  const wDev = want0 * dpr;
+  const r = (Math.ceil(wDev - 1e-6) - wDev) / dpr;
+  return (r > 0.001) ? r : 0;
+}
+// QA 371：克隆垫高对齐——把克隆 padding-top 加 r，调用方把 delta 调成
+// delta−r：垫高使克隆内容下移 r，同步多滚 r，二者抵消，锚点与可见行位置
+// 不变；want 新值 want0+r 在设备网格上，T490 读回 stored=want，QA 370
+// 补偿 ty=0。返回实际垫高量（0 表示无需垫）。建遮罩时调用一次（布局
+// 读只在建遮罩时发生，逐帧不读，QA 329 不回归）；克隆随遮罩丢弃，无需恢复。
+function veilPadCloneToGrid(s, d, delta) {
+  const c = Veil.scrollCache ? Veil.scrollCache.get(s) : null;
+  const want0 = (c ? c.top : s.scrollTop) - delta;
+  const r = veilDeviceGridPad(want0, window.devicePixelRatio || 1);
+  if (r > 0) {
+    const curPad = parseFloat(getComputedStyle(d).paddingTop) || 0;
+    d.style.paddingTop = (curPad + r) + "px";
+  }
+  return r;
+}
 function veilScrollDelta(s, d) {
   if (!(s instanceof Element) || s.scrollHeight <= s.clientHeight) return 0;
   if (d.scrollHeight === s.scrollHeight) return 0;
@@ -913,11 +938,16 @@ function veilBuildOverlay() {
   // QA 357：先算滚动锚点 delta 再首次同步——veilSyncNode 写克隆 scrollTop
   // 时用 delta 平移，否则首帧克隆窗口就是错的。
   Veil.scrollDelta = new Map();
+  // QA 371：垫高量只用于本轮遮罩的构建日志；delta 存的是调后值（delta−r）。
+  const padMap = new Map();
   for (const s of Veil.live) {
     const d = Veil.pairMap.get(s);
     if (!d) continue;
     const delta = veilScrollDelta(s, d);
-    if (delta) Veil.scrollDelta.set(s, delta);
+    if (!delta) continue;
+    const r = veilPadCloneToGrid(s, d, delta);
+    if (r > 0) padMap.set(s, r);
+    Veil.scrollDelta.set(s, delta - r);
   }
   // QA 357：浮钮真/克隆配对（回到底部 / 回到回复 / AI 回到最新），逐帧
   // 同步显隐，见 veilSyncLive。
@@ -934,7 +964,7 @@ function veilBuildOverlay() {
   if (Veil.pairMap) {
     for (const [s, d] of Veil.pairMap) {
       if (s.scrollHeight > s.clientHeight) {
-        qa366log(`#${__qa366Seq} build ${__qa366ElDesc(s)} real{top=${s.scrollTop},sh=${s.scrollHeight},ch=${s.clientHeight}} clone{top=${d.scrollTop},sh=${d.scrollHeight},ch=${d.clientHeight}} delta=${(Veil.scrollDelta && Veil.scrollDelta.get(s)) || 0}`);
+        qa366log(`#${__qa366Seq} build ${__qa366ElDesc(s)} real{top=${s.scrollTop},sh=${s.scrollHeight},ch=${s.clientHeight}} clone{top=${d.scrollTop},sh=${d.scrollHeight},ch=${d.clientHeight}} delta=${(Veil.scrollDelta && Veil.scrollDelta.get(s)) || 0} pad=${padMap.get(s) || 0}`);
       }
     }
   }
