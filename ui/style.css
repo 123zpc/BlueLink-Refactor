@@ -707,8 +707,8 @@ section { display: flex; flex-direction: column; height: 100%; }
   padding: 7px 10px; border-radius: 8px; cursor: pointer; } /* 圆角入卡面档 8（原 7 为孤点，QA 290） */
 .ai-pick-item:hover { background: var(--hover); }
 .ai-pick-title { font-size: 13px; color: var(--accent); }
-/* 聊天里 AI 回答气泡上方的标记 */
-.ai-badge { font-size: 11px; color: var(--accent); font-weight: 600; margin: 0 0 3px 2px; }
+/* 聊天里 AI 回答气泡上方的标记（QA 371：显式整像素行高——继承 body 1.55 会得 17.05px，小数高度进 delta 使交接差分吸附） */
+.ai-badge { font-size: 11px; line-height: 17px; color: var(--accent); font-weight: 600; margin: 0 0 3px 2px; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; }
 .composer-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; /* 圆角收口至规范上限 10（原 14，QA 290 待裁收尾） */
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16); padding: 7px; }
