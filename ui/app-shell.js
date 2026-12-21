@@ -970,9 +970,13 @@ function veilBuildOverlay() {
   }
   return wrap;
 }
+// D1 诊断（QA 372 触发器确认实验）：不设 clip-path，克隆全窗无裁剪渲染；
+// veil 扫动暂时没有，克隆在点击瞬间全显，交接点（克隆→真实切换）仍在。
+// 若 6 处翻消失则 clip-path 是触发器，F1 成立；仍翻则触发器另有其人。
+// 诊断版专用，确认后即删（勿合入 main）。
 function veilSetClip(q) {
   Veil.q = q;
-  if (Veil.overlay) Veil.overlay.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
+  // D1：有意不设 clipPath——遮罩层始终全显。
 }
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
