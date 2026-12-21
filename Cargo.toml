@@ -22,7 +22,7 @@ ble-peripheral-rust = { path = "third-party/ble-peripheral-rust" }
 tray-icon = { path = "third-party/tray-icon" }
 
 [workspace.package]
-version = "1.3.7"
+version = "1.3.8"
 edition = "2021"
 license = "MIT"
 
