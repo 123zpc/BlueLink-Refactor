@@ -340,7 +340,11 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null, cloneTitlebar: null, cloneTop: 0 };
+// ChatGPT 实验 B：Veil.overlay 不再是 #veil-overlay 包装层——它即克隆 #app
+// 本身（body 直接子节点）；Veil.cloneTitlebar 为克隆 #titlebar（同为 body
+// 直接子节点）；Veil.cloneTop 为克隆 #app 顶缘（真实 #app 顶缘，建遮罩时
+// 实测，供 clip-path 的 px 换算用）。
 // QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
 // 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
 // 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
@@ -353,13 +357,13 @@ const VeilScrolled = new Set();
 function veilTrackEvent(e) {
   const t = e.target;
   if (!(t instanceof Element)) return;
-  if (t.closest && t.closest("#veil-overlay")) return; // 克隆层自身的滚动不同步
+  if (t.closest && t.closest("[data-veil-clone]")) return; // 克隆层自身的滚动不同步
   VeilScrolled.add(t);
   if (Veil.live && Veil.overlay) {
     // 揭纱期间新动过的节点：按路径在克隆层里找对应节点，实时补进活集
     // （pairMap 只含建遮罩时的活集，不预建全量映射）。
     if (!Veil.pairMap.has(t)) {
-      const d = veilCloneOf(Veil.overlay, t);
+      const d = veilCloneOf(t);
       if (d) Veil.pairMap.set(t, d);
     }
     if (Veil.pairMap.has(t)) Veil.live.add(t);
@@ -374,13 +378,15 @@ document.addEventListener("input", veilTrackEvent);
 document.addEventListener("change", veilTrackEvent);
 // 按下标路径在克隆层里找源节点的对应克隆：建遮罩时不再全量遍历
 // 28666 对（收集 + 建 Map 约 55ms，是建遮罩的最贵一段）；只对活集
-// （通常几十个）按路径找，每源约十步下标。wrap 里 #titlebar/#app
+// （通常几十个）按路径找，每源约十步下标。实验 B：克隆根不再是 wrap，
+// 而是两个 body 直接子节点（克隆 #titlebar / 克隆 #app）；按源节点所
+// 属的真实根（#titlebar / #app）取对应克隆根，其余路径算法不变。
 // 克隆的 id 保留（QA 324 定案），作用域选择器取克隆根、与真节点区分。
-function veilCloneOf(wrap, s) {
+function veilCloneOf(s) {
   for (const id of ["titlebar", "app"]) {
     const root = document.getElementById(id);
     if (!root || (root !== s && !root.contains(s))) continue;
-    const cloneRoot = wrap.querySelector("#" + id);
+    const cloneRoot = id === "app" ? Veil.overlay : Veil.cloneTitlebar;
     if (!cloneRoot) return null;
     const path = [];
     let el = s;
@@ -398,6 +404,10 @@ function veilCloneOf(wrap, s) {
     return d;
   }
   return null;
+}
+// ChatGPT 实验 B：克隆主题按钮在克隆 #titlebar 内（原先经 Veil.overlay 查）。
+function veilThemeBtnClone() {
+  return Veil.cloneTitlebar ? Veil.cloneTitlebar.querySelector("#tb-theme") : null;
 }
 // 活集：滚过的源节点 + 输入类元素（值/勾选/选中态不随克隆走，须抄，
 // 数量极少）。BUTTON 不进活集：它的 value/disabled 都是反射属性，
@@ -497,10 +507,8 @@ function thShapeSet(d) {
   // 写 d 属性到真按钮与克隆按钮（揭纱进行中克隆存在时一并写，纱边不跳变）
   const b = $("tb-theme");
   if (b) { const s = b.querySelector(".th-shape"); if (s) s.setAttribute("d", d); }
-  if (Veil.overlay) {
-    const cb = Veil.overlay.querySelector("#tb-theme");
-    if (cb) { const s = cb.querySelector(".th-shape"); if (s) s.setAttribute("d", d); }
-  }
+  const cb = veilThemeBtnClone();
+  if (cb) { const s = cb.querySelector(".th-shape"); if (s) s.setAttribute("d", d); }
 }
 function thShapeSnap(dark) {
   // 瞬切到目标形状（减弱动效 / 初始化 / 采样失败兜底）：写精确参考路径
@@ -575,9 +583,9 @@ function paintThemeBtn(mode) {
 // 循环逐帧写 d 属性同步（见 thShapeSet），不走类。新开一轮时克隆刚建好、
 // 由 requestTheme 另行处理（盖上克隆已是终态不动、揭开拨回旧态不翻回）。
 function syncVeilThemeBtn() {
-  if (!Veil.overlay) return;
+  const clone = veilThemeBtnClone();
+  if (!clone) return;
   const real = $("tb-theme");
-  const clone = Veil.overlay.querySelector("#tb-theme");
   if (real && clone) clone.classList.toggle("is-dark", real.classList.contains("is-dark"));
 }
 // 揭纱克隆层里的主题按钮光线逐帧与真按钮同步（QA 338 同步版）：光线由 CSS
@@ -589,9 +597,9 @@ function syncVeilThemeBtn() {
 // 强制布局（QA 329）。
 const TH_RAY_NAMES = ["r-top", "r-top-left", "r-top-right", "r-left", "r-right"];
 function syncVeilThemeRays() {
-  if (!Veil.overlay) return;
+  const clone = veilThemeBtnClone();
+  if (!clone) return;
   const real = $("tb-theme");
-  const clone = Veil.overlay.querySelector("#tb-theme");
   if (!real || !clone) return;
   for (const n of TH_RAY_NAMES) {
     const r = real.querySelector(".th-ray." + n);
@@ -705,10 +713,8 @@ function thCentroidSync() {
   const t = want ? `translateY(${want.toFixed(2)}px)` : "";
   const b = $("tb-theme");
   if (b) { const svg = b.querySelector("svg"); if (svg) svg.style.transform = t; }
-  if (Veil.overlay) {
-    const cb = Veil.overlay.querySelector("#tb-theme");
-    if (cb) { const svg = cb.querySelector("svg"); if (svg) svg.style.transform = t; }
-  }
+  const cb = veilThemeBtnClone();
+  if (cb) { const svg = cb.querySelector("svg"); if (svg) svg.style.transform = t; }
 }
 // 系统翻色监听（QA 334）：偏好为 system 时系统翻色只走 CSS @media，JS
 // 不知情，按钮图标会 stale。监听只重绘按钮图标，不触发揭纱、不碰偏好。
@@ -915,24 +921,36 @@ function veilBuildOverlay() {
   Veil.live = veilCollectLive();
   Veil.scrollCache = new Map();
   for (const s of Veil.live) Veil.scrollCache.set(s, { top: s.scrollTop, left: s.scrollLeft });
-  const wrap = document.createElement("div");
-  wrap.id = "veil-overlay";
-  wrap.setAttribute("data-theme", "dark"); // 深色变量走 [data-theme="dark"]，克隆层同样生效
-  // inert：克隆层里的控件不可聚焦，揭纱期间按 Tab 不会把焦点移进无监听的克隆节点
-  wrap.setAttribute("inert", "");
+  // ChatGPT 实验 B：不再建 #veil-overlay 包装层——克隆 #titlebar 与克隆
+  // #app 直接 append 到 document.body，祖先链与真实一致（body 直接子
+  // 节点）。data-theme="dark"（深色变量）、inert（禁交互）原先挂在 overlay
+  // 上，现分别挂到两个克隆根上；pointer-events:none / color / background
+  // 走 style.css 的 [data-veil-clone] 规则。两克隆同任务内挂载，下一帧
+  // 绘制前已就位，不闪。克隆 #app 顶缘实测（供 clip-path 的 px 换算用；
+  // 布局干净时只读这一回）。
+  const appSrc = document.getElementById("app");
+  Veil.cloneTop = appSrc ? appSrc.getBoundingClientRect().top : 32;
+  Veil.cloneTitlebar = null;
+  Veil.overlay = null;
   for (const id of ["titlebar", "app"]) {
     const src = document.getElementById(id);
     if (!src) continue;
-    wrap.appendChild(src.cloneNode(true));
+    const clone = src.cloneNode(true);
+    clone.setAttribute("data-veil-clone", "");
+    clone.setAttribute("data-theme", "dark"); // 深色变量走 [data-theme="dark"]，克隆层同样生效
+    // inert：克隆层里的控件不可聚焦，揭纱期间按 Tab 不会把焦点移进无监听的克隆节点
+    clone.setAttribute("inert", "");
+    document.body.appendChild(clone);
+    if (id === "titlebar") Veil.cloneTitlebar = clone;
+    else Veil.overlay = clone;
   }
-  document.body.appendChild(wrap);
   // 先挂到文档再抄状态（未挂载时 scrollTop 写不进去）；与裁剪同一任务
   // 内完成，下一帧绘制前已就位，不闪。只给活集建源→克隆映射（QA 327
   // 终版，按路径找）：旧版全量遍历 28666 对 + 建 Map 约 55ms，是建遮
   // 罩的最贵一段；活集通常几十个，映射成本约 1ms。
   Veil.pairMap = new Map();
   for (const s of Veil.live) {
-    const d = veilCloneOf(wrap, s);
+    const d = veilCloneOf(s);
     if (d) Veil.pairMap.set(s, d);
   }
   // QA 357：先算滚动锚点 delta 再首次同步——veilSyncNode 写克隆 scrollTop
@@ -955,7 +973,7 @@ function veilBuildOverlay() {
   for (const id of ['btn-bottom', 'back-to-reply', 'btn-ai-bottom']) {
     const real = document.getElementById(id);
     if (!real) continue;
-    const clone = veilCloneOf(wrap, real);
+    const clone = veilCloneOf(real);
     if (clone) Veil.btnPairs.push([real, clone]);
   }
   veilSyncLive();
@@ -968,15 +986,23 @@ function veilBuildOverlay() {
       }
     }
   }
-  return wrap;
+  return Veil.overlay;
 }
-// D1 诊断（QA 372 触发器确认实验）：不设 clip-path，克隆全窗无裁剪渲染；
-// veil 扫动暂时没有，克隆在点击瞬间全显，交接点（克隆→真实切换）仍在。
-// 若 6 处翻消失则 clip-path 是触发器，F1 成立；仍翻则触发器另有其人。
-// 诊断版专用，确认后即删（勿合入 main）。
+// ChatGPT 实验 B：clip-path 恢复（QA 375 同款斜扫），但改指两个克隆根。
+// 原版 overlay 是整窗盒，% 多边形即视口三角形；实验 B 里克隆 #app 盒
+// 从 y=cloneTop 起、克隆 #titlebar 盒高 32px，% 多边形会以各自盒为基准、
+// 纱边在标题栏边界处错位一个窗宽——故改用 px 视口坐标：同一视口三角形
+// (0,0)-(2qW,0)-(0,2qH)，按各克隆盒顶缘换算，纱边全程连续、外观与原版
+// 一致。W/H 每帧读 innerWidth/innerHeight（视口尺寸，不触发布局）。
 function veilSetClip(q) {
   Veil.q = q;
-  // D1：有意不设 clipPath——遮罩层始终全显。
+  const W = window.innerWidth, H = window.innerHeight;
+  const x = 2 * q * W, y = 2 * q * H;
+  if (Veil.cloneTitlebar) Veil.cloneTitlebar.style.clipPath = `polygon(0px 0px, ${x}px 0px, 0px ${y}px)`;
+  if (Veil.overlay) {
+    const top = Veil.cloneTop || 0;
+    Veil.overlay.style.clipPath = `polygon(0px ${-top}px, ${x}px ${-top}px, 0px ${y - top}px)`;
+  }
 }
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
@@ -1009,6 +1035,8 @@ function veilFinish() {
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
+  if (Veil.cloneTitlebar) { Veil.cloneTitlebar.remove(); Veil.cloneTitlebar = null; }
+  Veil.cloneTop = 0;
   Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null; Veil.scrollDelta = null; Veil.btnPairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   qa366log(`#${__qa366Seq} finish dir=${Veil.dir} unmount t=${performance.now().toFixed(1)}`);
@@ -1053,7 +1081,7 @@ function requestTheme(mode) {
   // 处一致、无跳变。揭开后克隆在按钮处不再可见，之后光线态无关紧要，
   // 故拨回后不再翻回（double-rAF 2 帧内翻回会打断收光、光线卡在约 1）。
   // 形状由 JS 循环逐帧写 d 属性同步（thShapeSet），不走类。减弱动效不走揭纱，不受影响。
-  const cloneThemeBtn = Veil.overlay.querySelector("#tb-theme");
+  const cloneThemeBtn = veilThemeBtnClone();
   if (cloneThemeBtn && target !== "dark") cloneThemeBtn.classList.add("is-dark"); // 揭开：克隆拨回旧态
   if (Veil.dir === "uncover") { setThemeMode(mode, false); qa366log(`#${__qa366Seq} flip-real to=${effTheme(mode)} t=${performance.now().toFixed(1)}`); } // 揭开：真界面先翻浅色（藏在纱下），翻色不压过渡——过渡 0.3s 内落定、揭示在 1.2s 后，压制只会多一次 5076 元素重算（QA 329）
   // 揭开必须从满幅起：Veil.q 初值是 0，用它会零面积空转 1.2 秒（F1 回归）

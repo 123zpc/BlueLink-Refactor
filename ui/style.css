@@ -26,16 +26,28 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    直达真界面，中途再点可倒放。曾走 View Transitions API：其快照层在
    Chromium 里拦截点按（pointer-events 设了也没用），1.2 秒内整窗点
    不动，中途再点的定案无法实现，故改用克隆层。深色变量走
-   [data-theme="dark"]（不带 :root 前缀），克隆层挂同名属性即生效。 */
-#veil-overlay { position: fixed; inset: 0; z-index: 9999; pointer-events: none;
-  overflow: hidden; display: flex; flex-direction: column;
-  /* QA 327：color 必须显式写在遮罩上。body 的 color 是按浅色主题求值后
+   [data-theme="dark"]（不带 :root 前缀），克隆层挂同名属性即生效。
+   ChatGPT 实验 B 诊断（QA 375 之后）：克隆 #app 与克隆 #titlebar 直接
+   挂 body，不再包 #veil-overlay——祖先链与真实一致（body 直接子节点），
+   测祖先链/绘制上下文是否为交接 1px 跳变的来源。仅诊断，确认后即删。
+   克隆 #app 盖住真实列表：position:absolute + top:32px（标题栏高，与
+   #titlebar height 一致）+ left/right/bottom:0；克隆 #titlebar 盖住真实
+   标题栏：top:0 + height:32px。body 未定位，containing block 为初始包含
+   块（视口）；文档无滚动，absolute 不会跟文档漂移。不得用 fixed——会把
+   D2b 刚排除的变量重新引进来，污染对照。clip-path 改指两个克隆根（见
+   app-shell.js veilSetClip，px 视口坐标，纱边全程连续）。 */
+#app[data-veil-clone] { position: absolute; top: 32px; left: 0; right: 0; bottom: 0;
+  z-index: 9999; pointer-events: none; overflow: hidden;
+  /* QA 327：color 必须显式写在克隆根上。body 的 color 是按浅色主题求值后
      才继承进克隆层的——无显式 color 的文本（聊天标题、对方气泡正文等）
      在深色克隆里全是深字压深底，切换中文字消失、纱撤时闪一下才出来。
-     wrap 自身匹配 [data-theme="dark"]，var(--text) 在此求值为深色字，
+     克隆根自身匹配 [data-theme="dark"]，var(--text) 在此求值为深色字，
      计算色继承进全部克隆后代，一次修对；background 同理防透明缝漏浅色。
      will-change 曾加过：4x 节流 A/B 对照中途帧 p95 33.4→33.3ms 无变化，
      证实不生效，已删。 */
+  color: var(--text); background: var(--bg); }
+#titlebar[data-veil-clone] { position: absolute; top: 0; left: 0; right: 0; height: 32px;
+  z-index: 9999; pointer-events: none; overflow: hidden;
   color: var(--text); background: var(--bg); }
 /* QA 350：克隆层里的消息行不许用 content-visibility 占位。真列表的
    .msg-row 是 content-visibility:auto + contain-intrinsic-size 72px，
@@ -51,8 +63,8 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    建遮罩那一刻全按真高排，设完 scrollTop、过几帧后远处行被跳过坍到
    记忆尺寸，锚点上移、建时算好的滚动 delta 过期（实测 5 行），所以
    克隆列表项也必须从建起就稳定真高；否则锚点映射只对 .msg-row 有效。 */
-#veil-overlay .msg-row { content-visibility: visible; }
-#veil-overlay .list-item { content-visibility: visible; }
+[data-veil-clone] .msg-row { content-visibility: visible; }
+[data-veil-clone] .list-item { content-visibility: visible; }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
