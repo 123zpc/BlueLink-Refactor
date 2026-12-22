@@ -58,6 +58,20 @@ windows = { version = "0.61", features = [
 # #[implement] 宏展开直接引用 windows_core，需显式直依赖
 windows-core = "0.61"
 winreg = "0.55"
+# 像素快照诊断（snapshot）：WebView2 CapturePreview 捕获整窗真实像素。
+# wry 0.57.2 已通过 tauri-runtime-wry 依赖 webview2-com 0.39.1，版本对齐；
+# Tauri 的 PlatformWebview::controller() 直接给出 ICoreWebView2Controller，
+# 不需要再直引 wry。
+webview2-com = "0.39"
+# 快照用的 IStream/HGLOBAL 必须是 webview2-com-sys 所用的 windows 0.62 的
+# 类型（应用的 windows 0.61 是另一套类型，Param 不匹配）；改名直引 0.62，
+# wry/webview2-com-sys 已把它带进依赖图，不新增 crate 版本。只开快照要的
+# 特性面（StructuredStorage 含 CreateStreamOnHGlobal/GetHGlobalFromStream）。
+windows62 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+] }
 
 [features]
 default = []

@@ -8,6 +8,7 @@ mod power_wake;
 mod win_clipboard;
 #[cfg(windows)]
 mod win_notify;
+mod win_snapshot;
 mod win_v_hotkey;
 
 use bluelink_ai::{AiClient, AiConfig, ChatMessage};
@@ -1810,6 +1811,15 @@ fn log_frontend(msg: String) {
 fn log_frontend_verbose(msg: String) {
     let brief: String = msg.chars().take(300).collect();
     bluelink_services::log_verbose("ui", &brief);
+}
+
+/// 像素快照诊断（snapshot）：WebView2 CapturePreview 捕获整窗真实像素。
+/// Windows 才有实现；其余平台返回错误，前端回落克隆纱（见 app-shell.js）。
+#[tauri::command]
+fn capture_window_snapshot(
+    window: tauri::WebviewWindow,
+) -> Result<win_snapshot::SnapshotResult, String> {
+    win_snapshot::capture(&window)
 }
 
 /// 图片查看器「复制图片」（⑱）：按路径把当前显示的那张图经原生通道
@@ -4719,6 +4729,7 @@ fn main() {
             open_external_url,
             log_frontend,
             log_frontend_verbose,
+            capture_window_snapshot,
             copy_image_clipboard,
             ui_ready,
             list_categories,

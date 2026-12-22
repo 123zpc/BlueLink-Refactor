@@ -340,7 +340,11 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null, snapshot: null, snapPending: false };
+// 像素快照诊断（snapshot）：SNAPSHOT_VEIL=true 时主题切换先走快照路径
+// （CapturePreview 捕获整窗真实像素作旧主题层），捕获失败才回落克隆路径。
+// 快照层挂在 Veil.snapshot 上（与克隆的 Veil.overlay 互斥）；snapPending
+// 是捕获等待中的防重入标志。确认后即删。
 // QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
 // 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
 // 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
@@ -970,25 +974,46 @@ function veilBuildOverlay() {
   }
   return wrap;
 }
-// D1 诊断（QA 372 触发器确认实验）：不设 clip-path，克隆全窗无裁剪渲染；
-// veil 扫动暂时没有，克隆在点击瞬间全显，交接点（克隆→真实切换）仍在。
-// 若 6 处翻消失则 clip-path 是触发器，F1 成立；仍翻则触发器另有其人。
-// 诊断版专用，确认后即删（勿合入 main）。
+// v1.3.8 的 clip-path 斜扫（QA 375 基线恢复；D1 诊断移除撤销）：遮罩层
+// clip-path 为左上三角 (0,0)-(200q%,0)-(0,200q%)，q 0→1 盖上、1→0 揭开，
+// 1.2s 对角扫掠。快照路径不走这里（见 veilSnapshotClip），克隆回落路径用它。
 function veilSetClip(q) {
   Veil.q = q;
-  // D1：有意不设 clipPath——遮罩层始终全显。
+  if (Veil.overlay) Veil.overlay.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
+}
+// 像素快照诊断：clip-path 作用在快照层上，方向与克隆版相反——克隆版是展开
+// 遮罩（显出新主题克隆），快照版是收缩快照层（显出 underneath 已翻好的新主题
+// 真实）。视觉仍是同一条 1.2s 对角扫掠（纱边自左上向右下）：cover 时快照可
+// 见区为全窗减去左上三角（新主题真实从左上三角里长出来）；uncover 时快照可
+// 见区即左上三角本身（新主题真实从右下补进来）。q 与克隆版同向（cover 0→1，
+// uncover 1→0）；移除时快照已被裁剪到不可见，无位图→真实交接。
+function veilSnapshotClip(q) {
+  Veil.q = q;
+  const layer = Veil.snapshot;
+  if (!layer) return;
+  if (Veil.dir === "cover") {
+    layer.style.clipPath = `polygon(${200 * q}% 0, 100% 0, 100% 100%, 0 100%, 0 ${200 * q}%)`;
+  } else {
+    layer.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
+  }
 }
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
   const from = Veil.q, to = Veil.dir === "cover" ? 1 : 0, t0 = performance.now();
   const step = (now) => {
     const t = Math.min(1, (now - t0) / VEIL_DUR_MS);
-    // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
-    // 只抄活集（QA 327），没动过的节点不碰。
-    if (Veil.overlay && Veil.live) veilSyncLive();
-    syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
-    thCentroidSync(); // QA 364：图标质心逐帧补偿，钉在点击时的位置
-    veilSetClip(from + (to - from) * veilCurve(t));
+    if (Veil.snapshot) {
+      // 快照版：无克隆可同步，图标 morph 冻在快照里（QA 338 风险，诊断可接受），
+      // 只收缩快照层；真实列表 1.2 秒内是静态快照，无需逐帧跟随。
+      veilSnapshotClip(from + (to - from) * veilCurve(t));
+    } else {
+      // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
+      // 只抄活集（QA 327），没动过的节点不碰。
+      if (Veil.overlay && Veil.live) veilSyncLive();
+      syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
+      thCentroidSync(); // QA 364：图标质心逐帧补偿，钉在点击时的位置
+      veilSetClip(from + (to - from) * veilCurve(t));
+    }
     if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
     veilFinish();
@@ -996,6 +1021,17 @@ function veilAnimate() {
   Veil.raf = requestAnimationFrame(step);
 }
 function veilFinish() {
+  if (Veil.snapshot) {
+    // 快照版收尾：真实已在动画开始时翻好新主题（藏在快照下），此处不翻色；
+    // 目标若是 system/light，setThemeMode 在开始时已处理属性（与克隆版收尾
+    // 的 F8 处理同一口径）。移除时快照已被裁剪到不可见（q 走完），无位图→
+    // 真实交接；只清快照层与本轮状态。
+    if (Veil.snapshot) { Veil.snapshot.remove(); Veil.snapshot = null; }
+    if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
+    qa366log(`#${__qa366Seq} finish dir=${Veil.dir} snapshot unmount t=${performance.now().toFixed(1)}`);
+    Veil.dir = null; Veil.target = null;
+    return;
+  }
   // 盖上：纱盖满后真界面再翻深色（盖住的瞬间翻，看不见跳变），翻色当帧
   // 压住过渡、两帧后恢复；揭开：真界面早已在动画开始时翻浅色。
   // 揭开收尾目标若是“跟随系统”，把 data-theme 摘掉跟系统走（翻色时挂的
@@ -1014,7 +1050,108 @@ function veilFinish() {
   qa366log(`#${__qa366Seq} finish dir=${Veil.dir} unmount t=${performance.now().toFixed(1)}`);
   Veil.dir = null; Veil.target = null;
 }
+const SNAPSHOT_VEIL = true; // 像素快照诊断（snapshot）：true 时主题切换先走快照路径，确认后即删。
+// 主题切换分发：快照动画进行中再点走快照倒放；捕获等待中再点丢弃（诊断测试
+// 间隔 ≥1.5s，不会触发）；克隆动画进行中（上轮捕获失败回落）走克隆倒放；
+// 其余走快照捕获。快照路径在 veilSnapshotRequest 内，失败回落克隆路径。
 function requestTheme(mode) {
+  if (!SNAPSHOT_VEIL) { requestThemeClone(mode); return; }
+  if (Veil.snapshot) { veilSnapshotRetarget(mode); return; }
+  if (Veil.snapPending) { qa366log(`snapshot click-dropped capture-pending t=${performance.now().toFixed(1)}`); return; }
+  if (Veil.raf) { requestThemeClone(mode); return; }
+  veilSnapshotStart(mode);
+}
+// 像素快照诊断：veilSnapshotRequest 是 async，调用点须接住它——若捕获后的
+// 同步段抛错（本应无），snapPending 会一直 true、之后所有点击都被丢弃；
+// 这里复位并清掉半建的快照层/动画帧，回落克隆路径，不让一次异常卡死切换。
+function veilSnapshotStart(mode) {
+  veilSnapshotRequest(mode).catch((e) => {
+    Veil.snapPending = false;
+    if (Veil.snapshot) { Veil.snapshot.remove(); Veil.snapshot = null; }
+    if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
+    Veil.dir = null; Veil.target = null;
+    qa366log(`snapshot unexpected err=${String((e && e.message) || e)} fallback=clone t=${performance.now().toFixed(1)}`);
+    requestThemeClone(mode);
+  });
+}
+// 像素快照诊断：建快照层。img 按 Rust 侧从 PNG IHDR 读回的精确位图尺寸 ÷ DPR
+// 铺满（1:1 像素映射，无缩放重采样）；不用 naturalWidth（解码异步、jsdom 里
+// 恒 0）。层本身不透明，盖住 underneath 的真实。
+function veilBuildSnapshotLayer(snap) {
+  const dpr = window.devicePixelRatio || 1;
+  const layer = document.createElement("div");
+  layer.id = "veil-snapshot";
+  const img = document.createElement("img");
+  img.alt = "";
+  img.src = "data:image/png;base64," + snap.png_b64;
+  img.style.width = (snap.width / dpr) + "px";
+  img.style.height = (snap.height / dpr) + "px";
+  layer.appendChild(img);
+  document.body.appendChild(layer);
+  Veil.snapshot = layer;
+  qa366log(`#${__qa366Seq} snapshot layer img=${(snap.width / dpr).toFixed(2)}x${(snap.height / dpr).toFixed(2)}css dpr=${dpr} t=${performance.now().toFixed(1)}`);
+  return layer;
+}
+// 像素快照诊断：一次主题切换。捕获必须在任何像素改动（paintThemeSeg、
+// paintThemeBtn、thCentroidSync 写 transform）之前，否则快照里混进新主题
+// 像素；点击日志与序号在捕获成功后才记（捕获失败不占序号，回落克隆路径时
+// 由 requestThemeClone 记自己的点击行，一次点击只对应一行 click）。
+async function veilSnapshotRequest(mode) {
+  Veil.snapPending = true;
+  const tCap0 = performance.now();
+  let snap;
+  try {
+    snap = await invoke("capture_window_snapshot");
+  } catch (e) {
+    Veil.snapPending = false;
+    qa366log(`snapshot capture-failed err=${String((e && e.message) || e)} fallback=clone t=${performance.now().toFixed(1)}`);
+    requestThemeClone(mode);
+    return;
+  }
+  const capMs = performance.now() - tCap0;
+  Veil.snapPending = false;
+  thCentroidBegin(); // 只读锚点，不改像素（写 transform 的是逐帧 thCentroidSync，快照版不跑）
+  __qa366Seq++;
+  __qa366LastTy.clear();
+  const __qTarget = effTheme(mode);
+  qa366log(`#${__qa366Seq} click from=${domTheme()} to=${__qTarget} dir=${__qTarget === "dark" ? "cover" : "uncover"} dpr=${window.devicePixelRatio} snapshot t=${performance.now().toFixed(1)}`);
+  qa366log(`#${__qa366Seq} snapshot capture ok capStart=${tCap0.toFixed(1)} capMs=${capMs.toFixed(1)} png=${snap.png_b64.length}B px=${snap.width}x${snap.height} nativeMs=${snap.capture_ms} t=${performance.now().toFixed(1)}`);
+  paintThemeSeg(mode);
+  paintThemeBtn(mode); // 标题栏主题按钮图标同步（QA 334）
+  const target = effTheme(mode);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (target === domTheme() || reduced) {
+    qa366log(`#${__qa366Seq} noop target=${target} reduced=${reduced} snapshot t=${performance.now().toFixed(1)}`);
+    applyTheme(mode); // 无变化 / 减弱动效：瞬切并立即保存
+    localStorage.setItem("bl-theme", mode);
+    return;
+  }
+  // 新开一轮快照揭纱
+  Veil.target = mode;
+  Veil.dir = target === "dark" ? "cover" : "uncover";
+  veilBuildSnapshotLayer(snap);
+  // 真实先翻新主题（藏在不透明快照下；instant 压住过渡，扫掠揭示的是落定后
+  // 的新主题——快照版是逐行揭示，不像克隆揭开那样“揭示在 1.2s 后”，故不用
+  // uncover 的 instant=false；压制成本是一次全量样式脏，动画帧内不读布局，
+  // QA 329 不回归）。
+  setThemeMode(mode);
+  qa366log(`#${__qa366Seq} flip-real to=${effTheme(mode)} snapshot t=${performance.now().toFixed(1)}`);
+  // 扫掠从满幅起：cover 快照全显（q=0），uncover 快照全显（q=1）。
+  veilSnapshotClip(Veil.dir === "cover" ? 0 : 1);
+  qa366log(`#${__qa366Seq} sweep-start dir=${Veil.dir} snapshot t=${performance.now().toFixed(1)}`);
+  veilAnimate();
+}
+// 像素快照诊断：快照动画进行中再点——取消当前帧循环、移除旧快照层，重新
+// 捕获一次。旧快照对应上一次点击的旧主题，留着会盖住新一次的真实，须先摘掉；
+// 真实当前是新主题，新捕获即新主题像素，再翻回目标主题，扫掠方向自洽。
+function veilSnapshotRetarget(mode) {
+  if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
+  if (Veil.snapshot) { Veil.snapshot.remove(); Veil.snapshot = null; }
+  qa366log(`#${__qa366Seq} snapshot retarget t=${performance.now().toFixed(1)}`);
+  Veil.dir = null; Veil.target = null;
+  veilSnapshotStart(mode);
+}
+function requestThemeClone(mode) {
   // QA 364：切换开始时钉住图标视觉质心；中途点回同一端（提前返回）不重钉。
   if (!(Veil.raf && Veil.target && effTheme(mode) === effTheme(Veil.target))) thCentroidBegin();
   // QA 366 诊断：每轮切换递增序号、清空 ty 记录；点击行记方向/DPR/相对时间。
