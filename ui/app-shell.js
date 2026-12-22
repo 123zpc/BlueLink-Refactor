@@ -340,7 +340,7 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null };
+const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null, phaseStep: 0 };
 // QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
 // 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
 // 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
@@ -949,6 +949,24 @@ function veilBuildOverlay() {
     if (r > 0) padMap.set(s, r);
     Veil.scrollDelta.set(s, delta - r);
   }
+  // QA 375 相位扫描：每轮给克隆加一个额外垂直偏移 φ（设备像素 0.0–1.0，
+  // 步进 0.1，11 级循环），叠加到克隆 padding-top 上、不补偿滚动——
+  // 克隆内容净移 φ，改变克隆相对真实的光栅相位。padding 是布局量，不
+  // 提升合成层，不混淆正在测的变量。φ 以意图值记入构建日志（phase=）。
+  // 注意：padding 按 Blink LayoutUnit（1/64 CSS px）量化，0.1 设备像素
+  // 步进落不到精确网格（误差约 0.02 设备像素），步进仍有效，分析以意图值为准。
+  // 步进按遮罩构建递增：中途反向复用已建遮罩的点击不推进步进，以日志 phase= 为准。
+  const qa375PhiDev = (Veil.phaseStep % 11) * 0.1;
+  Veil.phaseStep += 1;
+  if (qa375PhiDev > 0) {
+    const phiCss = qa375PhiDev / (window.devicePixelRatio || 1);
+    for (const [s, d] of Veil.pairMap) {
+      if (s.scrollHeight > s.clientHeight) {
+        const curPad = parseFloat(getComputedStyle(d).paddingTop) || 0;
+        d.style.paddingTop = (curPad + phiCss) + "px";
+      }
+    }
+  }
   // QA 357：浮钮真/克隆配对（回到底部 / 回到回复 / AI 回到最新），逐帧
   // 同步显隐，见 veilSyncLive。
   Veil.btnPairs = [];
@@ -964,19 +982,17 @@ function veilBuildOverlay() {
   if (Veil.pairMap) {
     for (const [s, d] of Veil.pairMap) {
       if (s.scrollHeight > s.clientHeight) {
-        qa366log(`#${__qa366Seq} build ${__qa366ElDesc(s)} real{top=${s.scrollTop},sh=${s.scrollHeight},ch=${s.clientHeight}} clone{top=${d.scrollTop},sh=${d.scrollHeight},ch=${d.clientHeight}} delta=${(Veil.scrollDelta && Veil.scrollDelta.get(s)) || 0} pad=${padMap.get(s) || 0}`);
+        qa366log(`#${__qa366Seq} build ${__qa366ElDesc(s)} real{top=${s.scrollTop},sh=${s.scrollHeight},ch=${s.clientHeight}} clone{top=${d.scrollTop},sh=${d.scrollHeight},ch=${d.clientHeight}} delta=${(Veil.scrollDelta && Veil.scrollDelta.get(s)) || 0} pad=${padMap.get(s) || 0} phase=${qa375PhiDev.toFixed(1)}dev`);
       }
     }
   }
   return wrap;
 }
-// D1 诊断（QA 372 触发器确认实验）：不设 clip-path，克隆全窗无裁剪渲染；
-// veil 扫动暂时没有，克隆在点击瞬间全显，交接点（克隆→真实切换）仍在。
-// 若 6 处翻消失则 clip-path 是触发器，F1 成立；仍翻则触发器另有其人。
-// 诊断版专用，确认后即删（勿合入 main）。
+// QA 375：恢复 v1.3.8 的 clip-path 斜扫（D1 已证伪 clip-path 是触发器，
+// 诊断移除不再需要；相位扫描必须在正常斜扫版上测）。
 function veilSetClip(q) {
   Veil.q = q;
-  // D1：有意不设 clipPath——遮罩层始终全显。
+  if (Veil.overlay) Veil.overlay.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
 }
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
