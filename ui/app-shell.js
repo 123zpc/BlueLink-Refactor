@@ -900,6 +900,33 @@ function veilScrollDelta(s, d) {
   const wantCloneTop = (dAnchorTop - dr.top + d.scrollTop) - (anchorTop - sr.top);
   return s.scrollTop - wantCloneTop;
 }
+// veil-unfold 诊断（Gemini 方案 A 的展开部分，不含行高改动）：动画期间
+// 给真实 #messages 加 .veil-unfold 类（content-visibility: visible），
+// 离屏行按真高渲染，两边 scrollHeight 相等，克隆无需滚动补偿
+// （delta=0/pad=0/ty=0）。加类/摘类都会改变真实列表的 scrollHeight 与
+// 行位置，须用锚点校正 scrollTop 使锚行保持在同一视口位置，否则真实
+// 列表在建遮罩/卸载瞬间跳变。锚点与 veilScrollDelta 同源：首个可见子
+// 元素（bottom 超出容器顶 +1）+ 其视口内偏移；校正量取同一锚行在类
+// 切换前后的偏移差（符号不限：行真高与 72px 占位的高低关系逐行不同，
+// 净位移可正可负），补进 scrollTop 即回原位。Gemini 只写了建时校正，
+// 卸载时的恢复校正缺失是方案 A 的缺口——这里补上（见 veilFinish）。
+function veilUnfoldAnchor(s) {
+  const sr = s.getBoundingClientRect();
+  for (const child of s.children) {
+    const r = child.getBoundingClientRect();
+    if (r.height <= 0) continue;
+    if (r.bottom > sr.top + 1) return { anchor: child, off: r.top - sr.top };
+  }
+  return null;
+}
+function veilUnfoldCorrect(s, before) {
+  if (!before) return 0;
+  const sr = s.getBoundingClientRect();
+  const off1 = before.anchor.getBoundingClientRect().top - sr.top;
+  const dTop = off1 - before.off;
+  if (dTop !== 0) s.scrollTop = s.scrollTop + dTop;
+  return dTop;
+}
 // 克隆整窗（标题栏 + 应用区）并强制深色。id 全部保留：全应用的布局
 // 规则大半是 id 选择器（#nav 宽 64px、#main flex:1、#aside 绝对定位…），
 // 去 id 后克隆层按内容重排、与真界面错位（实测 #app 撑到 3390px、导航
@@ -908,6 +935,17 @@ function veilScrollDelta(s, d) {
 // 最多把克隆节点也算进去（日期栏按日期去重、主题高亮双份切换，结果
 // 不变）；克隆不带监听器、遮罩本身 pointer-events:none，点按直达真界面。
 function veilBuildOverlay() {
+  // veil-unfold 诊断：先展开真实 #messages 再建遮罩——展开须在滚动缓存
+  // 快照与克隆之前，否则快照记的是展开前 scrollTop、克隆抄的是折叠前
+  // DOM，两边 scrollHeight 仍不等。锚点校正后 scrollTop 已是展开后的
+  // 正确值，之后快照与 veilScrollDelta 都按展开后的几何算，delta=0。
+  const __vuList = document.getElementById("messages");
+  if (__vuList) {
+    const __vuBefore = veilUnfoldAnchor(__vuList);
+    __vuList.classList.add("veil-unfold");
+    const __vuDTop = veilUnfoldCorrect(__vuList, __vuBefore);
+    qa366log(`#${__qa366Seq} unfold-build #messages anchor=${__vuBefore ? __qa366ElDesc(__vuBefore.anchor) : "none"} dTop=${__vuDTop} t=${performance.now().toFixed(1)}`);
+  }
   // 先收集活集并在布局干净时读滚动位置：读 scrollTop 会在样式/布局脏时
   // 强制同步计算，克隆挂上后布局已脏，挂后再读会把一次全量重算拖进点击
   // 任务（QA 329 trace：36–53ms / 2158 元素）。只读这一回、记入缓存；
@@ -970,13 +1008,12 @@ function veilBuildOverlay() {
   }
   return wrap;
 }
-// D1 诊断（QA 372 触发器确认实验）：不设 clip-path，克隆全窗无裁剪渲染；
-// veil 扫动暂时没有，克隆在点击瞬间全显，交接点（克隆→真实切换）仍在。
-// 若 6 处翻消失则 clip-path 是触发器，F1 成立；仍翻则触发器另有其人。
-// 诊断版专用，确认后即删（勿合入 main）。
+// veil-unfold 诊断基线（QA 375 同款）：D1 的 clip-path 移除已撤销，恢复
+// v1.3.8 的斜扫——遮罩层按 polygon(0 0, 2q·W 0, 0 2q·H) 裁剪，1.2s 对角
+// 扫掠；q=0 全透、q=1 全盖。诊断版专用，确认后即删（勿合入 main）。
 function veilSetClip(q) {
   Veil.q = q;
-  // D1：有意不设 clipPath——遮罩层始终全显。
+  if (Veil.overlay) Veil.overlay.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
 }
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
@@ -1008,6 +1045,18 @@ function veilFinish() {
   if (Veil.dir === "cover") { setThemeMode(Veil.target); qa366log(`#${__qa366Seq} flip-real to=${effTheme(Veil.target)} t=${performance.now().toFixed(1)}`); }
   else if (Veil.target === "system") document.documentElement.removeAttribute("data-theme");
   else if (Veil.target === "light") document.documentElement.setAttribute("data-theme", "light");
+  // veil-unfold 诊断：卸载时摘类 + 恢复校正（Gemini 方案 A 缺失的一步）。
+  // 摘掉 .veil-unfold 后离屏行重新坍到 72px 占位，scrollHeight 变回原值；
+  // 须用同一锚行再校正一次 scrollTop，否则真实列表在卸载瞬间跳变。
+  // 校正与遮罩移除在同一任务内完成、下一帧绘制前已就位，不闪。
+  // 盖上时真实列表仍被克隆盖住、揭开时锚行原地不动，两种方向都不可见。
+  const __vuList = document.getElementById("messages");
+  if (__vuList && __vuList.classList.contains("veil-unfold")) {
+    const __vuBefore = veilUnfoldAnchor(__vuList);
+    __vuList.classList.remove("veil-unfold");
+    const __vuDTop = veilUnfoldCorrect(__vuList, __vuBefore);
+    qa366log(`#${__qa366Seq} unfold-restore #messages anchor=${__vuBefore ? __qa366ElDesc(__vuBefore.anchor) : "none"} dTop=${__vuDTop} t=${performance.now().toFixed(1)}`);
+  }
   if (Veil.overlay) { Veil.overlay.remove(); Veil.overlay = null; }
   Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null; Veil.scrollDelta = null; Veil.btnPairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);

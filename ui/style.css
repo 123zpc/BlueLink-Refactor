@@ -53,6 +53,14 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    克隆列表项也必须从建起就稳定真高；否则锚点映射只对 .msg-row 有效。 */
 #veil-overlay .msg-row { content-visibility: visible; }
 #veil-overlay .list-item { content-visibility: visible; }
+/* veil-unfold 诊断（Gemini 方案 A 的展开部分，不含行高改动——行高一律
+   不动，零后遗症）：动画期间给真实 #messages 加 .veil-unfold 类，离屏
+   行按真高渲染，两边 scrollHeight 相等，克隆无需滚动补偿
+   （delta=0/pad=0/ty=0）。只在动画期间存在，veilFinish 卸载时摘掉并
+   再校正一次 scrollTop（见 app-shell.js veilBuildOverlay / veilFinish）。
+   诊断版专用，确认后即删（勿合入 main）。 */
+#messages.veil-unfold .msg-row,
+#messages.veil-unfold .list-item { content-visibility: visible; }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
