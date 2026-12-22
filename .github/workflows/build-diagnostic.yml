@@ -1,0 +1,38 @@
+name: 诊断构建（QA 374/D2b）
+
+# QA 374/D2b 诊断构建专用：只在 qa-374-d2b 分支推送（或手动触发）时跑，
+# 在 windows-latest 上打出 Windows NSIS 安装器并作为 Actions artifact 上传，
+# 不建 Release、不打 tag、不动 main。确认后即删本文件与分支。
+on:
+  push:
+    branches: [qa-374-d2b]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: 打包 Windows 诊断版
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      # 打包工具钉死（QA 231）：只认仓库根 package.json 钉死的 2.12.6，
+      # 与发布工作流同一口径。
+      - name: 安装钉死的 Tauri CLI（版本见 package.json）
+        run: npm ci --ignore-scripts
+      # 与发布工作流同一校验：Windows 构建必须包含 SimpleBLE。
+      - name: 校验 Windows 构建包含 SimpleBLE
+        run: cargo tree -p bluelink-app --features simpleble -i simplersble
+      - name: 打包 Windows 安装器（NSIS）
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: npm run tauri build -- --features simpleble
+      - name: 上传安装器为 Actions artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bluelink-d2b-windows
+          path: |
+            target/release/bundle/nsis/*x64-setup.exe
+            app/target/release/bundle/nsis/*x64-setup.exe
+          if-no-files-found: error
+          retention-days: 14

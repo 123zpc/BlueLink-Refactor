@@ -27,8 +27,13 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    Chromium 里拦截点按（pointer-events 设了也没用），1.2 秒内整窗点
    不动，中途再点的定案无法实现，故改用克隆层。深色变量走
    [data-theme="dark"]（不带 :root 前缀），克隆层挂同名属性即生效。 */
-#veil-overlay { position: fixed; inset: 0; z-index: 9999; pointer-events: none;
+#veil-overlay { position: absolute; inset: 0; z-index: 9999; pointer-events: none;
   overflow: hidden; display: flex; flex-direction: column;
+  /* QA 374/D2b 诊断：overlay 由 fixed 改 absolute，验证 fixed 定位提升
+     是否为交接 1px 跳变的来源；仅诊断，正式修法不走这条路。定位模型已验：
+     overlay 是 body 直接子节点，body 未定位，containing block 为初始包含块
+     （视口）；inset:0 仍全幅覆盖；文档无滚动（全部滚动在内部容器），absolute
+     不会跟文档漂移；veilAnimate/veilSyncLive 不读遮罩自身几何。 */
   /* QA 327：color 必须显式写在遮罩上。body 的 color 是按浅色主题求值后
      才继承进克隆层的——无显式 color 的文本（聊天标题、对方气泡正文等）
      在深色克隆里全是深字压深底，切换中文字消失、纱撤时闪一下才出来。
