@@ -560,7 +560,8 @@ section { display: flex; flex-direction: column; height: 100%; }
   font-size: 12.5px; color: var(--text-2); cursor: pointer; display: flex; gap: 7px; align-items: center; }
 #pin-bar .ico, #ai-pin-bar .ico { color: var(--accent); }
 #pin-bar:hover, #ai-pin-bar:hover { color: var(--accent); }
-#messages, #ai-messages { flex: 1; overflow-y: auto; padding: 20px 24px 8px; }
+#messages, #ai-messages { flex: 1; overflow-y: auto; padding: 20px 24px 8px; will-change: transform; }
+/* QA 374/D2a 诊断：让真实列表与克隆同被提升，验证合成层状态不匹配是否为触发器；仅诊断，正式修法不走这条路。 */
 /* QA 352：末行不留底边距——行间 16px 是行与行之间的间距，末行之下
    已无行，跟 padding-bottom 与 44px 浮钮带叠加会让最新气泡离输入框
    凭空多出 16px 空白；:last-child 只影响当前末行，新消息来时旧末行
