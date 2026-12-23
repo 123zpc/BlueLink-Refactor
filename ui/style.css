@@ -19,8 +19,11 @@
 }
 /* 主题切换瞬间压住全部过渡（QA 320）：各组件渐变时长不一（.btn 0.12s、
    input.text-input 无渐变），切换时收尾时间不同就是时差；翻色当帧
-   无过渡、下一帧由 JS 摘掉本类恢复过渡，全部落在同一帧。 */
-html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after { transition: none !important; }
+   无过渡、下一帧由 JS 摘掉本类恢复过渡，全部落在同一帧。
+   排除 .th-ray（v1.3.11）：像素快照揭纱在切换首帧即以 instant=true 翻
+   底层真实主题，保留太阳/月亮光线的 0.6s–1.2s 分段过渡不被一并掐断
+   （减弱动效仍由下方 @media (prefers-reduced-motion: reduce) 压住）。 */
+html.theme-instant *:not(.th-ray), html.theme-instant *::before, html.theme-instant *::after { transition: none !important; }
 /* 主题切换斜向揭纱过渡（QA 324）：深色克隆层盖在整窗之上，clip-path
    三角从左上角扫向右下角；层本身 pointer-events:none，动画期间点按
    直达真界面，中途再点可倒放。曾走 View Transitions API：其快照层在
@@ -37,6 +40,13 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
      will-change 曾加过：4x 节流 A/B 对照中途帧 p95 33.4→33.3ms 无变化，
      证实不生效，已删。 */
   color: var(--text); background: var(--bg); }
+/* 主题切换像素快照层（v1.3.11）：承载 WebView2 CapturePreview 捕获的旧主题
+   1:1 物理像素位图；pointer-events:none 让扫掠期间点击/滚轮直达底层真界面，
+   img 按 naturalWidth/DPR 铺满保证零缩放重采样，clip-path 收缩至归零后卸载。 */
+#veil-snapshot { position: fixed; inset: 0; z-index: 9999; pointer-events: none;
+  overflow: hidden; background: transparent; }
+#veil-snapshot img { position: absolute; top: 0; left: 0; display: block;
+  max-width: none; max-height: none; user-select: none; -webkit-user-drag: none; }
 /* QA 350：克隆层里的消息行不许用 content-visibility 占位。真列表的
    .msg-row 是 content-visibility:auto + contain-intrinsic-size 72px，
    占位只在行未渲染时生效；克隆行是全新节点、无“上次记住的尺寸”，
@@ -50,9 +60,11 @@ html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after 
    content-visibility:auto + contain-intrinsic-size 57px）。克隆列表项
    建遮罩那一刻全按真高排，设完 scrollTop、过几帧后远处行被跳过坍到
    记忆尺寸，锚点上移、建时算好的滚动 delta 过期（实测 5 行），所以
-   克隆列表项也必须从建起就稳定真高；否则锚点映射只对 .msg-row 有效。 */
-#veil-overlay .msg-row { content-visibility: visible; }
-#veil-overlay .list-item { content-visibility: visible; }
+   克隆列表项也必须从建起就稳定真高；否则锚点映射只对 .msg-row 有效。
+   v1.3.11 加固：回落克隆层补齐与真实可见行一致的 contain:layout style paint
+   （不重新引入离屏跳过），保证非 Windows 或回落路径的绘制隔离一致。 */
+#veil-overlay .msg-row { content-visibility: visible; contain: layout style paint; }
+#veil-overlay .list-item { content-visibility: visible; contain: layout style paint; }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
