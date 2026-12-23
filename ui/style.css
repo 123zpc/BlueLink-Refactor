@@ -19,8 +19,11 @@
 }
 /* 主题切换瞬间压住全部过渡（QA 320）：各组件渐变时长不一（.btn 0.12s、
    input.text-input 无渐变），切换时收尾时间不同就是时差；翻色当帧
-   无过渡、下一帧由 JS 摘掉本类恢复过渡，全部落在同一帧。 */
-html.theme-instant *, html.theme-instant *::before, html.theme-instant *::after { transition: none !important; }
+   无过渡、下一帧由 JS 摘掉本类恢复过渡，全部落在同一帧。
+   排除 .th-ray（v1.3.11）：像素快照揭纱在切换首帧即以 instant=true 翻
+   底层真实主题，保留太阳/月亮光线的 0.6s–1.2s 分段过渡不被一并掐断
+   （减弱动效仍由下方 @media (prefers-reduced-motion: reduce) 压住）。 */
+html.theme-instant *:not(.th-ray), html.theme-instant *::before, html.theme-instant *::after { transition: none !important; }
 /* 主题切换斜向揭纱过渡（QA 324）：深色克隆层盖在整窗之上，clip-path
    三角从左上角扫向右下角；层本身 pointer-events:none，动画期间点按
    直达真界面，中途再点可倒放。曾走 View Transitions API：其快照层在

@@ -1034,6 +1034,7 @@ async function veilCaptureDecodedImg() {
   let bytes = null;
   if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
   else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  else if (Array.isArray(raw)) bytes = Uint8Array.from(raw);
   if (!bytes || bytes.byteLength < 24) throw new Error("empty snapshot payload");
   const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
   const img = new Image();
@@ -1083,7 +1084,7 @@ function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
   const from = Veil.q, to = Veil.dir === "cover" ? 1 : 0, t0 = performance.now();
   const step = (now) => {
-    const t = Math.min(1, (now - t0) / VEIL_DUR_MS);
+    const t = Math.max(0, Math.min(1, (now - t0) / VEIL_DUR_MS));
     if (Veil.snapshot) {
       thCentroidSync(); // QA 364：真按钮图标质心补偿，斜边扫过露出时钉在原位
       veilSnapshotClip(from + (to - from) * veilCurve(t));
