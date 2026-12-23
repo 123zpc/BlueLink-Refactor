@@ -58,6 +58,20 @@ windows = { version = "0.61", features = [
 # #[implement] 宏展开直接引用 windows_core，需显式直依赖
 windows-core = "0.61"
 winreg = "0.55"
+# 主题切换像素快照（v1.3.11）：WebView2 CapturePreview 捕获整窗真实像素，
+# 消除非整数缩放下克隆 DOM 交接时小字 ±1 设备像素跳变。wry 0.57 已通过
+# tauri-runtime-wry 引入 webview2-com 0.39.1 与 windows 0.62.2，版本对齐、
+# 不新增 crate 版本。
+webview2-com = "0.39"
+# CapturePreview 要求的 IStream 为 webview2-com-sys 所用的 windows 0.62 类型
+# （与本仓其余模块使用的 windows 0.61 不是同一类型，Param 不匹配）；改名直引
+# 0.62，只开启快照所需的 COM 流与内存特性。
+windows62 = { package = "windows", version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Memory",
+] }
 
 [features]
 default = []

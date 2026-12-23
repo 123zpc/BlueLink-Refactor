@@ -340,7 +340,26 @@ function applyTheme(mode) {
 // 无法实现，故改用克隆层；另 ::view-transition-new(root) 这类选择器
 // 才是合法写法，-root 后缀不存在，写错会被解析器整条丢掉。
 const VEIL_DUR_MS = 1200;
-const Veil = { overlay: null, raf: null, q: 0, dir: null, target: null, pairMap: null, live: null, scrollCache: null, scrollDelta: null, btnPairs: null };
+const Veil = {
+  overlay: null,
+  snapshot: null,
+  snapImg: null,
+  snapUrl: null,
+  snapPending: false,
+  pendingTarget: null,
+  snapQueued: null,
+  snapGen: 0,
+  snapUnsupported: false,
+  raf: null,
+  q: 0,
+  dir: null,
+  target: null,
+  pairMap: null,
+  live: null,
+  scrollCache: null,
+  scrollDelta: null,
+  btnPairs: null,
+};
 // QA 327：揭纱同步只跟“活”的节点——滚过的位置 + 表单值/禁用态。
 // 旧版每帧全量同步 28666 对（scrollTop 读写触发布局），单帧最差 180ms，
 // 是切换掉帧的主因；且建遮罩时按 scrollHeight 筛可滚动元素会逐个强制
@@ -974,17 +993,108 @@ function veilSetClip(q) {
   Veil.q = q;
   if (Veil.overlay) Veil.overlay.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
 }
+// 像素快照揭纱裁剪（v1.3.11）：快照承载旧主题 1:1 真实帧缓冲，底层真实 DOM 已翻
+// 到新主题；裁剪把旧主题快照从满屏收缩到 0，视觉与原 1.2s 对角扫掠严格一致：
+// - cover（浅→深，q: 0→1）：保留右下补集凸多边形，新深色从左上扫向右下；
+// - uncover（深→浅，q: 1→0）：保留左上凸多边形，旧深色从右下收向左上。
+// 所有顶点严格落在 [0%, 100%] 且严格凸、无自交；两侧在任意 q 处严丝合缝互补。
+function veilSnapshotClip(q) {
+  Veil.q = q;
+  const layer = Veil.snapshot;
+  if (!layer) return;
+  const p = Math.max(0, Math.min(200, 200 * q));
+  if (Veil.dir === "cover") {
+    if (p <= 0) {
+      layer.style.clipPath = "none";
+    } else if (p <= 100) {
+      layer.style.clipPath = `polygon(${p}% 0%, 100% 0%, 100% 100%, 0% 100%, 0% ${p}%)`;
+    } else {
+      const r = p - 100;
+      layer.style.clipPath = `polygon(100% ${r}%, 100% 100%, ${r}% 100%)`;
+    }
+  } else {
+    if (p >= 200) {
+      layer.style.clipPath = "none";
+    } else if (p <= 100) {
+      layer.style.clipPath = `polygon(0% 0%, ${p}% 0%, 0% ${p}%)`;
+    } else {
+      const r = p - 100;
+      layer.style.clipPath = `polygon(0% 0%, 100% 0%, 100% ${r}%, ${r}% 100%, 0% 100%)`;
+    }
+  }
+}
+function veilCleanupSnapshot() {
+  if (Veil.snapshot) { Veil.snapshot.remove(); Veil.snapshot = null; }
+  Veil.snapImg = null;
+  if (Veil.snapUrl) { URL.revokeObjectURL(Veil.snapUrl); Veil.snapUrl = null; }
+}
+// 异步捕获整窗 PNG 并完成解码，确保挂载快照前位图已 100% 就绪（零闪烁）。
+async function veilCaptureDecodedImg() {
+  const raw = await invoke("capture_window_snapshot");
+  let bytes = null;
+  if (raw instanceof ArrayBuffer) bytes = new Uint8Array(raw);
+  else if (ArrayBuffer.isView(raw)) bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+  if (!bytes || bytes.byteLength < 24) throw new Error("empty snapshot payload");
+  const url = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+  const img = new Image();
+  img.alt = "";
+  img.src = url;
+  try {
+    await img.decode();
+  } catch (e) {
+    URL.revokeObjectURL(url);
+    throw e;
+  }
+  if (!(img.naturalWidth > 0 && img.naturalHeight > 0)) {
+    URL.revokeObjectURL(url);
+    throw new Error("decoded snapshot has zero dimensions");
+  }
+  const dpr = window.devicePixelRatio || 1;
+  img.style.width = (img.naturalWidth / dpr) + "px";
+  img.style.height = (img.naturalHeight / dpr) + "px";
+  return { img, url, bytes: bytes.byteLength, w: img.naturalWidth, h: img.naturalHeight };
+}
+function veilMountSnapshot(cap) {
+  const layer = document.createElement("div");
+  layer.id = "veil-snapshot";
+  layer.appendChild(cap.img);
+  document.body.appendChild(layer);
+  Veil.snapshot = layer;
+  Veil.snapImg = cap.img;
+  Veil.snapUrl = cap.url;
+  return layer;
+}
+function veilSwapSnapshot(cap) {
+  if (!Veil.snapshot) return veilMountSnapshot(cap);
+  const oldImg = Veil.snapImg;
+  const oldUrl = Veil.snapUrl;
+  Veil.snapshot.appendChild(cap.img);
+  if (oldImg && oldImg.parentNode === Veil.snapshot) oldImg.remove();
+  if (oldUrl) URL.revokeObjectURL(oldUrl);
+  Veil.snapImg = cap.img;
+  Veil.snapUrl = cap.url;
+  return Veil.snapshot;
+}
+function veilSyncThemeAttr(mode) {
+  if (mode === "system") document.documentElement.removeAttribute("data-theme");
+  else if (mode === "light" || mode === "dark") document.documentElement.setAttribute("data-theme", mode);
+}
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
   const from = Veil.q, to = Veil.dir === "cover" ? 1 : 0, t0 = performance.now();
   const step = (now) => {
     const t = Math.min(1, (now - t0) / VEIL_DUR_MS);
-    // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
-    // 只抄活集（QA 327），没动过的节点不碰。
-    if (Veil.overlay && Veil.live) veilSyncLive();
-    syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
-    thCentroidSync(); // QA 364：图标质心逐帧补偿，钉在点击时的位置
-    veilSetClip(from + (to - from) * veilCurve(t));
+    if (Veil.snapshot) {
+      thCentroidSync(); // QA 364：真按钮图标质心补偿，斜边扫过露出时钉在原位
+      veilSnapshotClip(from + (to - from) * veilCurve(t));
+    } else {
+      // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
+      // 只抄活集（QA 327），没动过的节点不碰。
+      if (Veil.overlay && Veil.live) veilSyncLive();
+      syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
+      thCentroidSync(); // QA 364：图标质心逐帧补偿，钉在点击时的位置
+      veilSetClip(from + (to - from) * veilCurve(t));
+    }
     if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
     veilFinish();
@@ -992,6 +1102,16 @@ function veilAnimate() {
   Veil.raf = requestAnimationFrame(step);
 }
 function veilFinish() {
+  if (Veil.snapshot) {
+    // 快照版收尾：底层真实已在扫掠开始时翻好新主题，此刻快照面积已裁至归零，
+    // 卸载零交接跳变；若中途点过 system↔显式同色切换，此处对齐 data-theme 属性。
+    if (Veil.target) veilSyncThemeAttr(Veil.target);
+    veilCleanupSnapshot();
+    if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
+    qa366log(`#${__qa366Seq} finish dir=${Veil.dir} snapshot unmount t=${performance.now().toFixed(1)}`);
+    Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
+    return;
+  }
   // 盖上：纱盖满后真界面再翻深色（盖住的瞬间翻，看不见跳变），翻色当帧
   // 压住过渡、两帧后恢复；揭开：真界面早已在动画开始时翻浅色。
   // 揭开收尾目标若是“跟随系统”，把 data-theme 摘掉跟系统走（翻色时挂的
@@ -1008,9 +1128,184 @@ function veilFinish() {
   Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null; Veil.scrollDelta = null; Veil.btnPairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   qa366log(`#${__qa366Seq} finish dir=${Veil.dir} unmount t=${performance.now().toFixed(1)}`);
-  Veil.dir = null; Veil.target = null;
+  Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
+}
+// 窗口尺寸在快照扫掠期间变化时立即收尾，避免旧尺寸位图与新视口错位。
+window.addEventListener("resize", () => {
+  if (!Veil.snapshot) return;
+  if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
+  Veil.snapGen++;
+  Veil.snapPending = false;
+  Veil.pendingTarget = null;
+  Veil.snapQueued = null;
+  veilFinish();
+});
+// 像素快照主路径（Windows）：捕获旧主题真实像素 → decode → 盖快照并翻真 DOM → 1.2s 对角扫掠。
+// 任何捕获/解码失败（或非 Windows）自动回落 requestThemeClone，永不阻断切换。
+async function veilSnapshotStart(mode) {
+  Veil.snapPending = true;
+  Veil.pendingTarget = mode;
+  const gen = ++Veil.snapGen;
+  const tCap0 = performance.now();
+  let cap;
+  try {
+    cap = await veilCaptureDecodedImg();
+  } catch (e) {
+    if (gen !== Veil.snapGen) return;
+    Veil.snapPending = false;
+    Veil.pendingTarget = null;
+    const fallbackMode = Veil.snapQueued || mode;
+    Veil.snapQueued = null;
+    const msg = String((e && e.message) || e);
+    if (msg.includes("only supported on Windows")) Veil.snapUnsupported = true;
+    qa366log(`snapshot fallback=clone err=${msg} t=${performance.now().toFixed(1)}`);
+    requestThemeClone(fallbackMode);
+    return;
+  }
+  if (gen !== Veil.snapGen) { URL.revokeObjectURL(cap.url); return; }
+  const capMs = performance.now() - tCap0;
+  Veil.snapPending = false;
+  Veil.pendingTarget = null;
+  const effectiveMode = Veil.snapQueued || mode;
+  Veil.snapQueued = null;
+  const target = effTheme(effectiveMode);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (target === domTheme() || reduced) {
+    URL.revokeObjectURL(cap.url);
+    thCentroidBegin();
+    paintThemeSeg(effectiveMode);
+    paintThemeBtn(effectiveMode);
+    applyTheme(effectiveMode);
+    localStorage.setItem("bl-theme", effectiveMode);
+    return;
+  }
+  thCentroidBegin();
+  __qa366Seq++;
+  __qa366LastTy.clear();
+  qa366log(`#${__qa366Seq} click from=${domTheme()} to=${target} dir=${target === "dark" ? "cover" : "uncover"} dpr=${window.devicePixelRatio} snapshot capMs=${capMs.toFixed(1)} px=${cap.w}x${cap.h} bytes=${cap.bytes} t=${performance.now().toFixed(1)}`);
+  paintThemeSeg(effectiveMode);
+  paintThemeBtn(effectiveMode);
+  Veil.target = effectiveMode;
+  Veil.dir = target === "dark" ? "cover" : "uncover";
+  veilMountSnapshot(cap);
+  veilSnapshotClip(Veil.dir === "cover" ? 0 : 1);
+  setThemeMode(effectiveMode, true);
+  veilAnimate();
+}
+// 快照扫掠进行中再点：同端只更新目标偏好；反向则保住当前半扫画面原位截一次当前合成帧，
+// 解码完成后在同一帧原子替换位图、切互补裁剪多边形并翻回底层真实主题，无缝倒放、零闪烁。
+async function veilSnapshotRetarget(mode) {
+  const target = effTheme(mode);
+  if (Veil.target && target === effTheme(Veil.target)) {
+    Veil.target = mode;
+    paintThemeSeg(mode);
+    paintThemeBtn(mode);
+    qa366log(`#${__qa366Seq} retarget-same snapshot t=${performance.now().toFixed(1)}`);
+    return;
+  }
+  // 刚起步尚未离开起点边时反向，直接瞬回原主题、省去 1.2s 原地空转。
+  if ((Veil.dir === "cover" && Veil.q <= 0.001) || (Veil.dir === "uncover" && Veil.q >= 0.999)) {
+    if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
+    thCentroidBegin();
+    paintThemeSeg(mode);
+    paintThemeBtn(mode);
+    setThemeMode(mode, true);
+    veilCleanupSnapshot();
+    localStorage.setItem("bl-theme", mode);
+    Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
+    return;
+  }
+  if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
+  Veil.snapPending = true;
+  Veil.pendingTarget = mode;
+  const gen = ++Veil.snapGen;
+  let cap;
+  try {
+    cap = await veilCaptureDecodedImg();
+  } catch (e) {
+    if (gen !== Veil.snapGen) return;
+    Veil.snapPending = false;
+    Veil.pendingTarget = null;
+    const fallbackMode = Veil.snapQueued || mode;
+    Veil.snapQueued = null;
+    qa366log(`snapshot retarget-err=${String((e && e.message) || e)} t=${performance.now().toFixed(1)}`);
+    veilCleanupSnapshot();
+    Veil.dir = null; Veil.target = null;
+    thCentroidBegin();
+    paintThemeSeg(fallbackMode);
+    paintThemeBtn(fallbackMode);
+    applyTheme(fallbackMode);
+    localStorage.setItem("bl-theme", fallbackMode);
+    return;
+  }
+  if (gen !== Veil.snapGen) { URL.revokeObjectURL(cap.url); return; }
+  Veil.snapPending = false;
+  Veil.pendingTarget = null;
+  const effectiveMode = Veil.snapQueued || mode;
+  Veil.snapQueued = null;
+  if (!Veil.snapshot) {
+    URL.revokeObjectURL(cap.url);
+    requestTheme(effectiveMode);
+    return;
+  }
+  const effTarget = effTheme(effectiveMode);
+  if (Veil.target && effTarget === effTheme(Veil.target)) {
+    URL.revokeObjectURL(cap.url);
+    Veil.target = effectiveMode;
+    paintThemeSeg(effectiveMode);
+    paintThemeBtn(effectiveMode);
+    veilAnimate();
+    return;
+  }
+  thCentroidBegin();
+  paintThemeSeg(effectiveMode);
+  paintThemeBtn(effectiveMode);
+  veilSwapSnapshot(cap);
+  Veil.target = effectiveMode;
+  Veil.dir = effTarget === "dark" ? "cover" : "uncover";
+  veilSnapshotClip(Veil.q);
+  setThemeMode(effectiveMode, true);
+  qa366log(`#${__qa366Seq} retarget-reverse snapshot dir=${Veil.dir} q=${Veil.q.toFixed(3)} t=${performance.now().toFixed(1)}`);
+  veilAnimate();
+}
+function veilSnapshotGuard(promise, mode) {
+  promise.catch((e) => {
+    Veil.snapPending = false;
+    Veil.pendingTarget = null;
+    Veil.snapQueued = null;
+    if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
+    veilCleanupSnapshot();
+    Veil.dir = null; Veil.target = null;
+    qa366log(`snapshot unexpected-err=${String((e && e.message) || e)} fallback=clone t=${performance.now().toFixed(1)}`);
+    requestThemeClone(mode);
+  });
 }
 function requestTheme(mode) {
+  if (Veil.snapPending) {
+    Veil.snapQueued = mode;
+    return;
+  }
+  if (Veil.snapshot) {
+    veilSnapshotGuard(veilSnapshotRetarget(mode), mode);
+    return;
+  }
+  if (Veil.overlay || Veil.raf || Veil.snapUnsupported) {
+    requestThemeClone(mode);
+    return;
+  }
+  const target = effTheme(mode);
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (target === domTheme() || reduced) {
+    thCentroidBegin();
+    paintThemeSeg(mode);
+    paintThemeBtn(mode);
+    applyTheme(mode);
+    localStorage.setItem("bl-theme", mode);
+    return;
+  }
+  veilSnapshotGuard(veilSnapshotStart(mode), mode);
+}
+function requestThemeClone(mode) {
   // QA 364：切换开始时钉住图标视觉质心；中途点回同一端（提前返回）不重钉。
   if (!(Veil.raf && Veil.target && effTheme(mode) === effTheme(Veil.target))) thCentroidBegin();
   // QA 366 诊断：每轮切换递增序号、清空 ty 记录；点击行记方向/DPR/相对时间。
@@ -1767,7 +2062,8 @@ async function initTitlebar() {
   // 点按断不了）；揭纱时 DOM 已先翻，两边不对称。进行中取 Veil.target
   // 的有效主题为准，停稳后仍按 domTheme()。
   $("tb-theme").addEventListener("click", () => {
-    const cur = Veil.raf && Veil.target ? effTheme(Veil.target) : domTheme();
+    const activeTarget = Veil.snapQueued || Veil.pendingTarget || (Veil.raf ? Veil.target : null);
+    const cur = activeTarget ? effTheme(activeTarget) : domTheme();
     requestTheme(cur === "dark" ? "light" : "dark");
   });
   $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); } });
