@@ -1352,7 +1352,7 @@ function resnapIfFollowing() {
   // QA 325：定位期间不重贴底——locateMessage 先调 switchView，switchView 调
   // 本函数会把滚动条三拍贴到旧内容的底部（“先滚一点”），再与定位的跳跃打架；
   // 定位自己管滚动位置。
-  if (state.locateInProgress) return;
+  if (state.locateInProgress || isWindowMinimizedOrHidden()) return;
   for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
     if (!c || c.offsetParent === null || !state.follow[key]) continue;
     // QA 333：跟随开着但尾部被裁时，挂载底不是真底——跳到真最新
@@ -1362,22 +1362,35 @@ function resnapIfFollowing() {
     // 视口上方图片迟定型会让内容略移，但绝不抢到底部）。
     if (!wasAtBottom(key)) {
       const a = state.scrollAnchor[key];
-      if (a) c.scrollTop = a.top;
+      if (a && Math.abs(c.scrollTop - a.top) > 1) c.scrollTop = a.top;
       continue;
     }
-    // QA 346：三拍里的 rAF/180ms 延时拍只认 follow，不认定位旗——
-    // 定位开始前已排上的延时拍会在定位中途触发，把视图抢回最新。
-    // 延时拍也要认定位旗，定位期间一律不贴底。
-    const snap = () => { if (state.follow[key] && !state.locateInProgress) c.scrollTop = c.scrollHeight; };
+    // QA 346 / v1.4.4：延时拍认定位旗与最小化态，且已在底部（误差 ≤1px）时不重复写 scrollTop。
+    const snap = () => {
+      if (state.follow[key] && !state.locateInProgress && !isWindowMinimizedOrHidden()) {
+        const maxTop = Math.max(0, c.scrollHeight - c.clientHeight);
+        if (Math.abs(maxTop - c.scrollTop) > 1) c.scrollTop = maxTop;
+      }
+    };
     snap();
     requestAnimationFrame(snap);
     setTimeout(snap, 180);
   }
 }
+// v1.4.4：任务栏点击恢复时 focus / visibilitychange / window-restored 三路事件会先后到达，
+// 合并为单次延时贴底（从最小化隐藏态恢复时避开 200ms DWM 缩放动画，把 3×3=9 次强制布局压到 1 次）。
+let _wakeResnapTimer = 0;
+function scheduleWindowWakeResnap(delayMs = 16) {
+  if (_wakeResnapTimer) return;
+  _wakeResnapTimer = setTimeout(() => {
+    _wakeResnapTimer = 0;
+    if (!isWindowMinimizedOrHidden()) resnapIfFollowing();
+  }, delayMs);
+}
 if (!window.__VIEWER_REQ__) {
-  window.addEventListener("focus", () => resnapIfFollowing());
-  listen("window-restored", () => resnapIfFollowing()).catch(() => {});
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) resnapIfFollowing(); });
+  window.addEventListener("focus", () => scheduleWindowWakeResnap(pageWasHidden ? 220 : 16));
+  listen("window-restored", () => scheduleWindowWakeResnap(16)).catch(() => {});
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleWindowWakeResnap(220); });
 }
 for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
   if (!c) continue;
@@ -2038,20 +2051,26 @@ document.addEventListener("visibilitychange", () => {
 // 摘的时机必须是下次窗口内 pointermove，不能是 visibilitychange 回可见——
 // 那时 :hover 仍匹配，红会立刻回来。
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) document.documentElement.classList.add("no-hover");
+  if (document.hidden) setTitlebarNoHover(true);
 });
 document.addEventListener("pointermove", () => {
-  // QA 367：仅页面可见时摘 no-hover——隐藏期间的指针事件（若有）不应
-  // 提前摘掉，否则恢复首帧红底又回来；visibilitychange 仍作兜底。
-  if (!document.hidden) document.documentElement.classList.remove("no-hover");
+  // QA 367 / v1.4.4：仅在 _tbNoHoverActive 为真且页面可见时摘 #titlebar.no-hover——
+  // 常态 120Hz 指针移动靠布尔标记 O(1) 短路，零 DOM 访问、零根 <html> 全树样式重算。
+  if (_tbNoHoverActive && !document.hidden) setTitlebarNoHover(false);
 });
 const FOCUS_BLOCKER_SEL = "#modal:not(.hidden), #clear-modal:not(.hidden), #update-modal:not(.hidden), #viewer:not(.hidden), #file-menu:not(.hidden), #viewer-fmt-menu:not(.hidden), #ai-source-menu:not(.hidden), #clip-mode-menu:not(.hidden), #clip-count-menu:not(.hidden), #clip-auto-max-menu:not(.hidden), #clip-manual-max-menu:not(.hidden), #slice-mode-menu:not(.hidden)";
+let _deferredRestoreFocusTimer = 0;
 function restoreComposerFocus(source, force) {
+  if (_deferredRestoreFocusTimer) {
+    clearTimeout(_deferredRestoreFocusTimer);
+    _deferredRestoreFocusTimer = 0;
+  }
   const note = (msg) => {
     // 还焦点流水归开发者模式（用户口径：普通日志只留重要的）；
     // 真失败由 verifyComposerFocus 的「仍未恢复」essential 行定案。
     if (source === "backend") invoke("log_frontend_verbose", { msg }).catch(() => {});
   };
+  if (isWindowMinimizedOrHidden()) return;
   if (document.querySelector(FOCUS_BLOCKER_SEL)) {
     note("窗口恢复还焦点：有对话框/菜单/查看器打开，跳过");
     return;
@@ -2136,7 +2155,20 @@ function verifyComposerFocus(el) {
   setTimeout(() => check(true), 400);
 }
 if (!window.__VIEWER_REQ__) {
-  window.addEventListener("focus", () => restoreComposerFocus("page", false));
+  window.addEventListener("focus", () => {
+    // v1.4.4：从最小化/托盘隐藏态恢复时（pageWasHidden），t=0 正在起播约 200ms 的
+    // Windows DWM 任务栏缩放动画；延后 220ms 再做 blur/focus 还焦点（与后端 220ms
+    // window-restored 自然合并只跑一次），避免动画途中绘制焦点阴影环与跨进程 IPC 造成卡顿。
+    if (pageWasHidden) {
+      if (_deferredRestoreFocusTimer) clearTimeout(_deferredRestoreFocusTimer);
+      _deferredRestoreFocusTimer = setTimeout(() => {
+        _deferredRestoreFocusTimer = 0;
+        restoreComposerFocus("page", false);
+      }, 220);
+      return;
+    }
+    restoreComposerFocus("page", false);
+  });
   listen("window-restored", () => restoreComposerFocus("backend", true)).catch(() => {});
 }
 $("btn-ai-stop").addEventListener("click", () => invoke("ai_stop"));
@@ -2236,7 +2268,7 @@ function showToastAction(text, label, fn) {
     t.appendChild(b);
   });
 }
-window.addEventListener("resize", () => { if (toastVisible()) positionToast(); });
+window.addEventListener("resize", () => { if (!isWindowMinimizedOrHidden() && toastVisible()) positionToast(); });
 
 /** AI 未配置拦截（v2.5.1）：点任一 AI 入口先判定，不许静默、不许发出去再失败。
  * - 默认来源 = 对方设备：走对方配置，本机未配置不拦；

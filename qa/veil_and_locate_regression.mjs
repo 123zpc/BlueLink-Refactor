@@ -597,6 +597,7 @@ function createLocateEndToEndHarness() {
       },
       addEventListener() {},
       removeEventListener() {},
+      animate(frames, opts) { animateCalls.push({ id: this.id, frames, opts }); },
       getBoundingClientRect() {
         if (this.id === "messages" || this.id === "ai-messages") {
           return { top: 0, bottom: this.clientHeight, height: this.clientHeight };
@@ -619,6 +620,7 @@ function createLocateEndToEndHarness() {
     return node;
   }
 
+  const animateCalls = [];
   const domById = new Map([
     ["messages", makeDomNode("div", "messages")],
     ["ai-messages", makeDomNode("div", "ai-messages")],
@@ -643,6 +645,7 @@ function createLocateEndToEndHarness() {
   }));
 
   const state = {
+    view: "chat",
     peerConvId: "peer-conv-A",
     peerConvTitle: "Device A",
     aiConvId: "ai-main",
@@ -678,7 +681,7 @@ function createLocateEndToEndHarness() {
     },
     $: (id) => domById.get(id) || null,
     fmtDay: (ts) => new Date(ts).toISOString().slice(0, 10),
-    switchView() {},
+    switchView(v) { state.view = v; },
     loadAiConversations() {},
     closeDrawer() {},
     refreshRibbon() {},
@@ -748,15 +751,16 @@ function createLocateEndToEndHarness() {
   const d1 = coreSrc.indexOf('window.addEventListener("resize", () => layoutDateRail());');
   assert(d0 > 0 && d1 > d0, "failed to slice date rail block from ui/app-core.js");
 
-  const code = coreSrc.slice(s0, s1) + "\n" + coreSrc.slice(d0, d1) + "\nglobalThis.__locateMessage = locateMessage;\n";
+  const code = coreSrc.slice(s0, s1) + "\n" + coreSrc.slice(d0, d1) + "\nglobalThis.__locateMessage = locateMessage; globalThis.__locateCenterGoal = locateCenterGoal;\n";
   const ctx = vm.createContext(sandbox);
   vm.runInContext(code, ctx);
 
-  async function drainRafs(targetPromise, maxRounds = 200) {
+  async function drainRafs(targetPromise, maxRounds = 200, onFrame = null) {
     let settled = false;
     if (targetPromise) targetPromise.finally(() => { settled = true; });
     for (let r = 0; r < maxRounds && !settled; r++) {
       for (let m = 0; m < 24; m++) await Promise.resolve();
+      if (onFrame) onFrame("before-raf");
       if (settled) break;
       if (!rafQueue.length) {
         await new Promise((res) => setImmediate(res));
@@ -765,12 +769,13 @@ function createLocateEndToEndHarness() {
       nowMs += 16;
       const batch = rafQueue.splice(0, rafQueue.length);
       for (const fn of batch) fn(nowMs);
+      if (onFrame) onFrame("after-raf");
     }
     for (let m = 0; m < 24; m++) await Promise.resolve();
   }
 
   return {
-    ctx, state, domById, calls, paintedChips, drainRafs,
+    ctx, state, domById, calls, paintedChips, animateCalls, convBMsgs, makeDomNode, sandbox, drainRafs,
     get syncPeerHeadCount() { return syncPeerHeadCount; },
     get loadConversationsCount() { return loadConversationsCount; },
     get refreshPinBarConv() { return refreshPinBarConv; },
@@ -804,7 +809,9 @@ function createLocateEndToEndHarness() {
   assert.equal(h.state.chatHasMore, true, "O2: has_more must reflect messages before window");
   assert.equal(h.state.chatHasNewer, true, "O2: has_newer must reflect messages after window");
   assert.equal(h.domById.get("date-rail").children.length, 5, "O2: date rail must render all 5 historical days");
-  assert(h.domById.get("messages").querySelector('[data-mid="b-msg-350"]'), "O2: target b-msg-350 must be mounted");
+  const landedEl = h.domById.get("messages").querySelector('[data-mid="b-msg-350"]');
+  assert(landedEl, "O2: target b-msg-350 must be mounted");
+  assert(landedEl.classList.contains("flash"), "O2: target must flash after portal glide lands");
 
   // O5 assertions: ZERO get_message_category / list_messages_by_category IPCs, target chip painted synchronously
   assert.equal(h.calls.filter((c) => c.cmd === "get_message_category").length, 0, "O5: 0 get_message_category IPCs");
@@ -825,6 +832,120 @@ function createLocateEndToEndHarness() {
   assert(indexHtml.includes('<script src="boot-theme.js"></script>'), "O7: index.html must load boot-theme.js");
   assert(indexHtml.includes('html[data-theme="dark"] #splash'), "O7: index.html must style dark #splash");
   console.log("PASS 3D: O7 boot-theme.js dark pre-sync & dark #splash CSS verified");
+}
+
+// Test 3E: v1.4.4 Cold-locate Portal Glide (0 blank-screen frames, directional glide UP to older history, post-landing flash)
+{
+  const h = createLocateEndToEndHarness();
+  const messagesEl = h.domById.get("messages");
+  // Simulate currently viewing recent messages (#3990..#4000) in peer-conv-B
+  h.state.peerConvId = "peer-conv-B";
+  h.state.peerConvTitle = "ThinkPad B";
+  h.state.view = "chat";
+  h.state.renderedChat.clear();
+  for (let i = 3989; i < 4000; i++) {
+    h.sandbox.appendMessage(messagesEl, h.convBMsgs[i], h.state.renderedChat);
+  }
+  messagesEl.scrollTop = Math.max(0, messagesEl.scrollHeight - messagesEl.clientHeight);
+  assert.equal(messagesEl.children.length, 11);
+
+  let sawEmptyDom = false;
+  let sawFlashBeforeLanding = false;
+  const glideTops = [];
+  let targetMounted = false;
+
+  const p = h.ctx.__locateMessage("peer-conv-B", "b-msg-350", "#10B981");
+  await h.drainRafs(p, 200, () => {
+    if (messagesEl.children.length === 0) sawEmptyDom = true;
+    const t = messagesEl.querySelector('[data-mid="b-msg-350"]');
+    if (t) {
+      targetMounted = true;
+      glideTops.push(messagesEl.scrollTop);
+      const goal = h.ctx.__locateCenterGoal(messagesEl, t);
+      if (Math.abs(messagesEl.scrollTop - goal) > 2 && t.classList.contains("flash")) {
+        sawFlashBeforeLanding = true;
+      }
+    }
+  });
+  await p;
+
+  assert.equal(sawEmptyDom, false, "v1.4.4: cold locate must NEVER leave #messages empty across staging rAFs");
+  assert.equal(targetMounted, true, "v1.4.4: target row must mount cleanly");
+  assert.equal(h.animateCalls.length, 1, "v1.4.4: must play 1 compositor portal fade animation");
+  assert.equal(h.animateCalls[0].frames[0].opacity, 0.24);
+  assert.equal(h.animateCalls[0].frames[1].opacity, 1);
+
+  const targetEl = messagesEl.querySelector('[data-mid="b-msg-350"]');
+  const finalGoal = h.ctx.__locateCenterGoal(messagesEl, targetEl);
+  assert(glideTops[0] > finalGoal + 200, `v1.4.4: jumping to older history must glide UP from below goal (start=${glideTops[0]}, goal=${finalGoal})`);
+  for (let i = 1; i < glideTops.length; i++) {
+    assert(glideTops[i] <= glideTops[i - 1] + 0.5, `v1.4.4: portal glide UP must be strictly monotonic (${glideTops[i - 1]} -> ${glideTops[i]})`);
+  }
+  assert(Math.abs(messagesEl.scrollTop - finalGoal) <= 1, "v1.4.4: portal glide must land dead-center");
+  assert.equal(sawFlashBeforeLanding, false, "v1.4.4: flash ring must wait until glide finishes");
+  assert(targetEl.classList.contains("flash"), "v1.4.4: flash ring must trigger upon landing");
+  console.log(`PASS 3E: v1.4.4 Cold-locate Portal Glide (0 empty frames, ${glideTops[0]}px -> ${finalGoal}px smooth upward glide)`);
+}
+
+// Test 3F: v1.4.4 Windows Taskbar Minimize/Restore Anti-Jank Guards
+{
+  const styleCss = fs.readFileSync("ui/style.css", "utf8");
+  const mainRs = fs.readFileSync("app/src/main.rs", "utf8");
+  const chatSrc = fs.readFileSync("ui/app-chat.js", "utf8");
+
+  // 1) Scoped #titlebar.no-hover avoids root <html> full-document style invalidation
+  assert(styleCss.includes("#titlebar.no-hover .tb-btn:hover"), "v1.4.4: style.css must support #titlebar.no-hover");
+  const docClasses = new Set();
+  const tbClasses = new Set();
+  let hidden = false;
+  let winW = 900, winH = 600;
+  const g0 = coreSrc.indexOf("function isWindowMinimizedOrHidden()");
+  const g1 = coreSrc.indexOf('wireAutoGrow("input");');
+  assert(g0 > 0 && g1 > g0, "failed to slice minimize/no-hover helpers from ui/app-core.js");
+  const guardCtx = vm.createContext({
+    document: {
+      get hidden() { return hidden; },
+      documentElement: {
+        classList: {
+          add: (c) => docClasses.add(c),
+          remove: (c) => docClasses.delete(c),
+          contains: (c) => docClasses.has(c),
+        },
+      },
+    },
+    window: {
+      get innerWidth() { return winW; },
+      get innerHeight() { return winH; },
+    },
+    $: (id) => (id === "titlebar" ? {
+      classList: {
+        add: (c) => tbClasses.add(c),
+        remove: (c) => tbClasses.delete(c),
+        contains: (c) => tbClasses.has(c),
+      },
+    } : null),
+  });
+  vm.runInContext(
+    coreSrc.slice(g0, g1) + "\nglobalThis.__minCheck = isWindowMinimizedOrHidden; globalThis.__setNoHover = setTitlebarNoHover;\n",
+    guardCtx,
+  );
+  assert.equal(guardCtx.__minCheck(), false);
+  winW = 0; winH = 0; // WM_SIZE(SIZE_MINIMIZED, 0, 0)
+  assert.equal(guardCtx.__minCheck(), true, "v1.4.4: 0x0 minimized size must be detected");
+  winW = 900; winH = 600; hidden = true;
+  assert.equal(guardCtx.__minCheck(), true, "v1.4.4: document.hidden must be detected");
+  guardCtx.__setNoHover(true);
+  assert(tbClasses.has("no-hover"), "v1.4.4: #titlebar must receive .no-hover");
+  assert(!docClasses.has("no-hover"), "v1.4.4: root <html> must NOT receive .no-hover");
+  hidden = false;
+  guardCtx.__setNoHover(false);
+  assert(!tbClasses.has("no-hover"), "v1.4.4: #titlebar .no-hover must clear cleanly");
+
+  // 2) Backend defers focus sync 220ms past Windows 200ms DWM taskbar restore animation (no 150ms OS thread SetForegroundWindow)
+  assert(mainRs.includes("Duration::from_millis(220)"), "v1.4.4: main.rs must defer restore focus 220ms post-DWM animation");
+  assert(!mainRs.includes("Duration::from_millis(150)"), "v1.4.4: main.rs must not interrupt DWM animation at 150ms");
+  assert(chatSrc.includes("scheduleWindowWakeResnap"), "v1.4.4: app-chat.js must coalesce wake resnap events");
+  console.log("PASS 3F: v1.4.4 Taskbar minimize/restore anti-jank guards (0x0 guard, scoped #titlebar.no-hover, 220ms post-DWM focus)");
 }
 
 console.log("\nALL VEIL & LOCATE REGRESSION TESTS PASSED!");

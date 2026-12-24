@@ -2081,20 +2081,20 @@ async function initTitlebar() {
   };
   $("tb-max").addEventListener("click", toggleMax);
   $("tb-close").addEventListener("click", async () => {
-    // QA 367：点 X 时鼠标正悬在按钮上、:hover 红底已提交；后端 hide() 同步
+    // QA 367 / v1.4.4：点 X 时鼠标正悬在按钮上、:hover 红底已提交；后端 hide() 同步
     // 执行，WebView2 保留隐藏前最后一帧（红底帧），托盘重开首帧仍是红底。
-    // 先挂 no-hover + 失焦按钮，等 2 个 rAF 让干净帧提交后再 close()。
+    // 先在 #titlebar 挂 no-hover + 失焦按钮，等 2 个 rAF 让干净帧提交后再 close()。
     const btn = $("tb-close");
-    document.documentElement.classList.add("no-hover");
+    setTitlebarNoHover(true);
     if (btn) btn.blur();
     try {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const w = tbWindow();
-      if (!w) { document.documentElement.classList.remove("no-hover"); return; }
+      if (!w) { setTitlebarNoHover(false); return; }
       await w.close();
     } catch (e) {
       // 关闭失败回滚：摘掉 no-hover，hover 恢复正常。
-      document.documentElement.classList.remove("no-hover");
+      setTitlebarNoHover(false);
       showToast(I18N.t("window.failedToCloseTheWindow") + winErrText(e));
     }
   });
@@ -3345,10 +3345,12 @@ $("viewer-scroll").addEventListener("scroll", () => {
 // v1.4.2：窗口缩放/最大化/首帧排版落定后立即补渲可视区，消除下半窗空白或弹出首帧白屏。
 if (typeof ResizeObserver !== "undefined") {
   const _tvScrollEl = $("viewer-scroll");
-  if (_tvScrollEl) new ResizeObserver(() => tvScheduleViewportRender()).observe(_tvScrollEl);
+  if (_tvScrollEl) new ResizeObserver(() => {
+    if (!isWindowMinimizedOrHidden()) tvScheduleViewportRender();
+  }).observe(_tvScrollEl);
 }
 window.addEventListener("resize", () => {
-  if (viewerMode === "text" && TV.lines.length) tvScheduleViewportRender();
+  if (!isWindowMinimizedOrHidden() && viewerMode === "text" && TV.lines.length) tvScheduleViewportRender();
 });
 /** 大文件：只给可视区（上下各扩一屏）补高亮，其余滚动到了再算。 */
 function tvEnsureHlVisible() {

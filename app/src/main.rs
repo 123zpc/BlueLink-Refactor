@@ -4272,34 +4272,31 @@ fn main() {
                                 if flag.swap(false, Ordering::SeqCst)
                                     || WINDOW_WAS_HIDDEN.swap(false, Ordering::SeqCst) =>
                             {
-                                // 还焦点流水归开发者模式（用户口径：普通
-                                // 日志只留重要的）；还焦点失败由前端的
-                                // 「仍未恢复」essential 行兜底定案。
-                                bluelink_services::log_verbose(
-                                    "app",
-                                    "窗口恢复：从最小化/托盘恢复并获得焦点，已通知前端还焦点（window-restored）",
-                                );
-                                let _ = win2.emit("window-restored", ());
-                                // v1.0.7 三重保险（前两轮都没根治的焦点
-                                // 问题）：恢复后打不了字的缺口在
-                                // Windows→WebView2 控件这一层——窗口
-                                // set_focus 只聚焦顶层窗口，键盘焦点未必
-                                // 进页面控件。这里立即补一次 WebView 级
-                                // 聚焦（控制器焦点移动），再隔 150ms 补
-                                // 第二击（窗口+WebView 双打），与前端的
-                                // DOM 重聚焦错峰配合。
-                                {
-                                    let wv: &tauri::Webview<tauri::Wry> = win2.as_ref();
-                                    let _ = wv.set_focus();
-                                }
+                                // v1.4.4：消除任务栏点击恢复时的 DWM 缩放动画中途卡顿——
+                                // Windows 从任务栏恢复无边框窗口（保留 WS_CAPTION|WS_MINIMIZEBOX）
+                                // 会播放约 200ms 的 DWM 缩放动画，且 wry 在 WM_SETFOCUS(t=0) 已做过
+                                // 一次 MoveFocus。旧实现在 t=0 同步二次 set_focus + emit IPC，又起
+                                // OS 线程在 t=150ms（正卡在 DWM 动画半途）调 SetForegroundWindow +
+                                // 三次 set_focus，与前端三路重排/blur/focus 撞车导致明显顿挫。
+                                // 现改为异步延后 220ms 待 DWM 动画落定后，仅在窗口仍可见且聚焦时
+                                // 执行单次 WebView 控件级聚焦并通知前端复核输入框焦点。
                                 let win3 = win2.clone();
-                                std::thread::spawn(move || {
-                                    std::thread::sleep(
-                                        std::time::Duration::from_millis(150),
+                                tauri::async_runtime::spawn(async move {
+                                    tokio::time::sleep(std::time::Duration::from_millis(220))
+                                        .await;
+                                    if win3.is_minimized().unwrap_or(false)
+                                        || !win3.is_visible().unwrap_or(false)
+                                        || !win3.is_focused().unwrap_or(false)
+                                    {
+                                        return;
+                                    }
+                                    bluelink_services::log_verbose(
+                                        "app",
+                                        "窗口恢复：DWM 恢复动画落定，已同步 WebView 焦点并通知前端（window-restored）",
                                     );
-                                    let _ = win3.set_focus();
                                     let wv: &tauri::Webview<tauri::Wry> = win3.as_ref();
                                     let _ = wv.set_focus();
+                                    let _ = win3.emit("window-restored", ());
                                 });
                             }
                             _ => {}

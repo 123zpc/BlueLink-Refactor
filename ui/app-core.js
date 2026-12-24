@@ -268,9 +268,35 @@ function wireAutoGrow(id) {
   el.addEventListener("input", () => autoGrow(el));
   autoGrow(el);
 }
+/** Windows 点击任务栏最小化时 innerWidth/innerHeight 会瞬变 0（恢复时再变回原尺寸）：
+ *  最小化/隐藏态一律跳过 resize 重排，消除任务栏点击消失与出现时的 0×0 挤压抖动。 */
+function isWindowMinimizedOrHidden() {
+  return document.hidden || window.innerWidth < 80 || window.innerHeight < 80;
+}
+/** v1.4.4：将防标题栏按钮 :hover 残留的 no-hover 类限定在 #titlebar 上（而非根 <html>），
+ *  并用布尔标记短路高频 pointermove，彻底避免最小化/恢复时触发整棵消息 DOM 全树样式重算。 */
+let _tbNoHoverActive = false;
+function setTitlebarNoHover(on) {
+  const next = !!on;
+  if (_tbNoHoverActive === next) return;
+  _tbNoHoverActive = next;
+  const target = $("titlebar") || document.documentElement;
+  if (target && target.classList) {
+    if (next) target.classList.add("no-hover");
+    else target.classList.remove("no-hover");
+  }
+  if (!next && document.documentElement.classList.contains("no-hover")) {
+    document.documentElement.classList.remove("no-hover");
+  }
+}
 wireAutoGrow("input");
 wireAutoGrow("ai-input");
-window.addEventListener("resize", () => { if (!window.__VIEWER_REQ__) { autoGrow($("input")); autoGrow($("ai-input")); } });
+window.addEventListener("resize", () => {
+  if (!window.__VIEWER_REQ__ && !isWindowMinimizedOrHidden()) {
+    autoGrow($("input"));
+    autoGrow($("ai-input"));
+  }
+});
 /** 构建一条消息的 DOM（无头像，靠左右对齐与底色区分双方）。opts.ai 表示 AI 会话样式。 */
 // ---------- #2 传输记账与气泡绘制（v2.6.6） ----------
 /** 进度事件记账：先落账，再由调用方决定画到哪个气泡（账是唯一
@@ -1048,7 +1074,7 @@ function appendMessage(container, m, renderedSet, opts) {
   // QA 312：定位整段重铺期间不逐条贴底——scrollTop/scrollHeight
   // 每读一次都强制同步布局，2000 条就是 2000 次，定位完由
   // locateMessage 一次 scrollIntoView 落点。
-  if (!state.locateInProgress) {
+  if (!state.locateInProgress && !(opts && opts.bulk)) {
     const fkey = container.id === "ai-messages" ? "ai" : "chat";
     if (state.follow[fkey]) container.scrollTop = container.scrollHeight;
     if (container.id === "messages") syncBottomBtn();
@@ -1140,13 +1166,42 @@ function locateReleaseWarm(container, added, anchorEl) {
   });
 }
 
-/** v1.4.0：实时跟踪目标中心的单程平滑滚动，根除“先滚动过一点，再滚动回来”：
+// v1.4.4：跨窗口远距离历史定位的离屏组片大小与时空滑入位移上限（px）
+const LOCATE_STAGE_CHUNK = 32;
+const LOCATE_PORTAL_TRAVEL_SAME = 340;
+const LOCATE_PORTAL_TRAVEL_CROSS = 200;
+
+/** v1.4.4：远距离历史跳转的合成器淡入过渡（纯 opacity / 极窄容器兜底微位移，零重排）：
+ *  与方向一致的平滑滚动叠加，彻底消除跨数月历史瞬移的生硬感。 */
+function locatePlayPortalFade(container, dir, useTranslateFallback) {
+  if (!container || typeof container.animate !== "function") return;
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (reduced) return;
+  try {
+    const frames = useTranslateFallback
+      ? [
+          { opacity: 0.24, transform: `translateY(${dir < 0 ? 18 : -18}px)` },
+          { opacity: 1, transform: "translateY(0)" },
+        ]
+      : [
+          { opacity: 0.24 },
+          { opacity: 1 },
+        ];
+    container.animate(frames, {
+      duration: useTranslateFallback ? 260 : 190,
+      easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+    });
+  } catch (_) { /* 个别旧环境或测试桩不支持 Web Animations API 时静默降级 */ }
+}
+
+/** v1.4.0 / v1.4.4：实时跟踪目标中心的单程平滑滚动，根除“先滚动过一点，再滚动回来”：
  * 1) 滚动前预热目标及前后 16 行真实高度（.locate-warm，锚定当前视口不闪）；
  * 2) 滚动期临时关闭 overflowAnchor，避免浏览器原生锚定中途抢 scrollTop；
  * 3) 每帧按实时残余距离 dy = clampedGoal - scrollTop 推进 step = dy * (1 - sCur/sPrev)
- *    （s(u) = (1-u)^3 三次 ease-out），沿途跳过行解跳过变矮/变高时实时收敛，绝不过冲回弹。 */
-async function smoothCenterElement(container, el, myGen) {
-  if (!el || !el.isConnected || myGen !== state.locateGen) return;
+ *    （s(u) = (1-u)^3 三次 ease-out），沿途跳过行解跳过变矮/变高时实时收敛，绝不过冲回弹。
+ * 返回 true 表示平稳抵达目标，false 表示被用户滚轮/触控或新一轮定位中断。 */
+async function smoothCenterElement(container, el, myGen, opts = {}) {
+  if (!el || !el.isConnected || myGen !== state.locateGen) return false;
   const prevAnchor = container.style.overflowAnchor;
   container.style.overflowAnchor = "none";
   const warmed = locateWarmNeighborhood(container, el, LOCATE_WARM_RADIUS);
@@ -1161,9 +1216,9 @@ async function smoothCenterElement(container, el, myGen) {
     const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (absInit <= 1 || reduced || container.clientHeight <= 0) {
       if (absInit > 0.5) container.scrollTop = initGoal;
-      return;
+      return !aborted && myGen === state.locateGen;
     }
-    const dur = Math.max(240, Math.min(420, 200 + Math.sqrt(absInit) * 4.5));
+    const dur = opts.duration || Math.max(240, Math.min(420, 200 + Math.sqrt(absInit) * 4.5));
     const t0 = performance.now();
     let sPrev = 1;
     await new Promise((resolve) => {
@@ -1193,6 +1248,7 @@ async function smoothCenterElement(container, el, myGen) {
         if (Math.abs(finalGoal - container.scrollTop) > 1) container.scrollTop = finalGoal;
       }
     }
+    return !aborted && myGen === state.locateGen && el.isConnected;
   } finally {
     container.removeEventListener("wheel", onUserScroll);
     container.removeEventListener("touchstart", onUserScroll);
@@ -1242,6 +1298,8 @@ function flashLocateTarget(el, colorHex) {
 
 async function locateMessage(conversationId, messageId, colorHex) {
   const isAi = conversationId === state.aiConvId || conversationId.startsWith("ai");
+  const targetView = isAi ? "ai" : "chat";
+  const wasSameView = state.view === targetView;
   // ㉔：定位期间置旗，switchView 触发的 loadAiMessages 不得并发重渲染
   // 同一容器——旧实现两边赛跑：整段加载刚滚到目标，分页加载随后完成
   // 又把容器清空重铺，滚动落点被冲掉（AI 页落点不准的主因）。
@@ -1267,7 +1325,7 @@ async function locateMessage(conversationId, messageId, colorHex) {
     }
     // 入口模型定版：定位直达同样是「明确打开详情」，置旗供切回恢复
     if (!isAi) state.chatDetailOpen = true;
-    switchView(isAi ? "ai" : "chat");
+    switchView(targetView);
     if (isAi) loadAiConversations();
     if (peerSwitched) {
       try {
@@ -1331,82 +1389,100 @@ async function locateMessage(conversationId, messageId, colorHex) {
         ? win.target_index
         : msgs.findIndex((m) => m.id === messageId);
       if (ti < 0 || ti >= msgs.length) return;
-      set.clear();
-      // QA 325：窗口先挂——目标前后各 LOCATE_WIN 行，其余行按需翻页（聊天）或后台补（AI）。
-      // v1.4.0：先挂齐 [w0 .. ti + LOCATE_BELOW_READY]（目标下方备足半屏以上内容）
-      // 并预热目标邻域，一步精准居中，彻底消除“先卡底再滚回中间”的二次弹跳。
+
+      // v1.4.4：在替换旧画面前先测量时间穿梭方向（-1=向更早历史向上滑入，+1=向更新消息向下滑入），
+      // 并在离屏 DocumentFragment 中一次性构建目标窗口（约 121 行），彻底消灭原先
+      // `container.innerHTML = ""` 后空屏 15 帧、再硬切瞬移的突兀感。
+      const oldViewportRow = !peerSwitched
+        ? (locateFindViewportAnchor(container) || container.querySelector(".msg-row"))
+        : null;
+      const oldSeq = oldViewportRow ? Number(oldViewportRow.dataset.seq || 0) : 0;
+      const oldTs = oldViewportRow ? Number(oldViewportRow.dataset.ts || 0) : 0;
+      const targetSeq = Number(msgs[ti].seq || 0);
+      const targetTs = Number(msgs[ti].created_at || 0);
+      const portalDir = oldViewportRow
+        ? ((targetSeq && oldSeq ? targetSeq < oldSeq : targetTs < oldTs) ? -1 : 1)
+        : -1;
+
       const w0 = 0;
       const w1 = msgs.length;
-      const centerReadyEnd = Math.min(w1 - 1, ti + LOCATE_BELOW_READY);
       const warmFrom = Math.max(w0, ti - LOCATE_WARM_RADIUS);
       const warmTo = Math.min(w1 - 1, ti + LOCATE_WARM_RADIUS);
       const coldWarmed = [];
-      container.innerHTML = "";
+      const stagedFrag = document.createDocumentFragment();
+      const stagedSet = new Set();
+      for (let i = w0; i < w1; i += LOCATE_STAGE_CHUNK) {
+        if (myGen !== state.locateGen) return;
+        const chunkEnd = Math.min(i + LOCATE_STAGE_CHUNK, w1);
+        for (let j = i; j < chunkEnd; j++) {
+          appendMessage(stagedFrag, msgs[j], stagedSet, { ai: isAi, bulk: true });
+          if (j >= warmFrom && j <= warmTo) {
+            const row = stagedFrag.lastElementChild;
+            if (row && row.classList && row.classList.contains("msg-row")) {
+              row.classList.add("locate-warm");
+              coldWarmed.push(row);
+            }
+          }
+        }
+        if (chunkEnd < w1) {
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+      }
+      if (myGen !== state.locateGen) return;
+
       let el = null;
+      let landed = false;
       const prevAnchor = container.style.overflowAnchor;
       container.style.overflowAnchor = "none";
       try {
-        // ① 上半窗 + 目标下方首批行：挂齐后立刻精准居中并收抽屉。
-        for (let i = w0; i <= centerReadyEnd; i += LOCATE_CHUNK) {
-          if (myGen !== state.locateGen) return;
-          const frag = document.createDocumentFragment();
-          const chunkEnd = Math.min(i + LOCATE_CHUNK, centerReadyEnd + 1);
-          for (let j = i; j < chunkEnd; j++) {
-            appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
-            if (j >= warmFrom && j <= warmTo) {
-              const row = frag.lastElementChild;
-              if (row && row.classList && row.classList.contains("msg-row")) {
-                row.classList.add("locate-warm");
-                coldWarmed.push(row);
-              }
-            }
-          }
-          stripChunkLeadingSep(frag, container);
-          container.appendChild(frag);
-          if (chunkEnd <= centerReadyEnd) {
-            await new Promise((r) => requestAnimationFrame(r));
-          }
-        }
-        if (myGen !== state.locateGen) return;
+        // ① 单帧原子替换 DOM，0 空白闪烁
+        set.clear();
+        for (const id of stagedSet) set.add(id);
+        container.innerHTML = "";
+        container.appendChild(stagedFrag);
         el = container.querySelector(`[data-mid="${messageId}"]`);
         if (!el) return;
-        container.scrollTop = locateCenterGoal(container, el);
         closeDrawer();
-        // ② 下半窗余行：直接追加在目标视口下方，不动已居中落点。
-        for (let i = centerReadyEnd + 1; i < w1; i += LOCATE_CHUNK) {
-          if (myGen !== state.locateGen) return;
-          const frag = document.createDocumentFragment();
-          const chunkEnd = Math.min(i + LOCATE_CHUNK, w1);
-          for (let j = i; j < chunkEnd; j++) {
-            appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
-            if (j >= warmFrom && j <= warmTo) {
-              const row = frag.lastElementChild;
-              if (row && row.classList && row.classList.contains("msg-row")) {
-                row.classList.add("locate-warm");
-                coldWarmed.push(row);
-              }
-            }
-          }
-          stripChunkLeadingSep(frag, container);
-          container.appendChild(frag);
-          if (chunkEnd < w1) await new Promise((r) => requestAnimationFrame(r));
-        }
-        // ③ 日期点列 + 彩签条：彩签小片已在建行时随 SQL JOIN 同步画齐，无需再扫 9 次全库。
+
+        // ② 日期点列 + 彩签条异步刷新（不阻塞入场滑行）
         if (!isAi && typeof rebuildDateRailFromServer === "function") rebuildDateRailFromServer(conversationId);
         if (!isAi && typeof refreshRibbon === "function") refreshRibbon();
-        if (myGen !== state.locateGen || !el.isConnected) return;
-        // ④ 让一帧排版落定后如有微漂直接锁回中心（不做二次往返平滑滚动）。
-        await new Promise((r) => requestAnimationFrame(r));
-        if (myGen !== state.locateGen || !el.isConnected) return;
-        const settledGoal = locateCenterGoal(container, el);
-        if (Math.abs(settledGoal - container.scrollTop) > 1) container.scrollTop = settledGoal;
+
+        // ③ 时空滑入（Portal Glide）：从时间来向偏移半屏处淡入并沿三次 ease-out 曲线丝滑停靠至中心
+        const goal = locateCenterGoal(container, el);
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (reduced || container.clientHeight <= 0) {
+          container.scrollTop = goal;
+          landed = true;
+        } else {
+          const maxTravel = (!peerSwitched && wasSameView)
+            ? LOCATE_PORTAL_TRAVEL_SAME
+            : LOCATE_PORTAL_TRAVEL_CROSS;
+          const travel = Math.round(Math.min(container.clientHeight * 0.58, maxTravel));
+          const startTop = Math.max(0, Math.min(maxTop, goal - portalDir * travel));
+          container.scrollTop = startTop;
+          const actualDist = Math.abs(goal - startTop);
+          locatePlayPortalFade(container, portalDir, actualDist < 32);
+          if (actualDist >= 2) {
+            landed = await smoothCenterElement(container, el, myGen, { duration: 360 });
+          } else {
+            container.scrollTop = goal;
+            await new Promise((r) => requestAnimationFrame(r));
+            landed = myGen === state.locateGen && el.isConnected;
+          }
+        }
       } finally {
-        const releaseAnchor = myGen === state.locateGen ? el : locateFindViewportAnchor(container);
+        const releaseAnchor = (landed && myGen === state.locateGen && el && el.isConnected)
+          ? el
+          : locateFindViewportAnchor(container);
         locateReleaseWarm(container, coldWarmed, releaseAnchor);
         container.style.overflowAnchor = prevAnchor;
       }
-      // QA 331：落点确认后才启动闪烁，动画完整可见。
-      if (el.isConnected) flashLocateTarget(el, colorHex);
+      // QA 331：滑行平稳落点后才启动双脉冲光环，视觉节奏自然衔接。
+      if (landed && myGen === state.locateGen && el && el.isConnected) {
+        flashLocateTarget(el, colorHex);
+      }
       // ⑤ 后台补行（AI 页）：先按页补窗下（直接追，不动滚动条），再按页补窗上
       // （临时容器建片、接缝修正、前插加位置补偿；用户滚走了就停）。
       // QA 333：聊天页不补行——窗口即全部挂载（目标前后各 LOCATE_WIN 行），
@@ -1517,10 +1593,9 @@ async function locateMessage(conversationId, messageId, colorHex) {
     if (el) {
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       if (myGen !== state.locateGen || !el.isConnected) return;
-      await smoothCenterElement(container, el, myGen);
-      // QA 331：落点确认后才启动闪烁（与冷启动同口径）；已被新一轮接管
-      // 时不闪旧目标。
-      if (myGen === state.locateGen && el.isConnected) flashLocateTarget(el, colorHex);
+      const landed = await smoothCenterElement(container, el, myGen);
+      // QA 331：落点确认后才启动闪烁（与冷启动同口径）；已被新一轮接管或被用户手滚打断时不闪旧目标。
+      if (landed && myGen === state.locateGen && el.isConnected) flashLocateTarget(el, colorHex);
     }
   } finally {
     // QA 312：只由最新一轮落旗——旧一轮被接管后提前返回，不许把
@@ -1818,7 +1893,7 @@ const CHAT_PAGE = 100;
 // 会把挂载顶到 2000 行，滑块压到约 2px 且不再恢复（实测见 qa333/analysis.md）。
 const CHAT_WIN_MAX = 400;
 const CHAT_WIN_PAD = 150;
-async function loadChatMessages() {
+async function loadChatMessages(opts = {}) {
   if (!state.peerConvId) return;
   // QA 312：与 loadAiMessages 同口径——定位期间不并发重铺。分片前
   // locate 的整段重铺是同步块，loadChatMessages 的 100 行插不进来；
@@ -1827,26 +1902,36 @@ async function loadChatMessages() {
   // 100 行又被清掉——定位完最新消息凭空消失（jsdom 复现：1900/2000）。
   // 定位链路自己管加载（重铺分支渲染整段 2000 条），这里直接让行。
   if (state.locateInProgress) return;
+  const convId = state.peerConvId;
   await refreshFavIds();
   await refreshRibbon();
-  const msgs = await invoke("list_messages", { conversationId: state.peerConvId, limit: CHAT_PAGE });
+  const [msgs, convs] = await Promise.all([
+    invoke("list_messages", { conversationId: convId, limit: CHAT_PAGE }),
+    invoke("list_conversations").catch(() => []),
+  ]);
+  if (state.locateInProgress || state.peerConvId !== convId) return;
   const container = $("messages");
+  const frag = document.createDocumentFragment();
+  const nextRendered = new Set();
+  for (const m of msgs) appendMessage(frag, m, nextRendered, { bulk: true });
   container.innerHTML = "";
   state.renderedChat.clear();
+  for (const id of nextRendered) state.renderedChat.add(id);
+  container.appendChild(frag);
   state.chatHasMore = msgs.length >= CHAT_PAGE;
   state.chatLoadingOlder = false;
   // QA 333：打开即最新页，尾部已挂载（chatHasNewer=false）；向下翻页旗标复位
   state.chatHasNewer = false;
   state.chatLoadingNewer = false;
-  for (const m of msgs) appendMessage(container, m, state.renderedChat, {});
+  if (!opts.skipResnap && state.follow.chat) container.scrollTop = container.scrollHeight;
+  if (typeof syncBottomBtn === "function") syncBottomBtn();
   // 恢复草稿
-  const convs = await invoke("list_conversations");
-  const conv = convs.find((c) => c.id === state.peerConvId);
+  const conv = Array.isArray(convs) ? convs.find((c) => c.id === state.peerConvId) : null;
   if (conv && conv.draft) { $("input").value = conv.draft; autoGrow($("input")); }
   refreshPinBar();
   rebuildDateRail();
-  // QA 307：同 loadAiMessages——异步整表渲染落定后补重贴底
-  resnapIfFollowing();
+  // QA 307：同 loadAiMessages——异步整表渲染落定后补重贴底（动画回底时由 jumpToLatestChat 接管）
+  if (!opts.skipResnap) resnapIfFollowing();
 }
 
 /** 向上翻页：取当前最旧一条之前的一页，拼到顶部并保持阅读位置不动。 */
@@ -1998,18 +2083,83 @@ async function loadNewerChat() {
   }
 }
 
-/** 跳到真最新（QA 333）：窗口化挂载下挂载底不等于真最新——重载最新页再贴底。
- * chatJumpingLatest 防并发重跳（新消息到达时可能连着触发多次）。 */
-async function jumpToLatestChat() {
+/** 跳到真最新（QA 333 / v1.4.4）：窗口化挂载下挂载底不等于真最新——重载最新页再贴底；
+ *  用户从远古历史主动点击「回到底部」时传 animate=true，沿向下时间方向淡入滑落到底部，消除瞬移突兀感。 */
+async function jumpToLatestChat(animate = false) {
   if (state.chatJumpingLatest || state.locateInProgress) return;
   state.chatJumpingLatest = true;
   try {
     state.follow.chat = true;
-    await loadChatMessages();
+    await loadChatMessages(animate ? { skipResnap: true } : {});
     // 加载期间可能被定位接管：不再抢滚动条
     if (state.locateInProgress) return;
     const c = $("messages");
-    c.scrollTop = c.scrollHeight;
+    if (!c) return;
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!animate || reduced || c.clientHeight <= 0) {
+      c.scrollTop = c.scrollHeight;
+      if (typeof syncBottomBtn === "function") syncBottomBtn();
+      return;
+    }
+    const prevAnchor = c.style.overflowAnchor;
+    c.style.overflowAnchor = "none";
+    const warmed = [];
+    for (let cur = c.lastElementChild; cur && warmed.length < LOCATE_WARM_RADIUS; cur = cur.previousElementSibling) {
+      if (cur.classList && cur.classList.contains("msg-row")) {
+        cur.classList.add("locate-warm");
+        warmed.push(cur);
+      }
+    }
+    let aborted = false;
+    const onUserScroll = () => { aborted = true; state.follow.chat = false; };
+    c.addEventListener("wheel", onUserScroll, { passive: true });
+    c.addEventListener("touchstart", onUserScroll, { passive: true });
+    c.addEventListener("pointerdown", onUserScroll, { passive: true });
+    try {
+      const maxTop = Math.max(0, c.scrollHeight - c.clientHeight);
+      const travel = Math.round(Math.min(c.clientHeight * 0.58, LOCATE_PORTAL_TRAVEL_SAME));
+      const startTop = Math.max(0, maxTop - travel);
+      c.scrollTop = startTop;
+      const dist = maxTop - startTop;
+      locatePlayPortalFade(c, 1, dist < 32);
+      if (dist >= 2) {
+        const dur = 300;
+        const t0 = performance.now();
+        let sPrev = 1;
+        await new Promise((resolve) => {
+          const step = (now) => {
+            if (aborted || state.locateInProgress) { resolve(); return; }
+            const u = Math.max(0, Math.min(1, (now - t0) / dur));
+            const rem = 1 - u;
+            const sCur = rem * rem * rem;
+            const goal = Math.max(0, c.scrollHeight - c.clientHeight);
+            const dy = goal - c.scrollTop;
+            if (u >= 1 || dy <= 0.8) {
+              c.scrollTop = goal;
+              resolve();
+              return;
+            }
+            const alpha = sPrev > 1e-6 ? Math.max(0, Math.min(1, 1 - sCur / sPrev)) : 1;
+            sPrev = sCur;
+            c.scrollTop += dy * alpha;
+            requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        });
+      } else {
+        c.scrollTop = maxTop;
+      }
+    } finally {
+      c.removeEventListener("wheel", onUserScroll);
+      c.removeEventListener("touchstart", onUserScroll);
+      c.removeEventListener("pointerdown", onUserScroll);
+      for (const n of warmed) n.classList.remove("locate-warm");
+      c.style.overflowAnchor = prevAnchor;
+      if (!aborted && !state.locateInProgress && state.follow.chat) {
+        c.scrollTop = c.scrollHeight;
+      }
+      if (typeof syncBottomBtn === "function") syncBottomBtn();
+    }
   } finally {
     state.chatJumpingLatest = false;
   }
@@ -2025,9 +2175,9 @@ $("messages").addEventListener("scroll", () => {
   syncBottomBtn();
 });
 $("btn-bottom").addEventListener("click", () => {
-  // QA 333：尾部被裁时（chatHasNewer）挂载底不是真底，跳到真最新；
+  // QA 333 / v1.4.4：尾部被裁时（chatHasNewer）挂载底不是真底，丝滑穿梭回真最新；
   // 否则现行平滑滚动到底。
-  if (state.chatHasNewer) { jumpToLatestChat(); return; }
+  if (state.chatHasNewer) { jumpToLatestChat(true); return; }
   state.follow.chat = true;
   const c = $("messages");
   c.scrollTo({ top: c.scrollHeight, behavior: "smooth" });
@@ -2037,7 +2187,7 @@ $("btn-bottom").addEventListener("click", () => {
  * 实测高度动态算（彩签有几行就让几行），高度封顶到输入框上沿；
  * 彩签条与日期点任一重画、窗口尺寸变化都要重对一次位置。 */
 function layoutDateRail() {
-  if (typeof window !== "undefined" && window.__VIEWER_REQ__) return;
+  if (typeof window !== "undefined" && (window.__VIEWER_REQ__ || isWindowMinimizedOrHidden())) return;
   const rail = $("date-rail");
   const view = $("chat-view");
   if (!rail || !view) return;
