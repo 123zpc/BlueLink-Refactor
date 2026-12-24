@@ -58,6 +58,8 @@ fn 保存全部图片按序命名且缺失不补号() {
             status: MessageStatus::Received,
             created_at: 0,
             seq: 0,
+            category_color: None,
+            category_note: None,
         })
         .unwrap();
     let out = base.join("out");

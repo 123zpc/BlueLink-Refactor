@@ -24,6 +24,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      - name: Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
       - name: 格式检查
         run: cargo fmt --all -- --check
       - name: Clippy（警告即错误）
@@ -31,10 +33,8 @@ jobs:
       - name: 单元与集成测试
         run: cargo test --workspace
 
-  # P1-5：qa/*.mjs 四个 JS 回归脚本此前只在本地跑，回归靠人工发现。
-  # 脚本均为纯 Node（无浏览器、无原生依赖，只读 ui/app.js 与
-  # ui/classify.js），与平台无关，故只在 ubuntu 上跑一遍；与 Rust
-  # 矩阵并行，不拉长关键路径。四脚本串行跑，避免互相干扰。
+  # P1-5 / v1.4.1：qa/*.mjs 前端回归与全局冲突检查脚本均为纯 Node（无浏览器、
+  # 无原生依赖），与平台无关，只在 ubuntu 上串行跑一遍，与 Rust 矩阵并行。
   qa-regression:
     name: JS 回归脚本（qa/*.mjs）
     runs-on: ubuntu-latest
@@ -45,12 +45,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: JS 回归脚本（串行）
+      - name: JS 回归与全局冲突检查（串行）
         run: |
+          node qa/js_global_lint.mjs
           node qa/classify-test.mjs
           node qa/decode_regression.mjs
           node qa/markdown_regression.mjs
           node qa/tokenizer_regression.mjs
+          node qa/veil_and_locate_regression.mjs
 
   # P2-5：版本号五处须一致（根 Cargo.toml、app/tauri.conf.json、
   # package.json、package-lock.json 两处），发版时人工 bump，漏一处

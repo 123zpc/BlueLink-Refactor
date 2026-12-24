@@ -1,9 +1,26 @@
 name: 发布安装包
 
 # 打 v* 标签时触发：在三平台分别打包，并把安装包挂到对应的 GitHub Release（草稿）。
+# v1.4.1：支持 workflow_dispatch 指定 tag 与单平台补跑（例如 macos-latest 排队超时后单补）。
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要构建或补跑的标签（例如 v1.4.1）"
+        required: true
+        type: string
+      os:
+        description: "目标平台（all 表示全三平台）"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows-latest
+          - ubuntu-latest
+          - macos-latest
 
 jobs:
   bundle:
@@ -14,9 +31,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.os && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: 安装 Linux 桌面构建依赖（Tauri/WebKit）
         if: runner.os == 'Linux'
         run: |
@@ -24,6 +43,8 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
+      - name: Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
       # 打包工具钉死（QA 231）：tauri-action 默认全局浮动安装最新版
       # Tauri CLI——2026-11-28 CLI 2.13.0 发布后，v1.0.7 打包被动换上
       # 其内置的新版 NSIS 插件（nsis_tauri_utils v0.6.1），安装包构成
@@ -55,7 +76,8 @@ jobs:
         # 亦同此口径）。
         shell: bash
         run: |
-          f="docs/releases/${{ github.ref_name }}.md"
+          tag="${{ inputs.tag || github.ref_name }}"
+          f="docs/releases/${tag}.md"
           test -f "$f" || { echo "缺少发布说明 $f"; exit 1; }
           # 分隔符带时间戳+进程号+随机数：正文是人工写的 Markdown，固定
           # 分隔符若恰好出现在正文里会提前截断 heredoc（第三方评审）。
@@ -74,8 +96,8 @@ jobs:
           # 缺这个 Secret 时签名步会失败——这是有意的，不许静默出无签名包。
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "BlueLink ${{ github.ref_name }}"
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "BlueLink ${{ inputs.tag || github.ref_name }}"
           releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: true
           prerelease: false
@@ -97,7 +119,7 @@ jobs:
       - name: 下载草稿 Release 的 Windows 安装包
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release download "${{ github.ref_name }}" --repo "${{ github.repository }}" --pattern "*x64-setup.exe" --dir dist
+        run: gh release download "${{ inputs.tag || github.ref_name }}" --repo "${{ github.repository }}" --pattern "*x64-setup.exe" --dir dist
       - name: 拆包核对 NSIS 插件哈希
         run: |
           $f = Get-ChildItem dist/*x64-setup.exe | Select-Object -First 1

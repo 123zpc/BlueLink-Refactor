@@ -29,6 +29,8 @@ fn msg(kind: MessageKind, body: String) -> Message {
         status: MessageStatus::Delivered,
         created_at: 0,
         seq: 0,
+        category_color: None,
+        category_note: None,
     }
 }
 

@@ -195,6 +195,28 @@ pub struct Message {
     /// 0 = 尚未落库（构造后、insert 前）；insert_message 返回并由调用方回填。
     #[serde(default)]
     pub seq: i64,
+    /// 彩签分类颜色（0..=8，v1.4.1 由存储层 LEFT JOIN message_category 一次带回，消灭 N+1 IPC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_color: Option<u8>,
+    /// 彩签分类备注（v1.4.1 同上，随消息体一起返回）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category_note: Option<String>,
+}
+
+/// 围绕目标消息的定位窗口（v1.4.1）：突破 2000 条冷定位上限，按目标 rowid 只拉窗口行。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MessageWindow {
+    pub messages: Vec<Message>,
+    pub target_index: usize,
+    pub has_more: bool,
+    pub has_newer: bool,
+}
+
+/// 会话日期点列锚点（v1.4.1）：轻量返回每个自然日首条消息，避免为建日期栏拉取全量正文。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DayAnchor {
+    pub ts: i64,
+    pub mid: String,
 }
 
 /// 文件元信息。

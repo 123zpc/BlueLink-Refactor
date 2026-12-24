@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>BlueLink</title>
 <link rel="stylesheet" href="style.css">
+<script src="boot-theme.js"></script>
 <style>
 /* ㉘ 启动外壳：纯内联样式，文档解析到 body 头部即渲染，不等 style.css
    与 app.js；主界面就绪后由 app.js 立刻撤下（不设最短停留）。窗口本身
@@ -21,7 +22,10 @@
 #splash .sp-spin { width: 14px; height: 14px; border-radius: 50%; flex: none;
   border: 2px solid rgba(37,99,235,.25); border-top-color: #2563EB; animation: sp-rot .7s linear infinite; }
 @keyframes sp-rot { to { transform: rotate(360deg); } }
-@media (prefers-color-scheme: dark) { #splash { background: #17181A; color: #F5F5F7; } }
+html[data-theme="dark"] #splash { background: #17181A; color: #F5F5F7; }
+@media (prefers-color-scheme: dark) {
+  html:not([data-theme="light"]) #splash { background: #17181A; color: #F5F5F7; }
+}
 </style>
 </head>
 <body>

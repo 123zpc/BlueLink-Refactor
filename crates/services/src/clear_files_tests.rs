@@ -34,6 +34,8 @@ fn add_file_msg(node: &Node, conv: &str, mid: &str, fid: &str, path: &Path, crea
             status: MessageStatus::Received,
             created_at,
             seq: 0,
+            category_color: None,
+            category_note: None,
         })
         .unwrap();
 }
@@ -145,6 +147,8 @@ fn add_group_msg(
             status: MessageStatus::Received,
             created_at,
             seq: 0,
+            category_color: None,
+            category_note: None,
         })
         .unwrap();
 }
@@ -239,6 +243,8 @@ fn 单会话清空删文件只动本会话附件() {
                 status: MessageStatus::Sent,
                 created_at: now_ms(),
                 seq: 0,
+                category_color: None,
+                category_note: None,
             })
             .unwrap();
         let dir = base.join("ai-att").join(mid);
@@ -311,6 +317,8 @@ fn 同消息多附件其一删失败时登记行按路径回删() {
             status: MessageStatus::Sent,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         })
         .unwrap();
     let dir = base.join("ai-att").join("am-1");

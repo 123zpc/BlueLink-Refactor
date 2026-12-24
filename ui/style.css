@@ -406,19 +406,19 @@ section { display: flex; flex-direction: column; height: 100%; }
    兜底（开发者模式多一张卡等内容变多时才滚）。 */
 .connect-side { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; min-height: 0; padding-right: 2px; }
 .side-card { padding: 11px 16px; flex: none; }
-.side-card-title { font-size: 12.5px; color: var(--muted); margin-bottom: 6px; }
-.side-card-title.strong { font-size: 14.5px; font-weight: 600; color: var(--text); }
-.side-name { font-size: 16.5px; font-weight: 600; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.my-code-big { font-size: 30px; font-weight: 700; letter-spacing: 3px; line-height: 1.2; margin: 0 0 2px; }
+.side-card-title { font-size: 12.5px; line-height: 19px; color: var(--muted); margin-bottom: 6px; }
+.side-card-title.strong { font-size: 14.5px; line-height: 22px; font-weight: 600; color: var(--text); }
+.side-name { font-size: 16.5px; font-weight: 600; line-height: 22px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.my-code-big { font-size: 30px; font-weight: 700; letter-spacing: 3px; line-height: 36px; margin: 0 0 2px; }
 .card-btns { display: flex; gap: 10px; align-items: center; margin: 8px 0 0; }
 .btn.text-btn { background: none; border: none; color: var(--muted); padding: 8px 6px; }
 .btn.text-btn:hover { color: var(--text); background: none; }
 .side-divider { border-top: 1px solid var(--border); margin: 10px 0; }
 /* 状态卡：每行一个圆点 + 文案；异常行橙色并带说明小字 */
-.status-line { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 1.45; color: var(--text-2); padding: 1px 0; }
+.status-line { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; line-height: 19px; color: var(--text-2); padding: 1px 0; }
 .status-line .status-dot { margin-top: 6px; }
 .status-line.warn { color: var(--warn); }
-.status-note { font-size: 12px; color: var(--muted); margin: 2px 0 4px 16px; line-height: 1.5; }
+.status-note { font-size: 12px; color: var(--muted); margin: 2px 0 4px 16px; line-height: 18px; }
 /* 输码卡 */
 /* 输码框的面走 .text-input.wide（见组件层），此处只留宽度与字距；
    字号 15px 由本规则（ID 优先）压过宽松档的 14px */
@@ -431,7 +431,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* 步骤卡（末卡）：吃剩余高度，步骤行距拉开、分隔线与提示钉卡底 */
 .steps-card { flex: 1 0 auto; display: flex; flex-direction: column; }
-.steps-list { display: flex; flex-direction: column; gap: 12px; line-height: 1.45; }
+.steps-list { display: flex; flex-direction: column; gap: 12px; line-height: 20px; }
 #steps-guide { gap: 12px; }
 .step-row { display: flex; gap: 10px; align-items: flex-start; font-size: 13.5px; }
 .step-num { width: 22px; height: 22px; border-radius: 50%; background: var(--accent); color: #fff;
@@ -450,7 +450,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .seg-btn { flex: 1; height: 32px; padding: 6px 0; } /* 高度入常档 32（QA 290） */
 .seg-btn.active { background: var(--accent); color: #fff; }
 .seg-btn:disabled { opacity: 0.45; cursor: default; }
-#bt-transport-row .small { margin-top: 8px; line-height: 1.5; }
+#bt-transport-row .small { margin-top: 8px; line-height: 18px; }
 .lan-row { display: flex; justify-content: space-between; align-items: center; width: 100%;
   background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 12px;
   font-size: 13.5px; color: var(--text); cursor: pointer; }
@@ -519,9 +519,9 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* 标题的实际渲染值：历史上另有一份 .chat-title（15.5px/行高 1.3）在后面
    覆盖了字号与行高，实渲恒为 15.5px——QA 272 按计算值合并为此一份，
    不借合并裁定与上方「标题 14px」设计注释的出入。 */
-.chat-title { font-size: 15.5px; font-weight: 600; white-space: nowrap; line-height: 1.3; }
+.chat-title { font-size: 15.5px; font-weight: 600; white-space: nowrap; line-height: 20px; }
 /* 连接状态：圆点 + 弱化小字跟在设备名右侧，不再独占第二行 */
-.peer-state { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.peer-state { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; line-height: 18px; color: var(--text-2); white-space: nowrap; }
 /* 断开：无边框危险色文字按钮，不再是大边框盒子 */
 .danger-text-btn { border: none; background: none; color: var(--err); font-size: 13px; height: 32px;
   display: inline-flex; align-items: center; padding: 0 8px; border-radius: 8px; cursor: pointer;
@@ -1225,13 +1225,13 @@ section { display: flex; flex-direction: column; height: 100%; }
   .side-card { padding: 6px 14px; }
   .step-num { width: 20px; height: 20px; font-size: 11.5px; }
   .side-card-title { margin-bottom: 4px; }
-  .side-name { font-size: 15px; line-height: 1.2; }
-  .my-code-big { font-size: 20px; letter-spacing: 2px; line-height: 1.1; }
+  .side-name { font-size: 15px; line-height: 18px; }
+  .my-code-big { font-size: 20px; letter-spacing: 2px; line-height: 22px; }
   .card-btns { margin-top: 6px; }
   .side-divider { margin: 5px 0; }
-  .status-line { line-height: 1.3; padding: 0; }
+  .status-line { line-height: 17px; padding: 0; }
   .status-note { margin: 1px 0 2px 16px; }
-  .steps-list, #steps-guide { gap: 4px; line-height: 1.3; }
+  .steps-list, #steps-guide { gap: 4px; line-height: 18px; }
   .step-title { margin-bottom: 1px; }
   .step-row { font-size: 13px; }
   .steps-foot .side-divider { margin-bottom: 6px; }

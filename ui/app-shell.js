@@ -795,8 +795,9 @@ function setThemeMode(mode, instant = true) {
 let __qa366Seq = 0; // 本轮切换序号（requestTheme 递增，同一轮的行共用）
 const __qa366LastTy = new Map(); // 元素描述 -> 上次记过的 translateY（变才记）
 const __veilTyCache = new WeakMap(); // 克隆元素 -> { want, ty, stored }（读回补偿缓存）
+// v1.4.1：诊断日志收口至 verbose（仅开发者模式落盘），避免正式用户每次切主题刷常开日志。
 function qa366log(msg) {
-  invoke("log_frontend", { msg: "[qa366-log] " + msg }).catch(() => {});
+  invoke("log_frontend_verbose", { msg: "[qa366-log] " + msg }).catch(() => {});
 }
 function __qa366ElDesc(d) {
   if (d.id) return "#" + d.id;
@@ -2186,47 +2187,54 @@ async function initViewerWindow() {
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
     e.preventDefault();
   });
-  await loadCategories();
-  state.identity = await invoke("get_identity");
+  // v1.4.1：并行化无前后依赖的冷启动 IPC（分类、身份、事件订阅、拖放监听、会话列表、标题栏），
+  // 缩短首屏亮窗等待；loadLastPeer 依赖 get_dev_mode 写回的 state.devMode，放在并行完成后执行。
+  const [, identity] = await Promise.all([
+    loadCategories(),
+    invoke("get_identity"),
+    invoke("get_dev_mode").then(applyDevMode).catch(() => {}),
+    invoke("get_bt_transport").then((t) => { btTransport = t; syncTransportSeg(); }).catch(() => {}),
+    // 事件订阅失败不能拖垮其余启动流程（v2.0.0 曾因缺权限配置导致实时事件全灭）。
+    wireEvents().catch((e) => { console.error("事件订阅失败", e); }),
+    // 拖拽文件到窗口：入待发队列（与附件按钮/粘贴同一条队列，点发送键
+    // 统一逐个发；旧版是拖放即直发，2026-11-20 批量队列定版后统一口径）。
+    // 拖放提示层只做视觉提示，不拦截事件。
+    (async () => {
+      try {
+        await window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async (e) => {
+          const p = e.payload || {};
+          if (p.type === "enter" || p.type === "over") {
+            $("drop-overlay").classList.remove("hidden");
+          } else if (p.type === "drop") {
+            $("drop-overlay").classList.add("hidden");
+            if (state.view === "ai") {
+              // v1.0.1：在 AI 页放下 → 进 AI 文本附件队列（只收文本文件）
+              const added = await stageAiFilePaths(p.paths || []);
+              if (added) showToast(I18N.t("ai.addedTextAttachmentsPressTheSendKeyToSendThemWithTheQuestionToAi", { added: added }));
+            } else {
+              const added = await stageFilePaths(p.paths || []);
+              if (added) showToast(I18N.t("file.addedFilesPressTheSendKeyToSendThem", { added: added }));
+            }
+          } else {
+            $("drop-overlay").classList.add("hidden");
+          }
+        });
+      } catch (e) { console.error("拖拽监听注册失败", e); }
+    })(),
+    loadConversations(),
+    // QA 313：标题栏先就绪（恢复置顶态）、再亮窗，避免首屏闪一下非置顶态。
+    initTitlebar(),
+  ]);
+  state.identity = identity;
   $("my-code").textContent = state.identity.code_display;
   $("my-name").textContent = state.identity.name;
   $("guide-my-name").textContent = state.identity.name;
   refreshBtState();
-  invoke("get_dev_mode").then(applyDevMode).catch(() => {});
-  invoke("get_bt_transport").then((t) => { btTransport = t; syncTransportSeg(); }).catch(() => {});
-  // 事件订阅失败不能拖垮其余启动流程（v2.0.0 曾因缺权限配置导致实时事件全灭）。
-  try { await wireEvents(); } catch (e) { console.error("事件订阅失败", e); }
-  // 拖拽文件到窗口：入待发队列（与附件按钮/粘贴同一条队列，点发送键
-  // 统一逐个发；旧版是拖放即直发，2026-11-20 批量队列定版后统一口径）。
-  // 拖放提示层只做视觉提示，不拦截事件。
-  try {
-    await window.__TAURI__.webview.getCurrentWebview().onDragDropEvent(async (e) => {
-      const p = e.payload || {};
-      if (p.type === "enter" || p.type === "over") {
-        $("drop-overlay").classList.remove("hidden");
-      } else if (p.type === "drop") {
-        $("drop-overlay").classList.add("hidden");
-        if (state.view === "ai") {
-          // v1.0.1：在 AI 页放下 → 进 AI 文本附件队列（只收文本文件）
-          const added = await stageAiFilePaths(p.paths || []);
-          if (added) showToast(I18N.t("ai.addedTextAttachmentsPressTheSendKeyToSendThemWithTheQuestionToAi", { added: added }));
-        } else {
-          const added = await stageFilePaths(p.paths || []);
-          if (added) showToast(I18N.t("file.addedFilesPressTheSendKeyToSendThem", { added: added }));
-        }
-      } else {
-        $("drop-overlay").classList.add("hidden");
-      }
-    });
-  } catch (e) { console.error("拖拽监听注册失败", e); }
-  await loadConversations();
   loadLastPeer();
   if (state.identity.connected) state.connected = true;
   // #2 入口定版（v2.6.2，用户确认）：冷启动默认停在连接页，不恢复
   // 上次页面；历史经会话列表进入聊天页时才加载（switchView 兜底）。
   switchView("connect");
-  // QA 313：标题栏先就绪（恢复置顶态）、再亮窗，避免首屏闪一下非置顶态。
-  await initTitlebar();
   // ㉘ 主界面已就绪：立刻撤外壳并通知后端显示窗口（外壳不设最短停留，
   // 就绪多快就多快切）。ui_ready 只在进程启动这一次调用。
   $("splash").classList.add("done");

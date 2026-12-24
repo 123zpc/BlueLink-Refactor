@@ -900,9 +900,15 @@ $("rename-save").addEventListener("click", async () => {
 // 改名成功后的统一刷新：分类缓存、聊天里的小片、彩签悬浮列表、彩签页列表、打开中的详情标题。
 async function refreshAfterCategoryRename() {
   await loadCategories();
-  document.querySelectorAll(".msg-row").forEach((r) => {
-    const span = r.querySelector(".msg-tags");
-    if (span && r.dataset.mid) refreshMessageCategory(r.dataset.mid, span);
+  // v1.4.1：小片建行时已记下 color/note，改名直接原地更新文案与提示，零 IPC 往返。
+  document.querySelectorAll(".msg-row .msg-tags .tag-chip").forEach((chip) => {
+    const color = Number(chip.dataset.color);
+    if (!Number.isFinite(color)) return;
+    const note = chip.dataset.note || "";
+    chip.textContent = catName(color);
+    chip.title = note
+      ? I18N.t("tag.noteClickToChangeTheCategoryRightClickToRenameTheCategory", { note })
+      : I18N.t("tag.categoryClickToEditRightClickToRename", { v: catName(color) });
   });
   refreshRibbon();
   if (state.view === "tags") loadCategoryList();

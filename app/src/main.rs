@@ -1286,6 +1286,40 @@ fn list_messages_after(
         .map_err(|e| e.to_string())
 }
 
+/// 围绕目标消息的定位窗口（v1.4.1）：突破 2000 条冷定位上限，仅返回窗口内行
+#[tauri::command]
+fn list_messages_around(
+    state: State<'_, AppState>,
+    conversation_id: String,
+    message_id: String,
+    before: Option<i64>,
+    after: Option<i64>,
+) -> Result<Option<bluelink_domain::MessageWindow>, String> {
+    state
+        .node
+        .storage
+        .list_messages_around(
+            &conversation_id,
+            &message_id,
+            before.unwrap_or(60),
+            after.unwrap_or(60),
+        )
+        .map_err(|e| e.to_string())
+}
+
+/// 会话自然日锚点列表（v1.4.1）：轻量构建全历史日期点列
+#[tauri::command]
+fn list_conversation_day_anchors(
+    state: State<'_, AppState>,
+    conversation_id: String,
+) -> Result<Vec<bluelink_domain::DayAnchor>, String> {
+    state
+        .node
+        .storage
+        .list_conversation_day_anchors(&conversation_id)
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn search_messages(state: State<'_, AppState>, query: String) -> Result<Vec<Message>, String> {
     state
@@ -4701,6 +4735,8 @@ fn main() {
             list_conversations,
             list_messages,
             list_messages_after,
+            list_messages_around,
+            list_conversation_day_anchors,
             search_messages,
             set_message_tags,
             get_message_tags,

@@ -3040,6 +3040,8 @@ impl Node {
                     status: MessageStatus::Received,
                     created_at: ts,
                     seq: 0,
+                    category_color: None,
+                    category_note: None,
                 };
                 m.seq = self.storage.insert_message(&m)?;
                 self.emit(Event::MessageNew(m));
@@ -3313,6 +3315,8 @@ impl Node {
             status: MessageStatus::Sending,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         m.seq = self.storage.insert_message(&m)?;
         if let Err(e) = session
@@ -4773,6 +4777,8 @@ impl Node {
             status: MessageStatus::Sending,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         msg.seq = self.storage.insert_message(&msg)?;
         self.emit(Event::MessageNew(msg.clone()));
@@ -5396,6 +5402,8 @@ impl Node {
             status: MessageStatus::Sending,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         msg.seq = self.storage.insert_message(&msg)?;
         self.emit(Event::MessageNew(msg));
@@ -5721,6 +5729,8 @@ impl Node {
                     status: MessageStatus::Received,
                     created_at: now_ms(),
                     seq: 0,
+                    category_color: None,
+                    category_note: None,
                 };
                 m.seq = self.storage.insert_message(&m)?;
                 self.emit(Event::MessageNew(m));
@@ -5795,6 +5805,8 @@ impl Node {
                     status: MessageStatus::Received,
                     created_at: now_ms(),
                     seq: 0,
+                    category_color: None,
+                    category_note: None,
                 };
                 m.seq = self.storage.insert_message(&m)?;
                 self.emit(Event::MessageNew(m));
@@ -5839,6 +5851,8 @@ impl Node {
                     status: MessageStatus::Received,
                     created_at: now_ms(),
                     seq: 0,
+                    category_color: None,
+                    category_note: None,
                 };
                 m.seq = self.storage.insert_message(&m)?;
                 self.emit(Event::MessageNew(m));
@@ -7673,6 +7687,8 @@ impl Node {
             status: MessageStatus::Sent,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         let qid = q.id.clone();
         q.seq = self.storage.insert_message(&q)?;
@@ -7708,6 +7724,8 @@ impl Node {
             status: MessageStatus::Received,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         a.seq = self.storage.insert_message(&a)?;
         self.emit(Event::MessageNew(a.clone()));
@@ -7773,6 +7791,8 @@ impl Node {
             status: MessageStatus::Received,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         a.seq = self.storage.insert_message(&a)?;
         self.emit(Event::MessageNew(a.clone()));
@@ -7994,6 +8014,8 @@ impl Node {
             status: MessageStatus::Sent,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         user_msg.seq = self.storage.insert_message(&user_msg)?;
         // AI 文本附件落盘 + 登记（v1.0.1）：内容副本存数据目录
@@ -8058,6 +8080,8 @@ impl Node {
             status: MessageStatus::Received,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         ai_msg.seq = self.storage.insert_message(&ai_msg)?;
         self.emit(Event::AiDone {
@@ -8106,6 +8130,8 @@ impl Node {
             status: MessageStatus::Received,
             created_at: now_ms(),
             seq: 0,
+            category_color: None,
+            category_note: None,
         };
         ai_msg.seq = self.storage.insert_message(&ai_msg)?;
         self.emit(Event::AiDone {

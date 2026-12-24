@@ -814,10 +814,11 @@ function buildMessageEl(m, opts = {}) {
   wrap.appendChild(meta);
   row.appendChild(wrap);
   row.addEventListener("contextmenu", (e) => { e.preventDefault(); openMsgMenu(m, e.clientX, e.clientY, !!opts.ai); });
-  // QA 312：整段重铺（bulk）时不逐条拉彩签——2000 次 invoke 的决议
-  // 洪峰会在铺完后集中改 DOM；铺完由 refreshBulkCategoryChips 按
-  // 分类批量补画，只画真有彩签的条目。
-  if (!opts.bulk) refreshMessageCategory(m.id, tagsSpan);
+  // v1.4.1：后端 SQL 查询已 LEFT JOIN message_category 带回 category_color/category_note，
+  // 建行时直接同步画片，消灭打开会话与翻页时的 100 次 N+1 IPC 洪峰与小片迟到抖动。
+  if (m.category_color !== undefined && m.category_color !== null) {
+    paintMessageCategoryChip(m.id, tagsSpan, m.category_color, m.category_note ?? null);
+  }
   return row;
 }
 
@@ -977,6 +978,8 @@ function paintMessageCategoryChip(mid, span, color, note) {
   chip.textContent = catName(color);
   chip.style.borderColor = hex;
   chip.style.color = hex;
+  chip.dataset.color = String(color);
+  chip.dataset.note = note || "";
   chip.title = note
     ? I18N.t("tag.noteClickToChangeTheCategoryRightClickToRenameTheCategory", { note })
     : I18N.t("tag.categoryClickToEditRightClickToRename", { v: catName(color) });
@@ -1056,42 +1059,8 @@ function appendMessage(container, m, renderedSet, opts) {
 /** 唯一的定位链路：切会话→加载消息→滚动到目标→高亮闪烁两次。
  *  colorHex 可选：从某个彩签分类发起的定位（点彩签、悬停列表、分类总览）传该分类颜色，
  *  脉冲高亮就用分类色；引用/搜索/收藏/置顶发起的定位不传，仍用默认蓝色。 */
-/** QA 312：整段重铺后按分类批量补画彩签小片——逐条拉 2000 次
- * get_message_category 的决议洪峰集中改 DOM，改走 9 次分类列表、
- * 只画容器里真有彩签的条目；无彩签的行小片本来就是空的，不用补。
- * QA 328：补画改便宜——一次建行索引 + 直接复用列表返回的分类信息。
- * 旧写法逐条 container.querySelector 扫容器、再逐条调 get_message_category，
- * 彩签一多单次循环就占主线程几十毫秒；新写法 9 次列表调用后零逐条后端调用，
- * 画片按 200 条一片、片间让一帧（4x 节流下单片也远在 100ms 内）。 */
-// QA 328：补画分片大小——单片 200 条同步画片在 4x 节流下约 12ms，留足余量。
-const CHIP_PAINT_CHUNK = 200;
-async function refreshBulkCategoryChips(container, anchorEl = null) {
-  // 一次建行索引：单次扫一遍建 mid→row 的 Map，之后 O(1) 查行。
-  const rowsByMid = new Map();
-  for (const row of container.querySelectorAll("[data-mid]")) rowsByMid.set(row.dataset.mid, row);
-  for (let color = 0; color < CAT_COLORS.length; color++) {
-    let items = [];
-    try { items = await invoke("list_messages_by_category", { color }); } catch (_) { continue; }
-    // 列表返回已带备注（CategorizedMessage.note），颜色即本轮 color：
-    // 直接画片，不再逐条调 get_message_category。
-    for (let k = 0; k < items.length; k += CHIP_PAINT_CHUNK) {
-      const slice = items.slice(k, k + CHIP_PAINT_CHUNK);
-      // v1.4.0：定位落点期间传入 anchorEl，给目标上方行画彩签小片撑高行高时同步补偿
-      // scrollTop，避免定位完成后目标气泡被小片顶偏。
-      locatePreserveAnchor(container, anchorEl, () => {
-        for (const it of slice) {
-          const row = rowsByMid.get(it.message.id);
-          if (!row || !row.isConnected) continue;
-          const span = row.querySelector(".msg-tags");
-          if (span) paintMessageCategoryChip(it.message.id, span, color, it.note ?? null);
-        }
-      });
-      if (k + CHIP_PAINT_CHUNK < items.length) {
-        await new Promise((r) => requestAnimationFrame(r));
-      }
-    }
-  }
-}
+// v1.4.1：后端 SQL 查询已 LEFT JOIN message_category 带回 category_color/category_note，
+// 建行时同步画片，不再需要旧版冷定位后的 9 次全库分类扫描（refreshBulkCategoryChips）。
 
 // QA 325：定位先挂窗口——目标前后各 60 行（约 121 行，够一屏加滚动余量），
 // 挂到目标行立刻跳过去，其余行后台补。整段铺完再滚是卡顿主因（2000 条分片
@@ -1281,31 +1250,93 @@ async function locateMessage(conversationId, messageId, colorHex) {
   const myGen = (state.locateGen = (state.locateGen || 0) + 1);
   state.locateInProgress = true;
   try {
-    // ㉕：定位到非当前打开的 AI 会话时先认领它，否则界面显示的是这个
-    // 会话的消息、发送却落进另一个会话（串话）
+    // ㉕ / v1.4.1：定位到非当前打开的会话时先认领它（AI 与设备会话同口径），
+    // 否则界面显示的是目标会话的消息，顶栏标题、草稿、置顶栏与后续发送却仍指着旧会话（串话）。
+    let peerSwitched = false;
     if (isAi && conversationId !== state.aiConvId) {
       state.aiConvId = conversationId;
+      state.renderedAi.clear();
+    } else if (!isAi && conversationId && conversationId !== state.peerConvId) {
+      state.peerConvId = conversationId;
+      state.peerConvTitle = "";
+      state.renderedChat.clear();
+      state.replyTo = null;
+      const rbar = $("reply-bar");
+      if (rbar) rbar.classList.add("hidden");
+      peerSwitched = true;
     }
     // 入口模型定版：定位直达同样是「明确打开详情」，置旗供切回恢复
     if (!isAi) state.chatDetailOpen = true;
     switchView(isAi ? "ai" : "chat");
     if (isAi) loadAiConversations();
+    if (peerSwitched) {
+      try {
+        const convs = await invoke("list_conversations");
+        if (myGen !== state.locateGen) return;
+        const conv = Array.isArray(convs) ? convs.find((c) => c.id === conversationId) : null;
+        if (conv) state.peerConvTitle = conv.title || "";
+        const inp = $("input");
+        if (inp) {
+          inp.value = (conv && conv.draft) ? conv.draft : "";
+          if (typeof autoGrow === "function") autoGrow(inp);
+        }
+      } catch (_) { /* 忽略：标题稍后由 loadConversations 补齐 */ }
+      if (typeof syncPeerHead === "function") syncPeerHead();
+      if (typeof loadConversations === "function") loadConversations();
+    }
     // v1.4.0：等置顶栏显隐落定再定位滚动，避免跳转途中 #pin-bar 撑开/收起改变容器高度
-    await refreshPinBar();
+    await Promise.all([
+      refreshPinBar(),
+      (typeof refreshFavIds === "function" && (!state.favIds || state.favIds.size === 0))
+        ? refreshFavIds()
+        : Promise.resolve(),
+      (isAi && typeof refreshAiAttMap === "function")
+        ? refreshAiAttMap()
+        : Promise.resolve(),
+    ]);
     if (myGen !== state.locateGen) return;
     const container = isAi ? $("ai-messages") : $("messages");
     const set = isAi ? state.renderedAi : state.renderedChat;
     if (!set.has(messageId)) {
-      const msgs = await invoke("list_messages", { conversationId, limit: 2000 });
+      // v1.4.1：按目标消息 seq 窗口直查，突破旧版 limit: 2000 冷定位上限，
+      // 只把前后 LOCATE_WIN 行搬进前端，不再一次性序列化整段数千条历史。
+      let win = null;
+      try {
+        win = await invoke("list_messages_around", {
+          conversationId,
+          messageId,
+          before: LOCATE_WIN,
+          after: LOCATE_WIN,
+        });
+      } catch (_) {
+        // 兼容未实现 list_messages_around 的旧桩：回落到 list_messages 本地切片
+        const legacyMsgs = await invoke("list_messages", { conversationId, limit: 2000 });
+        if (myGen !== state.locateGen) return;
+        const lti = Array.isArray(legacyMsgs) ? legacyMsgs.findIndex((m) => m.id === messageId) : -1;
+        if (lti >= 0) {
+          const lw0 = Math.max(0, lti - LOCATE_WIN);
+          const lw1 = Math.min(legacyMsgs.length, lti + LOCATE_WIN + 1);
+          win = {
+            messages: legacyMsgs.slice(lw0, lw1),
+            target_index: lti - lw0,
+            has_more: lw0 > 0,
+            has_newer: lw1 < legacyMsgs.length,
+          };
+        }
+      }
       if (myGen !== state.locateGen) return;
-      const ti = msgs.findIndex((m) => m.id === messageId);
-      if (ti < 0) return;
+      if (!win || !Array.isArray(win.messages) || !win.messages.length) return;
+      const msgs = win.messages;
+      const ti = typeof win.target_index === "number"
+        ? win.target_index
+        : msgs.findIndex((m) => m.id === messageId);
+      if (ti < 0 || ti >= msgs.length) return;
       set.clear();
-      // QA 325：窗口先挂——目标前后各 LOCATE_WIN 行，其余行后台补。
+      // QA 325：窗口先挂——目标前后各 LOCATE_WIN 行，其余行按需翻页（聊天）或后台补（AI）。
       // v1.4.0：先挂齐 [w0 .. ti + LOCATE_BELOW_READY]（目标下方备足半屏以上内容）
       // 并预热目标邻域，一步精准居中，彻底消除“先卡底再滚回中间”的二次弹跳。
-      const w0 = Math.max(0, ti - LOCATE_WIN);
-      const w1 = Math.min(msgs.length, ti + LOCATE_WIN + 1);
+      const w0 = 0;
+      const w1 = msgs.length;
       const centerReadyEnd = Math.min(w1 - 1, ti + LOCATE_BELOW_READY);
       const warmFrom = Math.max(w0, ti - LOCATE_WARM_RADIUS);
       const warmTo = Math.min(w1 - 1, ti + LOCATE_WARM_RADIUS);
@@ -1360,10 +1391,9 @@ async function locateMessage(conversationId, messageId, colorHex) {
           container.appendChild(frag);
           if (chunkEnd < w1) await new Promise((r) => requestAnimationFrame(r));
         }
-        // ③ 日期点列 + 窗口期彩签装饰：锚定目标行补偿 scrollTop，画小片撑高上方行也不偏。
-        if (!isAi) rebuildDateRailFromMsgs(msgs);
-        if (!isAi) refreshRibbon();
-        await refreshBulkCategoryChips(container, el);
+        // ③ 日期点列 + 彩签条：彩签小片已在建行时随 SQL JOIN 同步画齐，无需再扫 9 次全库。
+        if (!isAi && typeof rebuildDateRailFromServer === "function") rebuildDateRailFromServer(conversationId);
+        if (!isAi && typeof refreshRibbon === "function") refreshRibbon();
         if (myGen !== state.locateGen || !el.isConnected) return;
         // ④ 让一帧排版落定后如有微漂直接锁回中心（不做二次往返平滑滚动）。
         await new Promise((r) => requestAnimationFrame(r));
@@ -1377,78 +1407,108 @@ async function locateMessage(conversationId, messageId, colorHex) {
       }
       // QA 331：落点确认后才启动闪烁，动画完整可见。
       if (el.isConnected) flashLocateTarget(el, colorHex);
-      // ⑤ 后台补行（AI 页）：先补窗下（直接追，不动滚动条），再补窗上（临时容器建片、
-      // 接缝修正、前插加位置补偿；用户滚走了就停，翻页会接着补）。
+      // ⑤ 后台补行（AI 页）：先按页补窗下（直接追，不动滚动条），再按页补窗上
+      // （临时容器建片、接缝修正、前插加位置补偿；用户滚走了就停）。
       // QA 333：聊天页不补行——窗口即全部挂载（目标前后各 LOCATE_WIN 行），
-      // 窗外行留给上下翻页按需取；AI 页没有上下翻页，仍全量补行。
+      // 窗外行留给上下翻页按需取；AI 页没有上下翻页，仍分页补全。
       if (isAi) {
         let expectedTop = container.scrollTop;
-        for (let i = w1; i < msgs.length; i += LOCATE_CHUNK) {
+        let afterSeq = Number(msgs[msgs.length - 1].seq || 0);
+        let moreNewer = !!win.has_newer && afterSeq > 0;
+        while (moreNewer) {
           if (myGen !== state.locateGen) return;
-          const frag = document.createDocumentFragment();
-          for (let j = i; j < Math.min(i + LOCATE_CHUNK, msgs.length); j++) {
-            appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+          let page = [];
+          try {
+            page = await invoke("list_messages_after", { conversationId, after: afterSeq, limit: 200 });
+          } catch (_) { break; }
+          if (myGen !== state.locateGen) return;
+          if (!Array.isArray(page) || !page.length) break;
+          const nextAfter = Number(page[page.length - 1].seq || 0);
+          if (nextAfter <= afterSeq) break;
+          afterSeq = nextAfter;
+          moreNewer = page.length >= 200;
+          for (let i = 0; i < page.length; i += LOCATE_CHUNK) {
+            if (myGen !== state.locateGen) return;
+            const frag = document.createDocumentFragment();
+            for (let j = i; j < Math.min(i + LOCATE_CHUNK, page.length); j++) {
+              appendMessage(frag, page[j], set, { ai: true, bulk: true });
+            }
+            stripChunkLeadingSep(frag, container);
+            container.appendChild(frag);
+            if (i + LOCATE_CHUNK < page.length || moreNewer) {
+              await new Promise((r) => requestAnimationFrame(r));
+            }
           }
-          stripChunkLeadingSep(frag, container);
-          container.appendChild(frag);
-          if (i + LOCATE_CHUNK < msgs.length) await new Promise((r) => requestAnimationFrame(r));
         }
         // QA 328：目标行是否还在视口附近，用 IntersectionObserver 跟踪——
         // 每片调 getBoundingClientRect 会强制整树布局，4x 下单次即可超 100ms，
         // 且漂移每片都发生时 144 片的布局代价会把补行拖到 20 秒以上。
         // 观察器只在窗上补行期间存活，结束后断开；回调是异步的，用户滚走后
         // 最多多补一片才停，无妨。
+        let beforeSeq = Number(msgs[0].seq || 0);
+        let moreOlder = !!win.has_more && beforeSeq > 0;
         let targetNearViewport = true;
         let targetObserver = null;
-        if (el && typeof IntersectionObserver !== "undefined") {
+        if (moreOlder && el && typeof IntersectionObserver !== "undefined") {
           targetObserver = new IntersectionObserver((entries) => {
             for (const en of entries) targetNearViewport = en.isIntersecting;
           }, { root: container, rootMargin: "100% 0px", threshold: 0 });
           targetObserver.observe(el);
         }
-        for (let i = w0 - 1; i >= 0; i -= LOCATE_CHUNK) {
-          if (myGen !== state.locateGen) { if (targetObserver) targetObserver.disconnect(); return; }
-          if (Math.abs(container.scrollTop - expectedTop) > 4) {
-            // QA 328：落点后刷彩签小片会改动视口上方已排版行的高度，滚动锚定
-            // 顶着 scrollTop 走，期望值就对不上了——这不是用户滚走，不许停补。
-            // 只看目标行还在不在视口附近（观察器跟踪，无布局代价）：还在就
-            // 跟跑新期望值继续补，目标已被用户滚出视口才停。
-            if (!targetNearViewport) break;
-            expectedTop = container.scrollTop;
-          }
-          const lo = Math.max(0, i - LOCATE_CHUNK + 1);
-          const tmp = document.createElement("div");
-          for (let j = lo; j <= i; j++) appendMessage(tmp, msgs[j], set, { ai: isAi, bulk: true });
-          // 接缝：与 loadOlderChat 同口径——新片末行与现有首行同日时，摘掉现有多余
-          // 的日期分隔；同发送者 5 分钟内则首行加 grouped。
-          const nextRow = container.querySelector(".msg-row");
-          const rows = tmp.querySelectorAll(".msg-row");
-          const lastNewRow = rows.length ? rows[rows.length - 1] : null;
-          if (lastNewRow && nextRow) {
-            const prevSep = nextRow.previousElementSibling;
-            if (fmtDay(Number(lastNewRow.dataset.ts)) === fmtDay(Number(nextRow.dataset.ts))) {
-              if (prevSep && prevSep.classList.contains("date-sep")) prevSep.remove();
-              if (nextRow.dataset.sender === lastNewRow.dataset.sender
-                && Number(nextRow.dataset.ts) - Number(lastNewRow.dataset.ts) < 5 * 60 * 1000) {
-                nextRow.classList.add("grouped");
+        try {
+          while (moreOlder) {
+            if (myGen !== state.locateGen) return;
+            let page = [];
+            try {
+              page = await invoke("list_messages", { conversationId, before: beforeSeq, limit: 200 });
+            } catch (_) { break; }
+            if (myGen !== state.locateGen) return;
+            if (!Array.isArray(page) || !page.length) break;
+            const nextBefore = Number(page[0].seq || 0);
+            if (nextBefore <= 0 || nextBefore >= beforeSeq) break;
+            beforeSeq = nextBefore;
+            moreOlder = page.length >= 200;
+            let stoppedByUser = false;
+            for (let i = page.length - 1; i >= 0; i -= LOCATE_CHUNK) {
+              if (myGen !== state.locateGen) return;
+              if (Math.abs(container.scrollTop - expectedTop) > 4) {
+                if (!targetNearViewport) { stoppedByUser = true; break; }
+                expectedTop = container.scrollTop;
               }
+              const lo = Math.max(0, i - LOCATE_CHUNK + 1);
+              const tmp = document.createElement("div");
+              for (let j = lo; j <= i; j++) appendMessage(tmp, page[j], set, { ai: true, bulk: true });
+              // 接缝：与 loadOlderChat 同口径——新片末行与现有首行同日时，摘掉现有多余
+              // 的日期分隔；同发送者 5 分钟内则首行加 grouped。
+              const nextRow = container.querySelector(".msg-row");
+              const rows = tmp.querySelectorAll(".msg-row");
+              const lastNewRow = rows.length ? rows[rows.length - 1] : null;
+              if (lastNewRow && nextRow) {
+                const prevSep = nextRow.previousElementSibling;
+                if (fmtDay(Number(lastNewRow.dataset.ts)) === fmtDay(Number(nextRow.dataset.ts))) {
+                  if (prevSep && prevSep.classList.contains("date-sep")) prevSep.remove();
+                  if (nextRow.dataset.sender === lastNewRow.dataset.sender
+                    && Number(nextRow.dataset.ts) - Number(lastNewRow.dataset.ts) < 5 * 60 * 1000) {
+                    nextRow.classList.add("grouped");
+                  }
+                }
+              }
+              const h0 = container.scrollHeight, top0 = container.scrollTop;
+              container.prepend(...tmp.childNodes);
+              expectedTop = top0 + (container.scrollHeight - h0);
+              container.scrollTop = expectedTop;
+              if (lo > 0 || moreOlder) await new Promise((r) => requestAnimationFrame(r));
             }
+            if (stoppedByUser) break;
           }
-          const h0 = container.scrollHeight, top0 = container.scrollTop;
-          container.prepend(...tmp.childNodes);
-          expectedTop = top0 + (container.scrollHeight - h0);
-          container.scrollTop = expectedTop;
-          if (lo > 0) await new Promise((r) => requestAnimationFrame(r));
+        } finally {
+          if (targetObserver) targetObserver.disconnect();
         }
-        if (targetObserver) targetObserver.disconnect();
-        await new Promise((r) => requestAnimationFrame(r));
-        if (myGen !== state.locateGen) return;
-        await refreshBulkCategoryChips(container, targetNearViewport ? el : null);
       } else {
-        // QA 333：窗口边界即翻页边界（w0>0 说明上面还有，w1<msgs.length 说明下面还有）
-        state.chatHasMore = w0 > 0;
-        state.chatHasNewer = w1 < msgs.length;
-        syncBottomBtn();
+        // QA 333 / v1.4.1：窗口边界直接由后端 list_messages_around 给出
+        state.chatHasMore = !!win.has_more;
+        state.chatHasNewer = !!win.has_newer;
+        if (typeof syncBottomBtn === "function") syncBottomBtn();
       }
       return;
     }
@@ -2029,7 +2089,9 @@ function paintDateRail(seen) {
   layoutDateRail();
 }
 
-function rebuildDateRail() {
+let dateRailGen = 0;
+
+function rebuildDateRailFromDom() {
   const rail = $("date-rail");
   if (!rail) return;
   const seen = new Map();
@@ -2042,18 +2104,35 @@ function rebuildDateRail() {
   paintDateRail(seen);
 }
 
-/** QA 325：定位窗口期按整段消息建日期点列——窗口只挂目标附近行，DOM 扫描会缺日期。 */
-function rebuildDateRailFromMsgs(msgs) {
+/** v1.4.1：按后端轻量自然日锚点建全历史日期点列（不再受窗口裁剪或 2000 条限制）。 */
+async function rebuildDateRailFromServer(conversationId) {
   const rail = $("date-rail");
-  if (!rail) return;
-  const seen = new Map();
-  for (const m of msgs) {
-    const ts = Number(m.created_at || 0);
-    if (!ts) continue;
-    const key = new Date(ts).toDateString();
-    if (!seen.has(key)) seen.set(key, { ts, mid: m.id });
+  const convId = conversationId || state.peerConvId;
+  if (!rail || !convId) return;
+  const myGen = ++dateRailGen;
+  try {
+    const anchors = await invoke("list_conversation_day_anchors", { conversationId: convId });
+    if (myGen !== dateRailGen || convId !== state.peerConvId) return;
+    if (!Array.isArray(anchors)) { rebuildDateRailFromDom(); return; }
+    const seen = new Map();
+    for (const a of anchors) {
+      const ts = Number(a.ts || 0);
+      if (!ts || !a.mid) continue;
+      const key = new Date(ts).toDateString();
+      if (!seen.has(key)) seen.set(key, { ts, mid: a.mid });
+    }
+    paintDateRail(seen);
+  } catch (_) {
+    if (myGen === dateRailGen && convId === state.peerConvId) rebuildDateRailFromDom();
   }
-  paintDateRail(seen);
+}
+
+function rebuildDateRail() {
+  if (state.peerConvId) {
+    rebuildDateRailFromServer(state.peerConvId);
+  } else {
+    rebuildDateRailFromDom();
+  }
 }
 window.addEventListener("resize", () => layoutDateRail());
 

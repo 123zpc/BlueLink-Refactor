@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY, kind TEXT, peer_de
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, conversation_id TEXT, sender TEXT, kind TEXT, body TEXT,
     file_id TEXT, reply_to TEXT, status TEXT, created_at INTEGER);
 CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, created_at);
-CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid');
+CREATE INDEX IF NOT EXISTS idx_msg_conv_seq ON messages(conversation_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid', tokenize='trigram');
 CREATE TABLE IF NOT EXISTS tags(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, color INTEGER, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS message_tags(message_id TEXT, tag_id INTEGER, PRIMARY KEY(message_id, tag_id));
 CREATE TABLE IF NOT EXISTS message_marks(message_id TEXT, kind TEXT, created_at INTEGER, PRIMARY KEY(message_id, kind));
@@ -37,6 +38,10 @@ CREATE TABLE IF NOT EXISTS ai_attachments(message_id TEXT, name TEXT, size INTEG
 CREATE INDEX IF NOT EXISTS idx_ai_att_msg ON ai_attachments(message_id);
 INSERT OR IGNORE INTO categories(color,name) VALUES (0,'灰色'),(1,'红色'),(2,'橙色'),(3,'黄色'),(4,'绿色'),(5,'青色'),(6,'蓝色'),(7,'紫色'),(8,'粉色');
 "#;
+
+/// 统一消息投影列（v1.4.1）：LEFT JOIN message_category 一次带回彩签颜色与备注，
+/// 彻底消灭前端开页/翻页时的 100 次 N+1 `get_message_category` IPC。
+const MSG_SELECT: &str = "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at,mc.color,mc.note FROM messages m LEFT JOIN message_category mc ON mc.message_id=m.id";
 
 /// 存储句柄（内部互斥，单连接模型足够桌面端使用）。
 pub struct Storage {
@@ -85,7 +90,36 @@ impl Storage {
             conn: Mutex::new(conn),
         };
         s.migrate_legacy_tags()?;
+        s.migrate_fts_trigram()?;
         Ok(s)
+    }
+
+    /// 一次性迁移（v1.4.1）：将旧版默认 unicode61 分词的 `messages_fts` 升级为
+    /// `tokenize='trigram'` 并重建索引，使 ≥3 字的中英文任意子串搜索真正走 FTS5 索引。
+    fn migrate_fts_trigram(&self) -> Result<(), StorageError> {
+        let mut conn = self.lock();
+        let ddl: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='messages_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if ddl
+            .as_deref()
+            .map(|s| s.to_ascii_lowercase().contains("trigram"))
+            .unwrap_or(false)
+        {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS messages_fts;
+             CREATE VIRTUAL TABLE messages_fts USING fts5(body, content='messages', content_rowid='rowid', tokenize='trigram');
+             INSERT INTO messages_fts(messages_fts) VALUES('rebuild');",
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// 一次性迁移（v2.2）：把旧的自由标签按颜色并入彩签分类——
@@ -223,31 +257,46 @@ impl Storage {
     pub fn insert_message(&self, m: &Message) -> Result<i64, StorageError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
+        if let Ok((old_rowid, old_body)) = tx.query_row(
+            "SELECT rowid, body FROM messages WHERE id=?1",
+            params![m.id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', ?1, ?2)",
+                params![old_rowid, old_body],
+            )?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO messages(id,conversation_id,sender,kind,body,file_id,reply_to,status,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![m.id, m.conversation_id, sender_str(m.sender), msg_kind_str(m.kind), m.body, m.file_id, m.reply_to, status_str(m.status), m.created_at],
         )?;
         let rowid: i64 = tx.last_insert_rowid();
-        if m.kind == MessageKind::Text {
-            tx.execute(
-                "INSERT INTO messages_fts(rowid, body) VALUES(?1, ?2)",
-                params![rowid, m.body],
-            )?;
-        }
+        tx.execute(
+            "INSERT INTO messages_fts(rowid, body) VALUES(?1, ?2)",
+            params![rowid, m.body],
+        )?;
         tx.commit()?;
         Ok(rowid)
     }
 
-    /// 删除一条消息（供 AI 重新生成替换旧回复用），连带清理全文索引与标记。
     /// 删除整个会话及其全部消息（AI 会话删除用）：消息的 FTS、彩签、
-    /// 收藏/置顶附属行一并清掉，不留孤儿。
+    /// 附件、收藏/置顶附属行一并清掉，不留孤儿。
     pub fn delete_conversation(&self, id: &str) -> Result<(), StorageError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        // FTS 清理一条语句完成（评审修正）：旧版先把全部 rowid 拉回
-        // 内存再逐条 DELETE，会话越大越慢。
+        // 外部内容 FTS5 须用专用 'delete' 指令同步，避免损坏倒排索引。
         tx.execute(
-            "DELETE FROM messages_fts WHERE rowid IN (SELECT rowid FROM messages WHERE conversation_id=?1)",
+            "INSERT INTO messages_fts(messages_fts, rowid, body)
+             SELECT 'delete', rowid, body FROM messages WHERE conversation_id=?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM message_category WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?1)",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM ai_attachments WHERE message_id IN (SELECT id FROM messages WHERE conversation_id=?1)",
             params![id],
         )?;
         tx.execute(
@@ -264,16 +313,28 @@ impl Storage {
         Ok(())
     }
 
+    /// 删除一条消息（供 AI 重新生成替换旧回复用），连带清理全文索引与附属标记。
     pub fn delete_message(&self, id: &str) -> Result<(), StorageError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
-        if let Ok(rowid) =
-            tx.query_row("SELECT rowid FROM messages WHERE id=?1", params![id], |r| {
-                r.get::<_, i64>(0)
-            })
-        {
-            tx.execute("DELETE FROM messages_fts WHERE rowid=?1", params![rowid])?;
+        if let Ok((rowid, body)) = tx.query_row(
+            "SELECT rowid, body FROM messages WHERE id=?1",
+            params![id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', ?1, ?2)",
+                params![rowid, body],
+            )?;
         }
+        tx.execute(
+            "DELETE FROM message_category WHERE message_id=?1",
+            params![id],
+        )?;
+        tx.execute(
+            "DELETE FROM ai_attachments WHERE message_id=?1",
+            params![id],
+        )?;
         tx.execute("DELETE FROM message_tags WHERE message_id=?1", params![id])?;
         tx.execute("DELETE FROM message_marks WHERE message_id=?1", params![id])?;
         tx.execute("DELETE FROM messages WHERE id=?1", params![id])?;
@@ -295,16 +356,32 @@ impl Storage {
     }
 
     /// 只更新消息正文（图片组接收端逐张追加清单用）：不动 rowid，
-    /// 消息的落库序号（显示顺序）保持首次插入时的位置。
+    /// 消息的落库序号（显示顺序）保持首次插入时的位置，同时同步 FTS5 索引。
     pub fn update_message_body(&self, id: &str, body: &str) -> Result<(), StorageError> {
-        let conn = self.lock();
-        conn.execute("UPDATE messages SET body=?2 WHERE id=?1", params![id, body])?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        if let Ok((rowid, old_body)) = tx.query_row(
+            "SELECT rowid, body FROM messages WHERE id=?1",
+            params![id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        ) {
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts, rowid, body) VALUES('delete', ?1, ?2)",
+                params![rowid, old_body],
+            )?;
+            tx.execute("UPDATE messages SET body=?2 WHERE id=?1", params![id, body])?;
+            tx.execute(
+                "INSERT INTO messages_fts(rowid, body) VALUES(?1, ?2)",
+                params![rowid, body],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
     pub fn get_message(&self, id: &str) -> Result<Option<Message>, StorageError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare("SELECT rowid,id,conversation_id,sender,kind,body,file_id,reply_to,status,created_at FROM messages WHERE id=?1")?;
+        let mut stmt = conn.prepare(&format!("{MSG_SELECT} WHERE m.id=?1"))?;
         let mut rows = stmt.query_map(params![id], map_message)?;
         match rows.next() {
             Some(r) => Ok(Some(r?)),
@@ -335,9 +412,9 @@ impl Storage {
         limit: i64,
     ) -> Result<Vec<Message>, StorageError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT rowid,id,conversation_id,sender,kind,body,file_id,reply_to,status,created_at FROM messages
-             WHERE conversation_id=?1 AND (?2 IS NULL OR rowid<?2) ORDER BY rowid DESC LIMIT ?3")?;
+        let mut stmt = conn.prepare(&format!(
+            "{MSG_SELECT} WHERE m.conversation_id=?1 AND (?2 IS NULL OR m.rowid<?2) ORDER BY m.rowid DESC LIMIT ?3"
+        ))?;
         let rows = stmt.query_map(params![conversation_id, before, limit], map_message)?;
         let mut v: Vec<Message> = rows.collect::<Result<_, _>>()?;
         v.reverse();
@@ -353,12 +430,99 @@ impl Storage {
         limit: i64,
     ) -> Result<Vec<Message>, StorageError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT rowid,id,conversation_id,sender,kind,body,file_id,reply_to,status,created_at FROM messages
-             WHERE conversation_id=?1 AND rowid>?2 ORDER BY rowid ASC LIMIT ?3")?;
+        let mut stmt = conn.prepare(&format!(
+            "{MSG_SELECT} WHERE m.conversation_id=?1 AND m.rowid>?2 ORDER BY m.rowid ASC LIMIT ?3"
+        ))?;
         let rows = stmt.query_map(params![conversation_id, after, limit], map_message)?;
         let v: Vec<Message> = rows.collect::<Result<_, _>>()?;
         Ok(v)
+    }
+
+    /// 围绕目标消息的定位窗口查询（v1.4.1）：突破原 2000 条冷定位上限，
+    /// 直接按目标 rowid 各向前/向后多取 1 条算出精确边界，仅传回窗口内行。
+    pub fn list_messages_around(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+        before: i64,
+        after: i64,
+    ) -> Result<Option<MessageWindow>, StorageError> {
+        let before = before.max(0);
+        let after = after.max(0);
+        let conn = self.lock();
+        let target_rowid: Option<i64> = conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE id=?1 AND conversation_id=?2",
+                params![message_id, conversation_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let Some(target_rowid) = target_rowid else {
+            return Ok(None);
+        };
+
+        let mut stmt_older = conn.prepare(&format!(
+            "{MSG_SELECT} WHERE m.conversation_id=?1 AND m.rowid<?2 ORDER BY m.rowid DESC LIMIT ?3"
+        ))?;
+        let mut older: Vec<Message> = stmt_older
+            .query_map(
+                params![conversation_id, target_rowid, before + 1],
+                map_message,
+            )?
+            .collect::<Result<_, _>>()?;
+        let has_more = older.len() > before as usize;
+        if has_more {
+            older.truncate(before as usize);
+        }
+        older.reverse();
+
+        let mut stmt_newer = conn.prepare(&format!(
+            "{MSG_SELECT} WHERE m.conversation_id=?1 AND m.rowid>=?2 ORDER BY m.rowid ASC LIMIT ?3"
+        ))?;
+        let mut from_target: Vec<Message> = stmt_newer
+            .query_map(
+                params![conversation_id, target_rowid, after + 2],
+                map_message,
+            )?
+            .collect::<Result<_, _>>()?;
+        let has_newer = from_target.len() > (after + 1) as usize;
+        if has_newer {
+            from_target.truncate((after + 1) as usize);
+        }
+
+        let target_index = older.len();
+        older.append(&mut from_target);
+        Ok(Some(MessageWindow {
+            messages: older,
+            target_index,
+            has_more,
+            has_newer,
+        }))
+    }
+
+    /// 会话自然日锚点列表（v1.4.1）：按本机时区每日取首条消息 `(ts, mid)`，
+    /// 供日期点列展示全历史日期而无需拉回整段消息正文。
+    pub fn list_conversation_day_anchors(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<DayAnchor>, StorageError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT created_at, id FROM messages
+             WHERE rowid IN (
+               SELECT MIN(rowid) FROM messages
+               WHERE conversation_id=?1 AND created_at > 0
+               GROUP BY date(created_at / 1000, 'unixepoch', 'localtime')
+             )
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], |r| {
+            Ok(DayAnchor {
+                ts: r.get(0)?,
+                mid: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// AI 文本附件（v1.0.1）：登记一条附件（内容文件已由 services 落盘）。
@@ -419,21 +583,35 @@ impl Storage {
     }
 
     /// 子串搜索，返回命中消息（按时间倒序，上限 200）。
-    /// 不用 FTS5：默认 unicode61 分词器把整段中文当一个词条，
-    /// 搜「复验」匹配不到「重建后复验消息」；本地消息量小，LIKE 子串匹配更符合聊天搜索预期。
+    /// v1.4.1：≥3 字符走 FTS5 `trigram` 倒排索引（中英文任意子串 O(log N) 精确匹配，
+    /// 异常时自动回退 LIKE）；1–2 字符短词不足 3-gram，走转义 LIKE 子串扫描。
     pub fn search_messages(&self, query: &str) -> Result<Vec<Message>, StorageError> {
         let conn = self.lock();
-        // 转义 LIKE 通配符，用户输入按字面子串匹配
+        if query.chars().count() >= 3 && !query.contains('\0') {
+            let fts_phrase = format!("\"{}\"", query.replace('"', "\"\""));
+            let sql = "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at,mc.color,mc.note
+                       FROM messages_fts f
+                       JOIN messages m ON m.rowid = f.rowid
+                       LEFT JOIN message_category mc ON mc.message_id = m.id
+                       WHERE messages_fts MATCH ?1
+                       ORDER BY m.created_at DESC, m.rowid DESC LIMIT 200";
+            if let Ok(mut stmt) = conn.prepare(sql) {
+                if let Ok(rows) = stmt.query_map(params![fts_phrase], map_message) {
+                    if let Ok(v) = rows.collect::<Result<Vec<_>, _>>() {
+                        return Ok(v);
+                    }
+                }
+            }
+        }
+        // 短词（<3 字）或兜底：转义 LIKE 通配符，按字面子串匹配
         let escaped = query
             .replace('\\', "\\\\")
             .replace('%', "\\%")
             .replace('_', "\\_");
         let pattern = format!("%{escaped}%");
-        let mut stmt = conn.prepare(
-            "SELECT rowid,id,conversation_id,sender,kind,body,file_id,reply_to,status,created_at
-             FROM messages
-             WHERE body LIKE ?1 ESCAPE '\\' ORDER BY created_at DESC, rowid DESC LIMIT 200",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{MSG_SELECT} WHERE m.body LIKE ?1 ESCAPE '\\' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 200"
+        ))?;
         let rows = stmt.query_map(params![pattern], map_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -509,8 +687,9 @@ impl Storage {
     pub fn list_messages_by_tag(&self, tag_name: &str) -> Result<Vec<Message>, StorageError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at
+            "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at,mc.color,mc.note
              FROM messages m JOIN message_tags mt ON mt.message_id=m.id JOIN tags t ON t.id=mt.tag_id
+             LEFT JOIN message_category mc ON mc.message_id=m.id
              WHERE t.name=?1 COLLATE NOCASE ORDER BY m.created_at, m.rowid")?;
         let rows = stmt.query_map(params![tag_name], map_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -598,14 +777,14 @@ impl Storage {
     ) -> Result<Vec<CategorizedMessage>, StorageError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at, mc.note
+            "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at,mc.color,mc.note
              FROM messages m JOIN message_category mc ON mc.message_id=m.id
              WHERE mc.color=?1 ORDER BY m.created_at, m.rowid",
         )?;
         let rows = stmt.query_map(params![color], |r| {
             Ok(CategorizedMessage {
                 message: map_message(r)?,
-                note: r.get(10)?,
+                note: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -639,8 +818,10 @@ impl Storage {
     pub fn list_marked(&self, kind: MarkKind) -> Result<Vec<Message>, StorageError> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at
-             FROM messages m JOIN message_marks mk ON mk.message_id=m.id WHERE mk.kind=?1 ORDER BY m.created_at, m.rowid")?;
+            "SELECT m.rowid,m.id,m.conversation_id,m.sender,m.kind,m.body,m.file_id,m.reply_to,m.status,m.created_at,mc.color,mc.note
+             FROM messages m JOIN message_marks mk ON mk.message_id=m.id
+             LEFT JOIN message_category mc ON mc.message_id=m.id
+             WHERE mk.kind=?1 ORDER BY m.created_at, m.rowid")?;
         let rows = stmt.query_map(params![kind.as_str()], map_message)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -1108,6 +1289,12 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
             _ => MessageStatus::Received,
         },
         created_at: r.get(9)?,
+        category_color: r
+            .get::<_, Option<i64>>(10)
+            .ok()
+            .flatten()
+            .and_then(|c| u8::try_from(c).ok()),
+        category_note: r.get::<_, Option<String>>(11).ok().flatten(),
     })
 }
 
@@ -1142,6 +1329,8 @@ mod tests {
             status: MessageStatus::Sent,
             created_at: ts,
             seq: 0,
+            category_color: None,
+            category_note: None,
         }
     }
 
@@ -1473,5 +1662,114 @@ mod tests {
         );
         let next3 = s.list_messages_after(&c.id, next2[1].seq, 2).unwrap();
         assert!(next3.is_empty());
+    }
+
+    #[test]
+    fn list_messages_around_beyond_2000_and_category_join() {
+        let (s, c) = 准备();
+        for i in 0..2300 {
+            s.insert_message(&消息(
+                &format!("m{i}"),
+                &c.id,
+                &format!("历史消息第{i}条"),
+                1_700_000_000_000 + i * 1000,
+            ))
+            .unwrap();
+        }
+        // 给超出 2000 条旧历史里的 m42 挂彩签，验证窗口查询突破 2000 上限且一次带回彩签
+        s.set_message_category("m42", Some((3, Some("重点条目".into()))))
+            .unwrap();
+        let win = s
+            .list_messages_around(&c.id, "m42", 10, 15)
+            .unwrap()
+            .expect("目标窗口存在");
+        assert_eq!(win.target_index, 10);
+        assert_eq!(win.messages.len(), 26);
+        assert!(win.has_more);
+        assert!(win.has_newer);
+        assert_eq!(win.messages[0].id, "m32");
+        assert_eq!(win.messages[win.target_index].id, "m42");
+        assert_eq!(win.messages[win.target_index].category_color, Some(3));
+        assert_eq!(
+            win.messages[win.target_index].category_note.as_deref(),
+            Some("重点条目")
+        );
+        assert_eq!(win.messages[25].id, "m57");
+
+        // 边界：首条无 has_more，末条无 has_newer
+        let head = s.list_messages_around(&c.id, "m0", 10, 5).unwrap().unwrap();
+        assert_eq!(head.target_index, 0);
+        assert!(!head.has_more);
+        assert!(head.has_newer);
+        let tail = s
+            .list_messages_around(&c.id, "m2299", 5, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail.target_index, 5);
+        assert!(tail.has_more);
+        assert!(!tail.has_newer);
+
+        // 正常分页 list_messages 也必须带回 category_color / category_note
+        let page = s
+            .list_messages(&c.id, Some(head.messages[1].seq + 50), 20)
+            .unwrap();
+        let hit = page.iter().find(|m| m.id == "m42").expect("m42 在分页中");
+        assert_eq!(hit.category_color, Some(3));
+        assert_eq!(hit.category_note.as_deref(), Some("重点条目"));
+    }
+
+    #[test]
+    fn list_conversation_day_anchors_groups_by_day() {
+        let (s, c) = 准备();
+        let day_ms = 86_400_000i64;
+        let base = 1_700_000_000_000i64;
+        s.insert_message(&消息("d1_a", &c.id, "第一天甲", base))
+            .unwrap();
+        s.insert_message(&消息("d1_b", &c.id, "第一天乙", base + 60_000))
+            .unwrap();
+        s.insert_message(&消息("d2_a", &c.id, "第二天甲", base + day_ms))
+            .unwrap();
+        s.insert_message(&消息("d3_a", &c.id, "第三天甲", base + 2 * day_ms))
+            .unwrap();
+        let anchors = s.list_conversation_day_anchors(&c.id).unwrap();
+        assert_eq!(anchors.len(), 3);
+        assert_eq!(anchors[0].mid, "d1_a");
+        assert_eq!(anchors[1].mid, "d2_a");
+        assert_eq!(anchors[2].mid, "d3_a");
+    }
+
+    #[test]
+    fn fts5_trigram_search_and_legacy_migration() {
+        // 1) 模拟旧版无 trigram 的磁盘库，重新 Storage::open 必须无损迁移为 trigram
+        let tmp = std::env::temp_dir().join(format!("bluelink_fts_mig_{}.db", now_ms()));
+        let path = tmp.to_string_lossy().to_string();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE messages(id TEXT PRIMARY KEY, conversation_id TEXT, sender TEXT, kind TEXT, body TEXT, file_id TEXT, reply_to TEXT, status TEXT, created_at INTEGER);
+                 CREATE VIRTUAL TABLE messages_fts USING fts5(body, content='messages', content_rowid='rowid');
+                 INSERT INTO messages VALUES('old1','c1','me','text','旧版重建后复验消息',NULL,NULL,'sent',1000);
+                 INSERT INTO messages_fts(rowid, body) SELECT rowid, body FROM messages;",
+            )
+            .unwrap();
+        }
+        let s = Storage::open(&path).unwrap();
+        // ≥3 字符走 trigram 命中旧记录
+        let h3 = s.search_messages("建后复").unwrap();
+        assert_eq!(h3.len(), 1);
+        assert_eq!(h3[0].id, "old1");
+        // 2 字符走 LIKE 回退同样命中
+        let h2 = s.search_messages("复验").unwrap();
+        assert_eq!(h2.len(), 1);
+        // 更新正文与删除消息后，FTS5 索引保持一致不损坏
+        s.update_message_body("old1", "更新后的测试正文Alpha")
+            .unwrap();
+        assert!(s.search_messages("建后复").unwrap().is_empty());
+        assert_eq!(s.search_messages("测试正文").unwrap().len(), 1);
+        assert_eq!(s.search_messages("alpha").unwrap().len(), 1);
+        s.delete_message("old1").unwrap();
+        assert!(s.search_messages("测试正文").unwrap().is_empty());
+        drop(s);
+        let _ = std::fs::remove_file(&path);
     }
 }
