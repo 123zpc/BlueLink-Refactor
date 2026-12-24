@@ -1065,7 +1065,7 @@ function appendMessage(container, m, renderedSet, opts) {
  * 画片按 200 条一片、片间让一帧（4x 节流下单片也远在 100ms 内）。 */
 // QA 328：补画分片大小——单片 200 条同步画片在 4x 节流下约 12ms，留足余量。
 const CHIP_PAINT_CHUNK = 200;
-async function refreshBulkCategoryChips(container) {
+async function refreshBulkCategoryChips(container, anchorEl = null) {
   // 一次建行索引：单次扫一遍建 mid→row 的 Map，之后 O(1) 查行。
   const rowsByMid = new Map();
   for (const row of container.querySelectorAll("[data-mid]")) rowsByMid.set(row.dataset.mid, row);
@@ -1076,12 +1076,16 @@ async function refreshBulkCategoryChips(container) {
     // 直接画片，不再逐条调 get_message_category。
     for (let k = 0; k < items.length; k += CHIP_PAINT_CHUNK) {
       const slice = items.slice(k, k + CHIP_PAINT_CHUNK);
-      for (const it of slice) {
-        const row = rowsByMid.get(it.message.id);
-        if (!row || !row.isConnected) continue;
-        const span = row.querySelector(".msg-tags");
-        if (span) paintMessageCategoryChip(it.message.id, span, color, it.note ?? null);
-      }
+      // v1.4.0：定位落点期间传入 anchorEl，给目标上方行画彩签小片撑高行高时同步补偿
+      // scrollTop，避免定位完成后目标气泡被小片顶偏。
+      locatePreserveAnchor(container, anchorEl, () => {
+        for (const it of slice) {
+          const row = rowsByMid.get(it.message.id);
+          if (!row || !row.isConnected) continue;
+          const span = row.querySelector(".msg-tags");
+          if (span) paintMessageCategoryChip(it.message.id, span, color, it.note ?? null);
+        }
+      });
       if (k + CHIP_PAINT_CHUNK < items.length) {
         await new Promise((r) => requestAnimationFrame(r));
       }
@@ -1100,51 +1104,136 @@ const LOCATE_WIN = 60;
 // 代价是片数翻倍、补行总耗时略增（4x 下约 +3 秒），落点与窗口行不受影响
 // （目标行仍在窗口内优先挂上）。
 const LOCATE_CHUNK = 5;
+// v1.4.0：冷定位先挂到目标下方足量行再居中（避免目标排在末尾、下方无内容被迫卡底再弹回）
+const LOCATE_BELOW_READY = 14;
+// v1.4.0：预热目标行前后各 N 行（覆盖落点视口及上沿缓冲，消除 content-visibility 估高漂移）
+const LOCATE_WARM_RADIUS = 16;
 
-/** QA 325：等滚动落定再量落点——旧的“连续 3 帧 scrollTop 不变”在平滑滚动的
- * 缓动起步段（每帧移动 <1px）会误判已落定，量到动画中途的错数再滚一次。
- * 改走 scrollend 事件（Chromium 114+，WebView2 具备）+ 120ms 无滚动事件
- * 兜底 + 150ms 无滚动放行（jsdom 里无真实滚动，靠超时放行）。 */
-async function waitScrollSettled(container) {
-  return new Promise((resolve) => {
-    let done = false;
-    let idleTimer = null;
-    const noMoveTimer = setTimeout(finish, 150);
-    const cleanup = () => {
-      clearTimeout(noMoveTimer);
-      if (idleTimer) clearTimeout(idleTimer);
-      container.removeEventListener("scrollend", onScrollEnd);
-      container.removeEventListener("scroll", onScroll);
-    };
-    function finish() {
-      if (done) return;
-      done = true;
-      cleanup();
-      resolve();
+function locateCenterGoal(container, el) {
+  const er = el.getBoundingClientRect();
+  const cr = container.getBoundingClientRect();
+  const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+  const raw = container.scrollTop + (er.top + er.height / 2) - (cr.top + cr.height / 2);
+  return Math.max(0, Math.min(maxTop, raw));
+}
+
+function locatePreserveAnchor(container, anchor, fn) {
+  if (!anchor || !anchor.isConnected) { fn(); return; }
+  const y0 = anchor.getBoundingClientRect().top;
+  fn();
+  const y1 = anchor.getBoundingClientRect().top;
+  const diff = y1 - y0;
+  if (Math.abs(diff) > 0.5) container.scrollTop += diff;
+}
+
+function locateFindViewportAnchor(container) {
+  const cr = container.getBoundingClientRect();
+  if (cr.height <= 0) return null;
+  for (const row of container.children) {
+    if (!row.classList || !row.classList.contains("msg-row")) continue;
+    const r = row.getBoundingClientRect();
+    if (r.height > 0 && r.bottom > cr.top + 1) return row;
+  }
+  return null;
+}
+
+function locateWarmNeighborhood(container, el, radius = LOCATE_WARM_RADIUS, anchor = null) {
+  const rows = [];
+  let cur = el;
+  for (let i = 0; i < radius && cur; i++) {
+    cur = cur.previousElementSibling;
+    while (cur && (!cur.classList || !cur.classList.contains("msg-row"))) cur = cur.previousElementSibling;
+    if (cur) rows.push(cur);
+  }
+  rows.push(el);
+  cur = el;
+  for (let i = 0; i < radius && cur; i++) {
+    cur = cur.nextElementSibling;
+    while (cur && (!cur.classList || !cur.classList.contains("msg-row"))) cur = cur.nextElementSibling;
+    if (cur) rows.push(cur);
+  }
+  const added = [];
+  locatePreserveAnchor(container, anchor || locateFindViewportAnchor(container), () => {
+    for (const r of rows) {
+      if (!r.classList.contains("locate-warm")) {
+        r.classList.add("locate-warm");
+        added.push(r);
+      }
     }
-    function onScrollEnd() { finish(); }
-    function onScroll() {
-      clearTimeout(noMoveTimer);
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(finish, 120);
-    }
-    container.addEventListener("scrollend", onScrollEnd);
-    container.addEventListener("scroll", onScroll);
+  });
+  return added;
+}
+
+function locateReleaseWarm(container, added, anchorEl) {
+  if (!added || !added.length) return;
+  locatePreserveAnchor(container, anchorEl, () => {
+    for (const r of added) r.classList.remove("locate-warm");
   });
 }
 
-/** QA 325：落点复核——落定后量一次，仍偏 48px 以上才补滚一次（最多两轮）。
- * 准了不再滚。 */
-async function correctLocateOffset(container, el) {
-  for (let round = 0; round < 2; round++) {
-    await waitScrollSettled(container);
-    if (!el.isConnected) return;
-    const r = el.getBoundingClientRect(), cr = container.getBoundingClientRect();
-    const off = (r.top + r.height / 2) - (cr.top + cr.height / 2);
-    if (Math.abs(off) <= 48) return;
-    el.scrollIntoView({ block: "center", behavior: "smooth" });
+/** v1.4.0：实时跟踪目标中心的单程平滑滚动，根除“先滚动过一点，再滚动回来”：
+ * 1) 滚动前预热目标及前后 16 行真实高度（.locate-warm，锚定当前视口不闪）；
+ * 2) 滚动期临时关闭 overflowAnchor，避免浏览器原生锚定中途抢 scrollTop；
+ * 3) 每帧按实时残余距离 dy = clampedGoal - scrollTop 推进 step = dy * (1 - sCur/sPrev)
+ *    （s(u) = (1-u)^3 三次 ease-out），沿途跳过行解跳过变矮/变高时实时收敛，绝不过冲回弹。 */
+async function smoothCenterElement(container, el, myGen) {
+  if (!el || !el.isConnected || myGen !== state.locateGen) return;
+  const prevAnchor = container.style.overflowAnchor;
+  container.style.overflowAnchor = "none";
+  const warmed = locateWarmNeighborhood(container, el, LOCATE_WARM_RADIUS);
+  let aborted = false;
+  const onUserScroll = () => { aborted = true; };
+  container.addEventListener("wheel", onUserScroll, { passive: true });
+  container.addEventListener("touchstart", onUserScroll, { passive: true });
+  container.addEventListener("pointerdown", onUserScroll, { passive: true });
+  try {
+    const initGoal = locateCenterGoal(container, el);
+    const absInit = Math.abs(initGoal - container.scrollTop);
+    const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (absInit <= 1 || reduced || container.clientHeight <= 0) {
+      if (absInit > 0.5) container.scrollTop = initGoal;
+      return;
+    }
+    const dur = Math.max(240, Math.min(420, 200 + Math.sqrt(absInit) * 4.5));
+    const t0 = performance.now();
+    let sPrev = 1;
+    await new Promise((resolve) => {
+      const step = (now) => {
+        if (aborted || myGen !== state.locateGen || !el.isConnected) { resolve(); return; }
+        const u = Math.max(0, Math.min(1, (now - t0) / dur));
+        const rem = 1 - u;
+        const sCur = rem * rem * rem;
+        const goal = locateCenterGoal(container, el);
+        const dy = goal - container.scrollTop;
+        if (u >= 1 || Math.abs(dy) <= 0.8) {
+          container.scrollTop = goal;
+          resolve();
+          return;
+        }
+        const alpha = sPrev > 1e-6 ? Math.max(0, Math.min(1, 1 - sCur / sPrev)) : 1;
+        sPrev = sCur;
+        container.scrollTop += dy * alpha;
+        requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    });
+    if (!aborted && myGen === state.locateGen && el.isConnected) {
+      await new Promise((r) => requestAnimationFrame(r));
+      if (!aborted && myGen === state.locateGen && el.isConnected) {
+        const finalGoal = locateCenterGoal(container, el);
+        if (Math.abs(finalGoal - container.scrollTop) > 1) container.scrollTop = finalGoal;
+      }
+    }
+  } finally {
+    container.removeEventListener("wheel", onUserScroll);
+    container.removeEventListener("touchstart", onUserScroll);
+    container.removeEventListener("pointerdown", onUserScroll);
+    const releaseAnchor = (aborted || myGen !== state.locateGen)
+      ? locateFindViewportAnchor(container)
+      : el;
+    locateReleaseWarm(container, warmed, releaseAnchor);
+    container.style.overflowAnchor = prevAnchor;
   }
-  await waitScrollSettled(container);
 }
 
 /** QA 328：去掉 chunk 片段领头的假日期分隔——片段是脱离文档的临时容器，
@@ -1201,6 +1290,9 @@ async function locateMessage(conversationId, messageId, colorHex) {
     if (!isAi) state.chatDetailOpen = true;
     switchView(isAi ? "ai" : "chat");
     if (isAi) loadAiConversations();
+    // v1.4.0：等置顶栏显隐落定再定位滚动，避免跳转途中 #pin-bar 撑开/收起改变容器高度
+    await refreshPinBar();
+    if (myGen !== state.locateGen) return;
     const container = isAi ? $("ai-messages") : $("messages");
     const set = isAi ? state.renderedAi : state.renderedChat;
     if (!set.has(messageId)) {
@@ -1209,64 +1301,86 @@ async function locateMessage(conversationId, messageId, colorHex) {
       const ti = msgs.findIndex((m) => m.id === messageId);
       if (ti < 0) return;
       set.clear();
-      // QA 325：窗口先挂——目标前后各 LOCATE_WIN 行，目标行一挂上立刻跳过去，
-      // 其余行后台补。整段铺完再滚是卡顿主因（见 analysis.md）。
+      // QA 325：窗口先挂——目标前后各 LOCATE_WIN 行，其余行后台补。
+      // v1.4.0：先挂齐 [w0 .. ti + LOCATE_BELOW_READY]（目标下方备足半屏以上内容）
+      // 并预热目标邻域，一步精准居中，彻底消除“先卡底再滚回中间”的二次弹跳。
       const w0 = Math.max(0, ti - LOCATE_WIN);
       const w1 = Math.min(msgs.length, ti + LOCATE_WIN + 1);
+      const centerReadyEnd = Math.min(w1 - 1, ti + LOCATE_BELOW_READY);
+      const warmFrom = Math.max(w0, ti - LOCATE_WARM_RADIUS);
+      const warmTo = Math.min(w1 - 1, ti + LOCATE_WARM_RADIUS);
+      const coldWarmed = [];
       container.innerHTML = "";
-      // ① 上半窗（含目标行）：逐片直追到活容器（接缝由 appendMessage 的末行
-      // 扫描保证），目标行一到立刻跳过去。
       let el = null;
-      for (let i = w0; i <= ti; i += LOCATE_CHUNK) {
-        if (myGen !== state.locateGen) return;
-        const frag = document.createDocumentFragment();
-        for (let j = i; j < Math.min(i + LOCATE_CHUNK, ti + 1); j++) {
-          appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
-        }
-        stripChunkLeadingSep(frag, container);
-        container.appendChild(frag);
-        if (i + LOCATE_CHUNK > ti) {
-          el = container.querySelector(`[data-mid="${messageId}"]`);
-          if (el) {
-            // 瞬切：125k px 的平滑滚动实测是每帧 6k px 的跳帧，根本不是平滑；
-            // 短距补滚才用平滑（见落点复核）。闪烁不在这里启动（QA 331）——
-            // 动画 1.2 秒会在后几步里播完，落点定下来时已看不到。
-            el.scrollIntoView({ block: "center", behavior: "auto" });
-            closeDrawer();
+      const prevAnchor = container.style.overflowAnchor;
+      container.style.overflowAnchor = "none";
+      try {
+        // ① 上半窗 + 目标下方首批行：挂齐后立刻精准居中并收抽屉。
+        for (let i = w0; i <= centerReadyEnd; i += LOCATE_CHUNK) {
+          if (myGen !== state.locateGen) return;
+          const frag = document.createDocumentFragment();
+          const chunkEnd = Math.min(i + LOCATE_CHUNK, centerReadyEnd + 1);
+          for (let j = i; j < chunkEnd; j++) {
+            appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+            if (j >= warmFrom && j <= warmTo) {
+              const row = frag.lastElementChild;
+              if (row && row.classList && row.classList.contains("msg-row")) {
+                row.classList.add("locate-warm");
+                coldWarmed.push(row);
+              }
+            }
           }
-          break;
+          stripChunkLeadingSep(frag, container);
+          container.appendChild(frag);
+          if (chunkEnd <= centerReadyEnd) {
+            await new Promise((r) => requestAnimationFrame(r));
+          }
         }
-        await new Promise((r) => requestAnimationFrame(r));
-      }
-      if (!el) return;
-      // ② 下半窗：直接追到活容器里（接缝同上）。
-      for (let i = ti + 1; i < w1; i += LOCATE_CHUNK) {
         if (myGen !== state.locateGen) return;
-        const frag = document.createDocumentFragment();
-        for (let j = i; j < Math.min(i + LOCATE_CHUNK, w1); j++) {
-          appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+        el = container.querySelector(`[data-mid="${messageId}"]`);
+        if (!el) return;
+        container.scrollTop = locateCenterGoal(container, el);
+        closeDrawer();
+        // ② 下半窗余行：直接追加在目标视口下方，不动已居中落点。
+        for (let i = centerReadyEnd + 1; i < w1; i += LOCATE_CHUNK) {
+          if (myGen !== state.locateGen) return;
+          const frag = document.createDocumentFragment();
+          const chunkEnd = Math.min(i + LOCATE_CHUNK, w1);
+          for (let j = i; j < chunkEnd; j++) {
+            appendMessage(frag, msgs[j], set, { ai: isAi, bulk: true });
+            if (j >= warmFrom && j <= warmTo) {
+              const row = frag.lastElementChild;
+              if (row && row.classList && row.classList.contains("msg-row")) {
+                row.classList.add("locate-warm");
+                coldWarmed.push(row);
+              }
+            }
+          }
+          stripChunkLeadingSep(frag, container);
+          container.appendChild(frag);
+          if (chunkEnd < w1) await new Promise((r) => requestAnimationFrame(r));
         }
-        stripChunkLeadingSep(frag, container);
-        container.appendChild(frag);
-        if (i + LOCATE_CHUNK < w1) await new Promise((r) => requestAnimationFrame(r));
+        // ③ 日期点列 + 窗口期彩签装饰：锚定目标行补偿 scrollTop，画小片撑高上方行也不偏。
+        if (!isAi) rebuildDateRailFromMsgs(msgs);
+        if (!isAi) refreshRibbon();
+        await refreshBulkCategoryChips(container, el);
+        if (myGen !== state.locateGen || !el.isConnected) return;
+        // ④ 让一帧排版落定后如有微漂直接锁回中心（不做二次往返平滑滚动）。
+        await new Promise((r) => requestAnimationFrame(r));
+        if (myGen !== state.locateGen || !el.isConnected) return;
+        const settledGoal = locateCenterGoal(container, el);
+        if (Math.abs(settledGoal - container.scrollTop) > 1) container.scrollTop = settledGoal;
+      } finally {
+        const releaseAnchor = myGen === state.locateGen ? el : locateFindViewportAnchor(container);
+        locateReleaseWarm(container, coldWarmed, releaseAnchor);
+        container.style.overflowAnchor = prevAnchor;
       }
-      // ③ 日期点列按整段消息建——窗口只有目标附近行，DOM 扫描会缺日期。
-      if (!isAi) rebuildDateRailFromMsgs(msgs);
-      // ④ 落点复核：等落定再量，偏了才平滑补滚（最多两轮），准了不再滚。
-      await correctLocateOffset(container, el);
-      if (myGen !== state.locateGen) return;
       // QA 331：落点确认后才启动闪烁，动画完整可见。
       if (el.isConnected) flashLocateTarget(el, colorHex);
-      // ⑤ 窗口期装饰：彩签小片与签条此时刷，不抢滚动。
-      if (!isAi) refreshRibbon();
-      refreshBulkCategoryChips(container);
-      // ⑥ 后台补行（AI 页）：先补窗下（直接追，不动滚动条），再补窗上（临时容器建片、
+      // ⑤ 后台补行（AI 页）：先补窗下（直接追，不动滚动条），再补窗上（临时容器建片、
       // 接缝修正、前插加位置补偿；用户滚走了就停，翻页会接着补）。
-      // 期望值跟跑：前插补偿本就会动 scrollTop，须跟跑补偿后的期望值比，
-      // 不能跟落点原值比（否则第一片前插后立刻误判停补）。
       // QA 333：聊天页不补行——窗口即全部挂载（目标前后各 LOCATE_WIN 行），
-      // 窗外行留给上下翻页按需取；全量补行会把挂载行数顶到 2000，滑块压到
-      // 约 2px 且不再恢复。AI 页没有上下翻页，仍全量补行。
+      // 窗外行留给上下翻页按需取；AI 页没有上下翻页，仍全量补行。
       if (isAi) {
         let expectedTop = container.scrollTop;
         for (let i = w1; i < msgs.length; i += LOCATE_CHUNK) {
@@ -1327,32 +1441,25 @@ async function locateMessage(conversationId, messageId, colorHex) {
           if (lo > 0) await new Promise((r) => requestAnimationFrame(r));
         }
         if (targetObserver) targetObserver.disconnect();
+        await new Promise((r) => requestAnimationFrame(r));
+        if (myGen !== state.locateGen) return;
+        await refreshBulkCategoryChips(container, targetNearViewport ? el : null);
       } else {
         // QA 333：窗口边界即翻页边界（w0>0 说明上面还有，w1<msgs.length 说明下面还有）
         state.chatHasMore = w0 > 0;
         state.chatHasNewer = w1 < msgs.length;
+        syncBottomBtn();
       }
-      // QA 328：补行收尾与装饰收尾之间让一帧——末片前插 + 日期栏重建 +
-      // 签条 + 行索引构建 + 首片画片若挤在同一帧，4x 节流下会超 100ms。
-      await new Promise((r) => requestAnimationFrame(r));
-      if (myGen !== state.locateGen) return;
-      // ⑦ 收尾：日期点列按整段消息重建（聊天页窗口化后 DOM 里只有窗口行，
-      // DOM 扫描会缺日期——与步骤 ③ 同口径），彩签小片补全，回到底部同步。
-      if (!isAi) { rebuildDateRailFromMsgs(msgs); refreshRibbon(); }
-      refreshBulkCategoryChips(container);
-      if (!isAi) syncBottomBtn();
       return;
     }
-    // 目标已在渲染集合里：平滑滚过去，落定后再复核（旧的固定 600ms 校正常在
-    // 动画中途误判，已落准也再滚一次）。
+    // 目标已在渲染集合里：等布局落定后单程实时跟踪平滑滚动至正中（零过冲回弹）。
     const el = container.querySelector(`[data-mid="${messageId}"]`);
     if (el) {
-      // 等布局落定（双 rAF）再滚：Markdown 渲染后的高度要一两帧才稳，提前滚必偏。
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-      el.scrollIntoView({ block: "center", behavior: "smooth" });
-      await correctLocateOffset(container, el);
+      if (myGen !== state.locateGen || !el.isConnected) return;
+      await smoothCenterElement(container, el, myGen);
       // QA 331：落点确认后才启动闪烁（与冷启动同口径）；已被新一轮接管
-      // 时不闪旧目标。视口内暖启动只多等落定确认约 150ms，闪烁完整可见。
+      // 时不闪旧目标。
       if (myGen === state.locateGen && el.isConnected) flashLocateTarget(el, colorHex);
     }
   } finally {
@@ -1914,8 +2021,7 @@ function paintDateRail(seen) {
       label.textContent = fmtDay(ts);
       b.append(dot, label);
       b.addEventListener("click", () => {
-        const el = document.querySelector(`#messages [data-mid="${mid}"]`);
-        if (el) el.scrollIntoView({ block: "center", behavior: "smooth" });
+        if (state.peerConvId) locateMessage(state.peerConvId, mid);
       });
       rail.appendChild(b);
     }

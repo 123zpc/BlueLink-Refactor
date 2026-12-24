@@ -345,13 +345,18 @@ const Veil = {
   snapshot: null,
   snapImg: null,
   snapUrl: null,
+  snapSide: null,
+  snapTheme: null,
   snapPending: false,
+  snapFinishing: false,
+  finishRaf: null,
   pendingTarget: null,
   snapQueued: null,
   snapGen: 0,
   snapUnsupported: false,
   raf: null,
   q: 0,
+  v: 0,
   dir: null,
   target: null,
   pairMap: null,
@@ -542,7 +547,7 @@ function thShapeAnimate(toDark) {
   const to = toDark ? ThShape.moon : ThShape.sun;
   const t0 = performance.now();
   const step = (now) => {
-    const p = Math.min(1, (now - t0) / TH_SHAPE_DUR);
+    const p = Math.max(0, Math.min(1, (now - t0) / TH_SHAPE_DUR));
     const e = veilCurve(p); // 与纱同曲线（veilCurve 即纱进度函数）
     const pts = [];
     for (let i = 0; i < TH_SHAPE_N; i++) {
@@ -993,17 +998,20 @@ function veilSetClip(q) {
   Veil.q = q;
   if (Veil.overlay) Veil.overlay.style.clipPath = `polygon(0 0, ${200 * q}% 0, 0 ${200 * q}%)`;
 }
-// 像素快照揭纱裁剪（v1.3.11）：快照承载旧主题 1:1 真实帧缓冲，底层真实 DOM 已翻
-// 到新主题；裁剪把旧主题快照从满屏收缩到 0，视觉与原 1.2s 对角扫掠严格一致：
-// - cover（浅→深，q: 0→1）：保留右下补集凸多边形，新深色从左上扫向右下；
-// - uncover（深→浅，q: 1→0）：保留左上凸多边形，旧深色从右下收向左上。
-// 所有顶点严格落在 [0%, 100%] 且严格凸、无自交；两侧在任意 q 处严丝合缝互补。
+// 像素快照揭纱裁剪（v1.3.11 / v1.4.0）：快照承载初始主题 1:1 真实帧缓冲，
+// 底层真实 DOM 已翻到对端主题；snapSide 固定标记快照占据哪一侧：
+// - snapSide === "cover"（快照为浅色、真 DOM 为深色）：快照始终占右下补集；
+//   q=0 满屏浅色，q=1 零面积全露深色。
+// - snapSide === "uncover"（快照为深色、真 DOM 为浅色）：快照始终占左上；
+//   q=1 满屏深色，q=0 零面积全露浅色。
+// 中途任意次打断反向都直接复用同一张快照、只调整 q 的运动方向与速度，0ms 响应、零重抓卡顿。
 function veilSnapshotClip(q) {
   Veil.q = q;
   const layer = Veil.snapshot;
   if (!layer) return;
   const p = Math.max(0, Math.min(200, 200 * q));
-  if (Veil.dir === "cover") {
+  const side = Veil.snapSide || Veil.dir;
+  if (side === "cover") {
     if (p <= 0) {
       layer.style.clipPath = "none";
     } else if (p <= 100) {
@@ -1024,8 +1032,13 @@ function veilSnapshotClip(q) {
   }
 }
 function veilCleanupSnapshot() {
+  if (Veil.finishRaf) { cancelAnimationFrame(Veil.finishRaf); Veil.finishRaf = null; }
+  Veil.snapFinishing = false;
   if (Veil.snapshot) { Veil.snapshot.remove(); Veil.snapshot = null; }
   Veil.snapImg = null;
+  Veil.snapSide = null;
+  Veil.snapTheme = null;
+  Veil.v = 0;
   if (Veil.snapUrl) { URL.revokeObjectURL(Veil.snapUrl); Veil.snapUrl = null; }
 }
 // 异步捕获整窗 PNG 并完成解码，确保挂载快照前位图已 100% 就绪（零闪烁）。
@@ -1065,51 +1078,81 @@ function veilMountSnapshot(cap) {
   Veil.snapUrl = cap.url;
   return layer;
 }
-function veilSwapSnapshot(cap) {
-  if (!Veil.snapshot) return veilMountSnapshot(cap);
-  const oldImg = Veil.snapImg;
-  const oldUrl = Veil.snapUrl;
-  Veil.snapshot.appendChild(cap.img);
-  if (oldImg && oldImg.parentNode === Veil.snapshot) oldImg.remove();
-  if (oldUrl) URL.revokeObjectURL(oldUrl);
-  Veil.snapImg = cap.img;
-  Veil.snapUrl = cap.url;
-  return Veil.snapshot;
-}
 function veilSyncThemeAttr(mode) {
   if (mode === "system") document.documentElement.removeAttribute("data-theme");
   else if (mode === "light" || mode === "dark") document.documentElement.setAttribute("data-theme", mode);
 }
 function veilAnimate() {
   if (Veil.raf) cancelAnimationFrame(Veil.raf);
-  const from = Veil.q, to = Veil.dir === "cover" ? 1 : 0, t0 = performance.now();
+  const from = Veil.q;
+  const to = Veil.dir === "cover" ? 1 : 0;
+  const dist = Math.abs(to - from);
+  // 全程从静止出发仍保持 1.2s 原版标志曲线（m0=0 时三次 Hermite 严格退化为 veilCurve）；
+  // 中途打断按剩余路程比例缩短时长并承接实时速度 Veil.v，实现 C¹ 连续平滑折返。
+  const isFreshFull = dist >= 0.999 && Math.abs(Veil.v) < 1e-5;
+  const dur = isFreshFull
+    ? VEIL_DUR_MS
+    : Math.max(320, Math.min(VEIL_DUR_MS, VEIL_DUR_MS * Math.pow(Math.max(dist, 0.02), 0.65)));
+  const m0 = isFreshFull ? 0 : Math.max(-0.65, Math.min(0.65, Veil.v * dur));
+  const t0 = performance.now();
   const step = (now) => {
-    const t = Math.max(0, Math.min(1, (now - t0) / VEIL_DUR_MS));
+    const u = Math.max(0, Math.min(1, (now - t0) / dur));
+    const u2 = u * u, u3 = u2 * u;
+    const qRaw = (2 * u3 - 3 * u2 + 1) * from + (u3 - 2 * u2 + u) * m0 + (-2 * u3 + 3 * u2) * to;
+    const q = Math.max(0, Math.min(1, qRaw));
+    if (u >= 1 || q !== qRaw) {
+      Veil.v = 0;
+    } else {
+      const dqdu = 6 * u * (1 - u) * (to - from) + (3 * u2 - 4 * u + 1) * m0;
+      Veil.v = dqdu / dur;
+    }
     if (Veil.snapshot) {
       thCentroidSync(); // QA 364：真按钮图标质心补偿，斜边扫过露出时钉在原位
-      veilSnapshotClip(from + (to - from) * veilCurve(t));
+      veilSnapshotClip(q);
     } else {
       // 揭纱期间真界面滚动/操作了，克隆层逐帧跟上，否则收尾揭示时跳变；
       // 只抄活集（QA 327），没动过的节点不碰。
       if (Veil.overlay && Veil.live) veilSyncLive();
       syncVeilThemeRays(); // 克隆光线逐帧镜像真按钮（QA 338 同步版，中途反转纱边不错位）
       thCentroidSync(); // QA 364：图标质心逐帧补偿，钉在点击时的位置
-      veilSetClip(from + (to - from) * veilCurve(t));
+      veilSetClip(q);
     }
-    if (t < 1) { Veil.raf = requestAnimationFrame(step); return; }
+    if (u < 1) { Veil.raf = requestAnimationFrame(step); return; }
     Veil.raf = null;
+    Veil.v = 0;
     veilFinish();
   };
   Veil.raf = requestAnimationFrame(step);
 }
 function veilFinish() {
   if (Veil.snapshot) {
-    // 快照版收尾：底层真实已在扫掠开始时翻好新主题，此刻快照面积已裁至归零，
-    // 卸载零交接跳变；若中途点过 system↔显式同色切换，此处对齐 data-theme 属性。
-    if (Veil.target) veilSyncThemeAttr(Veil.target);
+    const finalMode = Veil.target;
+    const finalDir = Veil.dir;
+    // ① 正常完成（目标与底层真 DOM 一致）：快照面积已归零，直接卸载（dy = 0）。
+    // ② 中途反向退回原主题（目标 === 快照主题 ≠ 底层真 DOM）：此刻快照已重新铺满全屏
+    //    （clipPath: none），先在快照遮盖下把底层真 DOM 翻回原主题，等下一帧真 DOM
+    //    绘制完毕再卸载快照，全程零闪烁、dy = 0。
+    if (finalMode && effTheme(finalMode) !== domTheme()) {
+      setThemeMode(finalMode, true);
+      Veil.snapFinishing = true;
+      const gen = Veil.snapGen;
+      if (Veil.finishRaf) cancelAnimationFrame(Veil.finishRaf);
+      Veil.finishRaf = requestAnimationFrame(() => {
+        Veil.finishRaf = null;
+        if (gen !== Veil.snapGen || !Veil.snapFinishing) return;
+        Veil.snapFinishing = false;
+        if (Veil.target) veilSyncThemeAttr(Veil.target);
+        veilCleanupSnapshot();
+        if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
+        qa366log(`#${__qa366Seq} finish dir=${finalDir} snapshot-return unmount t=${performance.now().toFixed(1)}`);
+        Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
+      });
+      return;
+    }
+    if (finalMode) veilSyncThemeAttr(finalMode);
     veilCleanupSnapshot();
-    if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
-    qa366log(`#${__qa366Seq} finish dir=${Veil.dir} snapshot unmount t=${performance.now().toFixed(1)}`);
+    if (finalMode) localStorage.setItem("bl-theme", finalMode);
+    qa366log(`#${__qa366Seq} finish dir=${finalDir} snapshot unmount t=${performance.now().toFixed(1)}`);
     Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
     return;
   }
@@ -1129,17 +1172,36 @@ function veilFinish() {
   Veil.pairMap = null; Veil.live = null; Veil.scrollCache = null; Veil.scrollDelta = null; Veil.btnPairs = null;
   if (Veil.target) localStorage.setItem("bl-theme", Veil.target);
   qa366log(`#${__qa366Seq} finish dir=${Veil.dir} unmount t=${performance.now().toFixed(1)}`);
-  Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
+  Veil.dir = null; Veil.target = null; Veil.pendingTarget = null; Veil.v = 0;
 }
-// 窗口尺寸在快照扫掠期间变化时立即收尾，避免旧尺寸位图与新视口错位。
+// 窗口尺寸在捕获解码期或快照扫掠期变化时立即安全落定，避免旧尺寸位图与新视口错位。
 window.addEventListener("resize", () => {
+  if (Veil.snapPending) {
+    Veil.snapGen++;
+    const finalMode = Veil.snapQueued || Veil.pendingTarget;
+    Veil.snapPending = false;
+    Veil.pendingTarget = null;
+    Veil.snapQueued = null;
+    if (finalMode) {
+      thCentroidBegin();
+      paintThemeSeg(finalMode);
+      paintThemeBtn(finalMode);
+      applyTheme(finalMode);
+      localStorage.setItem("bl-theme", finalMode);
+    }
+    return;
+  }
   if (!Veil.snapshot) return;
   if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
   Veil.snapGen++;
-  Veil.snapPending = false;
-  Veil.pendingTarget = null;
-  Veil.snapQueued = null;
-  veilFinish();
+  const finalMode = Veil.target;
+  if (finalMode) {
+    if (effTheme(finalMode) !== domTheme()) setThemeMode(finalMode, true);
+    else veilSyncThemeAttr(finalMode);
+    localStorage.setItem("bl-theme", finalMode);
+  }
+  veilCleanupSnapshot();
+  Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
 });
 // 像素快照主路径（Windows）：捕获旧主题真实像素 → decode → 盖快照并翻真 DOM → 1.2s 对角扫掠。
 // 任何捕获/解码失败（或非 Windows）自动回落 requestThemeClone，永不阻断切换。
@@ -1170,8 +1232,13 @@ async function veilSnapshotStart(mode) {
   const effectiveMode = Veil.snapQueued || mode;
   Veil.snapQueued = null;
   const target = effTheme(effectiveMode);
+  const startTheme = domTheme();
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (target === domTheme() || reduced) {
+  const dpr = window.devicePixelRatio || 1;
+  const sizeMismatch = window.innerWidth > 0 && window.innerHeight > 0 && (
+    Math.abs(cap.w / dpr - window.innerWidth) > 3 || Math.abs(cap.h / dpr - window.innerHeight) > 3
+  );
+  if (target === startTheme || reduced || sizeMismatch) {
     URL.revokeObjectURL(cap.url);
     thCentroidBegin();
     paintThemeSeg(effectiveMode);
@@ -1183,20 +1250,47 @@ async function veilSnapshotStart(mode) {
   thCentroidBegin();
   __qa366Seq++;
   __qa366LastTy.clear();
-  qa366log(`#${__qa366Seq} click from=${domTheme()} to=${target} dir=${target === "dark" ? "cover" : "uncover"} dpr=${window.devicePixelRatio} snapshot capMs=${capMs.toFixed(1)} px=${cap.w}x${cap.h} bytes=${cap.bytes} t=${performance.now().toFixed(1)}`);
+  const dir = target === "dark" ? "cover" : "uncover";
+  qa366log(`#${__qa366Seq} click from=${startTheme} to=${target} dir=${dir} dpr=${dpr} snapshot capMs=${capMs.toFixed(1)} px=${cap.w}x${cap.h} bytes=${cap.bytes} t=${performance.now().toFixed(1)}`);
   paintThemeSeg(effectiveMode);
   paintThemeBtn(effectiveMode);
   Veil.target = effectiveMode;
-  Veil.dir = target === "dark" ? "cover" : "uncover";
+  Veil.dir = dir;
+  Veil.snapSide = dir;
+  Veil.snapTheme = startTheme;
+  Veil.v = 0;
   veilMountSnapshot(cap);
-  veilSnapshotClip(Veil.dir === "cover" ? 0 : 1);
+  veilSnapshotClip(dir === "cover" ? 0 : 1);
   setThemeMode(effectiveMode, true);
   veilAnimate();
 }
-// 快照扫掠进行中再点：同端只更新目标偏好；反向则保住当前半扫画面原位截一次当前合成帧，
-// 解码完成后在同一帧原子替换位图、切互补裁剪多边形并翻回底层真实主题，无缝倒放、零闪烁。
-async function veilSnapshotRetarget(mode) {
+// 快照扫掠进行中再点（v1.4.0 零重抓版）：
+// 快照承载初始主题、底层真实 DOM 承载对端主题，任意时刻两套完整画面都已就位；
+// 中途反向无需再调 CapturePreview，0ms 直接反转目标并由 C¹ Hermite 曲线承接实时速度平滑折返。
+function veilSnapshotRetarget(mode) {
   const target = effTheme(mode);
+  if (Veil.snapFinishing) {
+    if (Veil.finishRaf) { cancelAnimationFrame(Veil.finishRaf); Veil.finishRaf = null; }
+    Veil.snapFinishing = false;
+    if (target === Veil.snapTheme) {
+      veilSyncThemeAttr(mode);
+      veilCleanupSnapshot();
+      localStorage.setItem("bl-theme", mode);
+      Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
+      return;
+    }
+    thCentroidBegin();
+    paintThemeSeg(mode);
+    paintThemeBtn(mode);
+    Veil.target = mode;
+    Veil.dir = target === "dark" ? "cover" : "uncover";
+    Veil.v = 0;
+    setThemeMode(mode, true);
+    veilSnapshotClip(Veil.dir === "cover" ? 0 : 1);
+    qa366log(`#${__qa366Seq} retarget-from-finishing snapshot dir=${Veil.dir} t=${performance.now().toFixed(1)}`);
+    veilAnimate();
+    return;
+  }
   if (Veil.target && target === effTheme(Veil.target)) {
     Veil.target = mode;
     paintThemeSeg(mode);
@@ -1204,69 +1298,12 @@ async function veilSnapshotRetarget(mode) {
     qa366log(`#${__qa366Seq} retarget-same snapshot t=${performance.now().toFixed(1)}`);
     return;
   }
-  // 刚起步尚未离开起点边时反向，直接瞬回原主题、省去 1.2s 原地空转。
-  if ((Veil.dir === "cover" && Veil.q <= 0.001) || (Veil.dir === "uncover" && Veil.q >= 0.999)) {
-    if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
-    thCentroidBegin();
-    paintThemeSeg(mode);
-    paintThemeBtn(mode);
-    setThemeMode(mode, true);
-    veilCleanupSnapshot();
-    localStorage.setItem("bl-theme", mode);
-    Veil.dir = null; Veil.target = null; Veil.pendingTarget = null;
-    return;
-  }
-  if (Veil.raf) { cancelAnimationFrame(Veil.raf); Veil.raf = null; }
-  Veil.snapPending = true;
-  Veil.pendingTarget = mode;
-  const gen = ++Veil.snapGen;
-  let cap;
-  try {
-    cap = await veilCaptureDecodedImg();
-  } catch (e) {
-    if (gen !== Veil.snapGen) return;
-    Veil.snapPending = false;
-    Veil.pendingTarget = null;
-    const fallbackMode = Veil.snapQueued || mode;
-    Veil.snapQueued = null;
-    qa366log(`snapshot retarget-err=${String((e && e.message) || e)} t=${performance.now().toFixed(1)}`);
-    veilCleanupSnapshot();
-    Veil.dir = null; Veil.target = null;
-    thCentroidBegin();
-    paintThemeSeg(fallbackMode);
-    paintThemeBtn(fallbackMode);
-    applyTheme(fallbackMode);
-    localStorage.setItem("bl-theme", fallbackMode);
-    return;
-  }
-  if (gen !== Veil.snapGen) { URL.revokeObjectURL(cap.url); return; }
-  Veil.snapPending = false;
-  Veil.pendingTarget = null;
-  const effectiveMode = Veil.snapQueued || mode;
-  Veil.snapQueued = null;
-  if (!Veil.snapshot) {
-    URL.revokeObjectURL(cap.url);
-    requestTheme(effectiveMode);
-    return;
-  }
-  const effTarget = effTheme(effectiveMode);
-  if (Veil.target && effTarget === effTheme(Veil.target)) {
-    URL.revokeObjectURL(cap.url);
-    Veil.target = effectiveMode;
-    paintThemeSeg(effectiveMode);
-    paintThemeBtn(effectiveMode);
-    veilAnimate();
-    return;
-  }
   thCentroidBegin();
-  paintThemeSeg(effectiveMode);
-  paintThemeBtn(effectiveMode);
-  veilSwapSnapshot(cap);
-  Veil.target = effectiveMode;
-  Veil.dir = effTarget === "dark" ? "cover" : "uncover";
-  veilSnapshotClip(Veil.q);
-  setThemeMode(effectiveMode, true);
-  qa366log(`#${__qa366Seq} retarget-reverse snapshot dir=${Veil.dir} q=${Veil.q.toFixed(3)} t=${performance.now().toFixed(1)}`);
+  paintThemeSeg(mode);
+  paintThemeBtn(mode);
+  Veil.target = mode;
+  Veil.dir = target === "dark" ? "cover" : "uncover";
+  qa366log(`#${__qa366Seq} retarget-reverse snapshot dir=${Veil.dir} q=${Veil.q.toFixed(3)} v=${(Veil.v * 1000).toFixed(2)}/s t=${performance.now().toFixed(1)}`);
   veilAnimate();
 }
 function veilSnapshotGuard(promise, mode) {
@@ -1287,7 +1324,7 @@ function requestTheme(mode) {
     return;
   }
   if (Veil.snapshot) {
-    veilSnapshotGuard(veilSnapshotRetarget(mode), mode);
+    veilSnapshotRetarget(mode);
     return;
   }
   if (Veil.overlay || Veil.raf || Veil.snapUnsupported) {
@@ -2063,7 +2100,7 @@ async function initTitlebar() {
   // 点按断不了）；揭纱时 DOM 已先翻，两边不对称。进行中取 Veil.target
   // 的有效主题为准，停稳后仍按 domTheme()。
   $("tb-theme").addEventListener("click", () => {
-    const activeTarget = Veil.snapQueued || Veil.pendingTarget || (Veil.raf ? Veil.target : null);
+    const activeTarget = Veil.snapQueued || Veil.pendingTarget || ((Veil.raf || Veil.snapshot) ? Veil.target : null);
     const cur = activeTarget ? effTheme(activeTarget) : domTheme();
     requestTheme(cur === "dark" ? "light" : "dark");
   });

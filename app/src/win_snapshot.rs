@@ -24,11 +24,15 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 仅在创建它的 UI STA 线程上使用与释放的 `IStream` 包装。
 ///
-/// WebView2 保证 `CapturePreviewCompletedHandler::Invoke` 在发起调用的同一 UI
-/// STA 线程上触发；若 `webview2-com` 生成的回调闭包要求 `Send`，用此包装满足
-/// 类型约束，实际全程不跨线程访问或释放 COM 指针。
+/// 微软官方文档明确约定 WebView2 运行于 UI STA 线程且所有完成回调都在同一 UI
+/// 线程派发（<https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/threading-model>，
+/// 见 "Thread safety" 节）；`webview2-com` 回调签名要求 `Send`，故用此包装满足
+/// 类型约束，并额外记录创建线程 `origin_tid` 在回调读取前做运行时防线校验。
 #[cfg(windows)]
-struct StaStream(windows62::Win32::System::Com::IStream);
+struct StaStream {
+    stream: windows62::Win32::System::Com::IStream,
+    origin_tid: std::thread::ThreadId,
+}
 
 #[cfg(windows)]
 // SAFETY: 见 `StaStream` 文档注释，构造、读取与析构均在 WebView2 UI STA 线程。
@@ -72,11 +76,16 @@ pub async fn capture(window: &tauri::WebviewWindow) -> Result<Vec<u8>, String> {
                 }
             };
 
-            let stream_cb = StaStream(std::clone::Clone::clone(&stream));
+            let stream_cb = StaStream {
+                stream: std::clone::Clone::clone(&stream),
+                origin_tid: std::thread::current().id(),
+            };
             let slot_cb = Arc::clone(&slot_dispatch);
             let handler = CapturePreviewCompletedHandler::create(Box::new(move |hr| {
-                let res = if hr.is_ok() {
-                    read_stream_bytes(&stream_cb.0).and_then(|bytes| {
+                let res = if std::thread::current().id() != stream_cb.origin_tid {
+                    Err("snapshot callback invoked off UI STA thread".to_string())
+                } else if hr.is_ok() {
+                    read_stream_bytes(&stream_cb.stream).and_then(|bytes| {
                         let (w, h) = png_dimensions(&bytes)?;
                         Ok((bytes, w, h))
                     })

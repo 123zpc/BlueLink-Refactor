@@ -62,9 +62,12 @@ html.theme-instant *:not(.th-ray), html.theme-instant *::before, html.theme-inst
    记忆尺寸，锚点上移、建时算好的滚动 delta 过期（实测 5 行），所以
    克隆列表项也必须从建起就稳定真高；否则锚点映射只对 .msg-row 有效。
    v1.3.11 加固：回落克隆层补齐与真实可见行一致的 contain:layout style paint
-   （不重新引入离屏跳过），保证非 Windows 或回落路径的绘制隔离一致。 */
-#veil-overlay .msg-row { content-visibility: visible; contain: layout style paint; }
+   （不重新引入离屏跳过），保证非 Windows 或回落路径的绘制隔离一致；排除 .flash
+   以保留 QA 304 定位脉冲 3px 光环不被裁边。 */
+#veil-overlay .msg-row:not(.flash) { content-visibility: visible; contain: layout style paint; }
 #veil-overlay .list-item { content-visibility: visible; contain: layout style paint; }
+/* v1.4.0：定位跳转预热目标行及邻域，消除 content-visibility 占位估高导致的过冲回弹 */
+.msg-row.locate-warm { content-visibility: visible !important; }
 [data-theme="dark"] {
   --bg: #17181A; --panel: #1F2023; --panel-2: #26272B;
   --text: #F2F2F2; --text-2: #C4C7CC; --muted: #9BA1A6;
