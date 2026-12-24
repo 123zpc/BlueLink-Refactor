@@ -1299,9 +1299,13 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* ---------- 内置查看器（v2.6.0）：页内全屏覆盖层 ---------- */
 #viewer { position: fixed; inset: 0; z-index: 55; background: var(--bg);
   display: flex; flex-direction: column; }
-/* v1.4.2：独立查看器窗口隐藏主界面 DOM，避免隐藏中的输入框/标题栏干扰布局、焦点与 toast 定位 */
+/* v1.4.2 / v1.4.3：独立查看器窗口隐藏主界面无关元素（注意 #viewer 与 #toast 位于 #app 内，
+   绝不可隐藏 #app 本身，否则整个查看器连同内容会被隐藏成空白窗）。 */
 body.viewer-standalone #titlebar,
-body.viewer-standalone #app { display: none !important; }
+body.viewer-standalone #reconnect-banner,
+body.viewer-standalone #drop-overlay,
+body.viewer-standalone #app > :not(#viewer):not(#toast) { display: none !important; }
+body.viewer-standalone #viewer { animation: none; }
 .viewer-top { display: flex; align-items: center; gap: 10px; padding: 8px 12px;
   background: var(--panel); border-bottom: 1px solid var(--border); flex: none; }
 /* QA 355：查看器打开时窗口拖不动——#viewer 全屏盖住标题栏拖拽区，顶栏空白处

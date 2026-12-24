@@ -2351,8 +2351,8 @@ async fn open_viewer_window(
             tauri::window::Color(0xF5, 0xF5, 0xF4, 0xFF)
         };
 
-        let logical_w = 1000.0;
-        let logical_h = 650.0;
+        let logical_w = 900.0;
+        let logical_h = 600.0;
         let cascade_idx = app
             .webview_windows()
             .keys()
@@ -3673,6 +3673,15 @@ async fn direct_update_fetch(
     })
 }
 
+/// 直连自动更新安装前预清理（v1.4.3）：在 `tauri-plugin-updater` 拉起安装器并
+/// 调用 `std::process::exit(0)` 前先销毁所有查看器子窗，缩短 WebView2 卸载时间，
+/// 降低 Windows 安装器覆盖 `bluelink-app.exe` 时撞上文件锁的概率。
+#[tauri::command]
+async fn prepare_for_update_exit(app: AppHandle) {
+    close_viewer_windows(&app);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+}
+
 /// 中继更新包安装（仅 Windows）：先过路径守门、再对当前文件字节
 /// 重验一次签（防验签后文件被替换），然后拉起安装包并退出本进程
 /// 让安装器覆盖（与手动双击覆盖安装同一条路）。其余平台暂不支持。
@@ -3694,13 +3703,19 @@ fn install_update_package(
         }
         let pubkey = updater_pubkey(&app)?;
         do_verify_update_package(&pubkey, &p.to_string_lossy(), &signature, &expected_version)?;
+        close_viewer_windows(&app);
         // QA 284：安装目录不可写（Program Files 等）时提权启动，
         // 否则维持普通启动；启动失败直接报错、不走到下面的退出。
         launch_update_installer(&p, install_needs_elevation())?;
-        // 稍等安装器起步再退出，免得它发现旧版还在运行
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(600));
-            app.exit(0);
+        // v1.4.3：标记退出并立即释放进程（与 tauri-plugin-updater 口径一致），
+        // 避免原先 sleep(600ms) + app.exit(0) 慢退导致 NSIS 覆盖 bluelink-app.exe 时撞锁。
+        APP_QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.hide();
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::process::exit(0);
         });
         Ok(())
     }
@@ -5013,6 +5028,7 @@ fn main() {
             relay_update_check,
             relay_update_fetch,
             verify_update_package,
+            prepare_for_update_exit,
             install_update_package,
             discard_update_package,
             update_needs_elevation,

@@ -12,6 +12,8 @@ import fs from "node:fs";
 import vm from "node:vm";
 import assert from "node:assert/strict";
 
+const indexHtml = fs.readFileSync("ui/index.html", "utf8");
+const tauriConf = JSON.parse(fs.readFileSync("app/tauri.conf.json", "utf8"));
 const mainRs = fs.readFileSync("app/src/main.rs", "utf8");
 const viewerCap = JSON.parse(fs.readFileSync("app/capabilities/viewer.json", "utf8"));
 const styleCss = fs.readFileSync("ui/style.css", "utf8");
@@ -19,8 +21,32 @@ const coreSrc = fs.readFileSync("ui/app-core.js", "utf8");
 const chatSrc = fs.readFileSync("ui/app-chat.js", "utf8");
 const shellSrc = fs.readFileSync("ui/app-shell.js", "utf8");
 
+function findAncestorIds(html, targetId) {
+  const voidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+  const stack = [];
+  const tokenRe = /<!--[\s\S]*?-->|<\/?([a-zA-Z0-9-]+)([^>]*)>/g;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[0].startsWith("<!--")) continue;
+    const isClose = m[0].startsWith("</");
+    const tag = m[1].toLowerCase();
+    const attrs = m[2] || "";
+    const selfClose = /\/>\s*$/.test(m[0]) || voidTags.has(tag);
+    if (isClose) {
+      while (stack.length && stack[stack.length - 1].tag !== tag) stack.pop();
+      if (stack.length) stack.pop();
+      continue;
+    }
+    const idMatch = attrs.match(/\bid\s*=\s*"([^"]+)"/);
+    const id = idMatch ? idMatch[1] : null;
+    if (id === targetId) return stack.map((n) => n.id).filter(Boolean);
+    if (!selfClose) stack.push({ tag, id });
+  }
+  throw new Error(`#${targetId} not found in ui/index.html`);
+}
+
 // =========================================================================
-// PART 1: Backend Deadlock / Exit-Lifecycle & Capabilities Guardrails
+// PART 1: Backend Deadlock / Exit-Lifecycle, DOM Visibility & Update Guardrails
 // =========================================================================
 {
   assert.deepEqual(viewerCap.windows, ["viewer-*"], "viewer capability must target viewer-* windows");
@@ -42,9 +68,51 @@ const shellSrc = fs.readFileSync("ui/app-shell.js", "utf8");
   assert(mainRs.includes("tokio::task::spawn_blocking") && mainRs.includes("APP_QUITTING"),
     "main.rs must offload WebviewWindowBuilder::build via spawn_blocking and track APP_QUITTING");
   assert(mainRs.includes("copy_text_clipboard"), "main.rs must expose copy_text_clipboard fallback");
-  assert(styleCss.includes("body.viewer-standalone #titlebar") && styleCss.includes("body.viewer-standalone #app"),
-    "style.css must hide #titlebar and #app in standalone viewer mode");
-  console.log("PASS 1: Backend async window creation, APP_QUITTING shutdown & viewer.json capability guardrails");
+
+  // Default viewer size must match main app default window size in tauri.conf.json (900x600)
+  const mainWin = tauriConf.app.windows[0];
+  assert(mainRs.includes(`let logical_w = ${mainWin.width}.0;`),
+    `open_viewer_window logical_w must match tauri.conf.json width (${mainWin.width})`);
+  assert(mainRs.includes(`let logical_h = ${mainWin.height}.0;`),
+    `open_viewer_window logical_h must match tauri.conf.json height (${mainWin.height})`);
+
+  // DOM+CSS visibility regression guard (v1.4.3): NEVER hide #viewer, #toast, or ANY ancestor of them!
+  const protectedIds = new Set([
+    "viewer",
+    "toast",
+    ...findAncestorIds(indexHtml, "viewer"),
+    ...findAncestorIds(indexHtml, "toast"),
+  ]);
+  assert(protectedIds.has("app"), "Sanity check: #app is an ancestor of #viewer/#toast in ui/index.html");
+  const strippedCss = styleCss.replace(/\/\*[\s\S]*?\*\//g, "");
+  for (const ruleMatch of strippedCss.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    const selectors = ruleMatch[1].split(",").map((s) => s.trim()).filter(Boolean);
+    const body = ruleMatch[2];
+    if (!/display\s*:\s*none\b/.test(body)) continue;
+    for (const sel of selectors) {
+      if (!sel.includes("viewer-standalone")) continue;
+      for (const pid of protectedIds) {
+        assert(!new RegExp(`#${pid}\\s*$`).test(sel),
+          `Standalone CSS rule "${sel}" must NOT hide #${pid} (ancestor of or equal to #viewer/#toast)!`);
+      }
+    }
+  }
+  assert(styleCss.includes("body.viewer-standalone #titlebar"),
+    "style.css must hide #titlebar in standalone viewer mode");
+  assert(styleCss.includes("body.viewer-standalone #app > :not(#viewer):not(#toast)"),
+    "style.css must hide only non-viewer/non-toast children of #app in standalone viewer mode");
+
+  // Update exit race guardrails (v1.4.3)
+  assert(/#\[tauri::command\]\s*async\s+fn\s+prepare_for_update_exit\b/.test(mainRs),
+    "main.rs must expose prepare_for_update_exit");
+  assert(shellSrc.includes('invoke("prepare_for_update_exit")'),
+    "app-shell.js must call prepare_for_update_exit before updHandle.install()");
+  const instStart = mainRs.indexOf("fn install_update_package(");
+  const instBody = mainRs.slice(instStart, mainRs.indexOf("fn set_window_theme(", instStart));
+  assert(!instBody.includes("from_millis(600)") && instBody.includes("std::process::exit(0)"),
+    "install_update_package must exit promptly via std::process::exit(0) without 600ms delay");
+
+  console.log("PASS 1: Backend async window creation, 900x600 size parity, DOM visibility, update exit & viewer.json guardrails");
 }
 
 // =========================================================================

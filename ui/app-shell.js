@@ -1971,6 +1971,8 @@ $("update-action").addEventListener("click", async () => {
     $("update-cancel").disabled = true;
     $("update-action").textContent = I18N.t("common.installing");
     try {
+      // v1.4.3：先销毁可能打开的查看器子窗，加速 Windows 安装器覆盖 bluelink-app.exe 时的句柄释放
+      await invoke("prepare_for_update_exit").catch(() => {});
       await updHandle.install();
       await invoke("restart_app");
     } catch (e) {
@@ -2180,7 +2182,20 @@ async function initViewerWindow() {
   // QA 354：查看器模式（独立弹出窗口）——只初始化查看器，不走主界面。
   // 注意：init 在脚本求值中途同步跑到这里，后面的顶层 let（如 viewerMode、
   // TV）还没初始化，直接调 openTextViewer 会撞 TDZ；用微任务推迟到求值完成后再跑。
-  if (window.__VIEWER_REQ__) { queueMicrotask(() => { initViewerWindow().catch((e) => console.error(e)); }); return; }
+  if (window.__VIEWER_REQ__) {
+    queueMicrotask(() => {
+      initViewerWindow().catch((e) => {
+        console.error(e);
+        invoke("log_frontend", { msg: "独立查看器初始化异常：" + String((e && e.stack) || e) }).catch(() => {});
+        const v = $("viewer");
+        if (v) v.classList.remove("hidden");
+        const vt = $("viewer-text");
+        if (vt) vt.classList.remove("hidden");
+        if (typeof tvShowError === "function") tvShowError(String((e && e.message) || e || "初始化失败"));
+      });
+    });
+    return;
+  }
   // QA 323：语言偏好先行（无保存值默认中文），静态文案按偏好回填；
   // 切换语言时经 onLocaleChange 走 rerenderAll 全界面重绘。
   I18N.initLocale();
