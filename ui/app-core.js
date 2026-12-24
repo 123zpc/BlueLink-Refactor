@@ -270,7 +270,7 @@ function wireAutoGrow(id) {
 }
 wireAutoGrow("input");
 wireAutoGrow("ai-input");
-window.addEventListener("resize", () => { autoGrow($("input")); autoGrow($("ai-input")); });
+window.addEventListener("resize", () => { if (!window.__VIEWER_REQ__) { autoGrow($("input")); autoGrow($("ai-input")); } });
 /** 构建一条消息的 DOM（无头像，靠左右对齐与底色区分双方）。opts.ai 表示 AI 会话样式。 */
 // ---------- #2 传输记账与气泡绘制（v2.6.6） ----------
 /** 进度事件记账：先落账，再由调用方决定画到哪个气泡（账是唯一
@@ -2037,6 +2037,7 @@ $("btn-bottom").addEventListener("click", () => {
  * 实测高度动态算（彩签有几行就让几行），高度封顶到输入框上沿；
  * 彩签条与日期点任一重画、窗口尺寸变化都要重对一次位置。 */
 function layoutDateRail() {
+  if (typeof window !== "undefined" && window.__VIEWER_REQ__) return;
   const rail = $("date-rail");
   const view = $("chat-view");
   if (!rail || !view) return;

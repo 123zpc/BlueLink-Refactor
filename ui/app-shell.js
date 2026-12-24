@@ -119,6 +119,25 @@ async function wireEvents() {
     if (row.classList.contains("grouped")) fresh.classList.add("grouped");
     row.replaceWith(fresh);
   });
+  await listen("file_renamed", (e) => {
+    const p = e.payload || {};
+    if (!p.message_id || !p.name) return;
+    const fn = document.querySelector(`[data-mid="${p.message_id}"] .file-name`);
+    if (fn) fn.textContent = p.name;
+    if (typeof TV !== "undefined" && TV.msgId === p.message_id) {
+      const prevLang = TV.lang;
+      TV.name = p.name;
+      if (p.path) TV.path = p.path;
+      TV.ext = fileExt(p.name);
+      TV.lang = langOfExt(TV.ext);
+      TV.origLang = TV.lang;
+      const vt = $("viewer-title");
+      if (vt) vt.textContent = p.name;
+      if (prevLang !== TV.lang && !TV.transformed && TV.lines.length && !$("viewer").classList.contains("hidden")) {
+        tvSetText(TV.text);
+      }
+    }
+  });
   await listen("message_status", (e) => {
     // 回执可能早于本地回显气泡渲染到达：找不到元素时稍后重试一次，避免状态标签停在「已发送」
     const apply = () => {
@@ -2081,22 +2100,57 @@ async function initTitlebar() {
 }
 
 // ---------- 启动 ----------
-// QA 354：独立查看器窗口的启动——复用同一套查看器逻辑（TV 模型/查找/
-// 格式化/复制全文），不走主界面的连接、会话、事件订阅与拖放。
-// 改名不给入口（TV.msgId 为空，改名按钮自动隐藏）；弹出按钮在新窗口里
-// 无意义，一并藏掉。
+// QA 354 / v1.4.2：独立查看器窗口的启动——复用同一套查看器逻辑（TV 模型/查找/
+// 格式化/复制全文/改名），不走主界面的连接、会话与拖放；隐藏主界面 DOM 防止
+// 布局/焦点/toast 干扰，同步原生标题栏主题并实时跟随主窗口的主题与语言切换。
 async function initViewerWindow() {
   const req = window.__VIEWER_REQ__;
+  document.body.classList.add("viewer-standalone");
+  // 原生装饰窗口自带系统标题栏（含拖动/贴边/双击最大化），摘掉顶栏空白处的
+  // 无边框拖拽属性避免与工具栏交互打架。
+  const spacer = document.querySelector(".viewer-top .flex-spacer");
+  if (spacer) spacer.removeAttribute("data-tauri-drag-region");
   I18N.initLocale();
   I18N.applyStatic(document);
-  const bootTheme = localStorage.getItem("bl-theme") || "system";
-  if (bootTheme !== "system") document.documentElement.setAttribute("data-theme", bootTheme);
-  applyTheme(bootTheme);
+  const syncViewerTheme = (mode) => {
+    const m = mode || "system";
+    if (m !== "system") document.documentElement.setAttribute("data-theme", m);
+    else document.documentElement.removeAttribute("data-theme");
+    applyTheme(m);
+    invoke("set_window_theme", { theme: m }).catch(() => {});
+  };
+  syncViewerTheme(localStorage.getItem("bl-theme") || "system");
   // 启动外壳 z-9999 会盖住查看器，查看器模式下直接摘掉。
   const splash = $("splash");
   if (splash) splash.remove();
   $("viewer-popout").classList.add("hidden");
   document.title = req.name || "BlueLink";
+  // 跨窗口同步：主窗口切换主题或语言时，独立查看器窗口实时跟随。
+  window.addEventListener("storage", (e) => {
+    if (e.key === "bl-theme") {
+      syncViewerTheme(e.newValue || "system");
+    } else if (e.key === "bl-locale") {
+      I18N.initLocale();
+      I18N.applyStatic(document);
+      if (TV.lines.length) tvStatus();
+      if (TV.findQ) tvFindRun();
+    }
+  });
+  // 跨窗口改名同步：任一窗口改名后同步标题、路径与高亮语言。
+  listen("file_renamed", (e) => {
+    const p = e.payload || {};
+    if (!p.message_id || p.message_id !== TV.msgId || !p.name) return;
+    const prevLang = TV.lang;
+    TV.name = p.name;
+    if (p.path) TV.path = p.path;
+    TV.ext = fileExt(p.name);
+    TV.lang = langOfExt(TV.ext);
+    TV.origLang = TV.lang;
+    $("viewer-title").textContent = p.name;
+    document.title = p.name;
+    window.__TAURI__?.window?.getCurrentWindow?.().setTitle?.(p.name).catch?.(() => {});
+    if (prevLang !== TV.lang && !TV.transformed && TV.lines.length) tvSetText(TV.text);
+  }).catch(() => {});
   // 右键默认菜单在查看器里无用（浏览器式 Back/Reload/Inspect），与主界面
   // 同口径屏蔽，输入框内保留（查找框粘贴）。
   document.addEventListener("contextmenu", (e) => {
@@ -2104,7 +2158,22 @@ async function initViewerWindow() {
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
     e.preventDefault();
   });
-  await openTextViewer({ name: req.name, path: req.path }, null);
+  const ok = await openTextViewer({ name: req.name, path: req.path }, req.msgId || null);
+  if (!ok) return;
+  if (req.findQ) {
+    $("viewer-findbar").classList.remove("hidden");
+    $("viewer-find-input").value = req.findQ;
+    tvFindRun();
+  }
+  if (typeof req.scrollTop === "number" && req.scrollTop > 0) {
+    requestAnimationFrame(() => {
+      const sc = $("viewer-scroll");
+      if (!sc) return;
+      sc.scrollTop = req.scrollTop;
+      tvRender();
+      tvEnsureHlVisible();
+    });
+  }
 }
 
 (async function init() {
@@ -2721,9 +2790,12 @@ function showViewer(mode, title, sub) {
 }
 function closeViewer() {
   viewerRenameHide();
-  // QA 354：查看器模式（独立窗口）下关闭即关窗；主窗口遮罩模式照旧只藏遮罩。
+  closeViewerFmtMenu();
+  // QA 354 / v1.4.2：查看器模式（独立窗口）下关闭即关窗；若命令失败则回落窗口 API 兜底。
   if (window.__VIEWER_REQ__) {
-    invoke("close_viewer_window").catch(() => {});
+    invoke("close_viewer_window").catch(() => {
+      window.__TAURI__?.window?.getCurrentWindow?.().close?.().catch?.(() => {});
+    });
     return;
   }
   $("viewer").classList.add("hidden");
@@ -2738,20 +2810,44 @@ function closeViewer() {
   viewerMode = null;
 }
 $("viewer-close").addEventListener("click", closeViewer);
-// QA 354：顶栏“弹出”按钮——把当前文本弹到独立系统窗口（可拖到副屏边看边聊），
-// 主窗口遮罩随之关闭；建窗失败报原文、遮罩保持打开（文本仍在原处可继续看）。
+// QA 354 / v1.4.2：顶栏“弹出”按钮——把当前文本弹到独立系统窗口（可拖到副屏边看边聊），
+// 防连点重复建窗，同时携带主题、来源消息、滚动位置与查找词无缝交接；建窗失败保持遮罩打开。
+let viewerPopoutInFlight = false;
 $("viewer-popout").addEventListener("click", async () => {
-  if (viewerMode !== "text" || !TV.path) return;
+  if (viewerPopoutInFlight || viewerMode !== "text" || !TV.path) return;
+  const btn = $("viewer-popout");
+  viewerPopoutInFlight = true;
+  if (btn) btn.disabled = true;
   try {
-    await invoke("open_viewer_window", { path: TV.path, name: TV.name });
+    const sc = $("viewer-scroll");
+    const findOpen = !$("viewer-findbar").classList.contains("hidden");
+    await invoke("open_viewer_window", {
+      path: TV.path,
+      name: TV.name,
+      theme: themePref(),
+      msgId: TV.msgId || null,
+      scrollTop: (!TV.transformed && sc) ? sc.scrollTop : 0,
+      findQ: (findOpen && TV.findQ) ? TV.findQ : null,
+    });
     closeViewer();
   } catch (e) {
     showToast(I18N.t("viewer.popOutFailed", { v: String(e) }));
+  } finally {
+    viewerPopoutInFlight = false;
+    if (btn) btn.disabled = false;
   }
 });
 document.addEventListener("keydown", (e) => {
   if ($("viewer").classList.contains("hidden")) return;
   if (e.key === "Escape") {
+    if (viewerMode === "text" && !$("viewer-fmt-menu").classList.contains("hidden")) {
+      closeViewerFmtMenu();
+      return;
+    }
+    if (viewerMode === "text" && !$("viewer-rename-wrap").classList.contains("hidden")) {
+      viewerRenameHide();
+      return;
+    }
     if (viewerMode === "text" && !$("viewer-findbar").classList.contains("hidden")) {
       closeFindBar();
       return;
@@ -2903,8 +2999,8 @@ $("viewer-media-open").addEventListener("click", async () => {
 // 小文件（≤4000 行）打开即全量算完，大文件只算可视区及滚动预取，
 // 结果只缓存视区附近（上限约 6000 行），不全量缓存。
 const TV = {
-  name: "", origText: "", text: "", lines: [], starts: [],
-  encoding: "", lang: "text", ext: "",
+  name: "", path: "", msgId: null, origText: "", text: "", lines: [], starts: [],
+  encoding: "", lang: "text", origLang: "text", ext: "",
   sel: null, hl: new Map(), stateAt: null, chW: 8,
   findQ: "", findHits: [], findPos: -1, transformed: null,
 };
@@ -2919,8 +3015,14 @@ function tvReset() {
   TV.findQ = ""; TV.findHits = []; TV.findPos = -1; TV.transformed = null;
   $("viewer-lines").innerHTML = "";
   $("viewer-gutter").innerHTML = "";
+  $("viewer-spacer").style.height = "";
+  $("viewer-gutter").style.height = "";
+  $("viewer-lines").style.paddingTop = "";
+  $("viewer-gutter").style.paddingTop = "";
   $("viewer-banner").classList.add("hidden");
   $("viewer-findbar").classList.add("hidden");
+  $("viewer-find-input").value = "";
+  $("viewer-find-count").textContent = "";
 }
 
 function base64ToBytes(b64) {
@@ -2990,6 +3092,13 @@ function utf8DamageCount(bytes) {
   return dmg;
 }
 
+function tvShowError(text) {
+  $("viewer-sub").textContent = "";
+  $("viewer-lines").innerHTML = `<div class="tv-error">${esc(text)}</div>`;
+  $("viewer-gutter").innerHTML = "";
+  $("viewer-status").textContent = text;
+}
+
 async function openTextViewer(info, msgId) {
   showViewer("text", info.name, I18N.t("viewer.loading"));
   tvReset();
@@ -2997,7 +3106,7 @@ async function openTextViewer(info, msgId) {
   // QA 354：记住文件路径——顶栏“弹出”按钮要把它传给新窗口。
   TV.path = info.path;
   // #8：记住来源消息 id——查看器改名要落到这条消息的文件身份上；
-  // 没有来源消息（理论上不存在此路径）时不给改名入口
+  // 没有来源消息（如 AI 附件）时不给改名入口
   TV.msgId = msgId || null;
   $("viewer-rename-btn").classList.toggle("hidden", !TV.msgId);
   viewerRenameHide();
@@ -3006,16 +3115,24 @@ async function openTextViewer(info, msgId) {
     data = await invoke("read_text_file", { path: info.path });
   } catch (e) {
     const msg = String(e);
-    closeViewer();
+    const errText = msg.startsWith("TOO_LARGE")
+      ? I18N.t("viewer.theFileIsTooLargeOver100MbItHasBeenLocatedInTheFolderPleaseUseA")
+      : (I18N.t("common.failedToOpen") + humanizeWsaError(msg));
     if (msg.startsWith("TOO_LARGE")) {
       // #9：超 100MB 的文本也不许回退系统打开（脚本类会变执行）——
       // 只在文件夹中定位，明示原因。
-      showToast(I18N.t("viewer.theFileIsTooLargeOver100MbItHasBeenLocatedInTheFolderPleaseUseA"));
       try { await invoke("reveal_file", { path: info.path }); } catch (_) { /* 忽略 */ }
-    } else {
-      showToast(I18N.t("common.failedToOpen") + humanizeWsaError(msg));
     }
-    return;
+    if (window.__VIEWER_REQ__) {
+      // v1.4.2：独立查看器窗口读档失败时不立即自毁窗口（否则用户根本看不到错误），
+      // 直接在查看器内展示错误原因，用户可正常关窗。
+      tvShowError(errText);
+      showToast(errText);
+    } else {
+      closeViewer();
+      showToast(errText);
+    }
+    return false;
   }
   TV.degraded = !!data.degraded;
   if (TV.degraded) showToast(I18N.t("viewer.theFileIsLargeItWasOpenedInPlainTextModeSyntaxHighlightingOff"));
@@ -3033,8 +3150,10 @@ async function openTextViewer(info, msgId) {
     TV.origText = TV.origText.slice(fence[0].length).replace(/\n?```[ \t]*\n?$/, "");
     TV.lang = langOfFence(fence[1]) || TV.lang;
   }
+  TV.origLang = TV.lang;
   $("viewer-sub").textContent = `${fmtSize(data.size)} · ${dec.enc}`;
   tvSetText(TV.origText);
+  return true;
 }
 
 // 围栏语言名 → 查看器内部高亮语言键（langOfExt 的表）；认不出返回 null，
@@ -3069,7 +3188,9 @@ function tvSetText(text) {
   TV.hl.clear();
   TV.stateAt = TV.lines.length <= TV_FULL_HL ? new Array(TV.lines.length + 1) : null;
   TV.findHits = []; TV.findPos = -1;
-  $("viewer-scroll").scrollTop = 0;
+  const sc = $("viewer-scroll");
+  sc.scrollTop = 0;
+  sc.scrollLeft = 0;
   tvMeasureCh();
   tvRender(); // 第一屏先出原文（无高亮），不等排版
   if (TV.lines.length <= TV_FULL_HL) {
@@ -3077,6 +3198,19 @@ function tvSetText(text) {
     tvRender();
   } else {
     tvEnsureHlVisible();
+  }
+  // v1.4.2：新弹出窗口首帧可能尚未完成布局（clientHeight === 0），下一帧补渲一次避免白屏。
+  if (!sc.clientHeight) {
+    requestAnimationFrame(() => {
+      if (viewerMode === "text" && TV.lines.length) {
+        tvRender();
+        tvEnsureHlVisible();
+      }
+    });
+  }
+  // 查找栏若正开着（如格式化/切回原文/改名后），按新正文重算命中与计数，不留过期高亮。
+  if (!$("viewer-findbar").classList.contains("hidden") && $("viewer-find-input").value) {
+    tvFindRun();
   }
   tvStatus();
 }
@@ -3157,6 +3291,7 @@ function tvLineHtml(i) {
     // 命中都从行首量一遍、在超长行上叠成平方级（评审意见）；
     // 重叠命中（at 回退）才回退整段实测。
     const hitW = tvStrW(TV.findQ);
+    const curHit = (TV.findPos >= 0 && TV.findPos < TV.findHits.length) ? TV.findHits[TV.findPos] : null;
     let at = line.indexOf(TV.findQ);
     let measuredTo = 0, accW = 0;
     while (at >= 0) {
@@ -3169,7 +3304,8 @@ function tvLineHtml(i) {
       } else {
         left = tvStrW(line.slice(0, at));
       }
-      rects.push(`<span class="tv-rect hit" data-l="${left}" data-w="${hitW}"></span>`);
+      const isCur = curHit && curHit.l === i && curHit.c === at;
+      rects.push(`<span class="tv-rect hit${isCur ? " hit-cur" : ""}" data-l="${left}" data-w="${hitW}"></span>`);
       at = line.indexOf(TV.findQ, at + 1);
     }
   }
@@ -3178,13 +3314,26 @@ function tvLineHtml(i) {
 }
 
 let tvScrollRaf = 0;
-$("viewer-scroll").addEventListener("scroll", () => {
+function tvScheduleViewportRender() {
   if (tvScrollRaf) return;
   tvScrollRaf = requestAnimationFrame(() => {
     tvScrollRaf = 0;
+    if (viewerMode !== "text" || !TV.lines.length) return;
     tvRender();
     tvEnsureHlVisible();
   });
+}
+$("viewer-scroll").addEventListener("scroll", () => {
+  closeViewerFmtMenu();
+  tvScheduleViewportRender();
+});
+// v1.4.2：窗口缩放/最大化/首帧排版落定后立即补渲可视区，消除下半窗空白或弹出首帧白屏。
+if (typeof ResizeObserver !== "undefined") {
+  const _tvScrollEl = $("viewer-scroll");
+  if (_tvScrollEl) new ResizeObserver(() => tvScheduleViewportRender()).observe(_tvScrollEl);
+}
+window.addEventListener("resize", () => {
+  if (viewerMode === "text" && TV.lines.length) tvScheduleViewportRender();
 });
 /** 大文件：只给可视区（上下各扩一屏）补高亮，其余滚动到了再算。 */
 function tvEnsureHlVisible() {
@@ -3453,10 +3602,20 @@ function tvPosFromEvent(e) {
 }
 let tvSelecting = false;
 $("viewer-lines").addEventListener("mousedown", (e) => {
-  if (viewerMode !== "text" || !TV.lines.length) return;
+  if (e.button !== 0 || viewerMode !== "text" || !TV.lines.length) return;
+  closeViewerFmtMenu();
   const pos = tvPosFromEvent(e);
-  TV.sel = { a: pos, f: { ...pos } };
-  tvSelecting = true;
+  if (e.detail === 3) {
+    // 三击选中整行
+    TV.sel = { a: { l: pos.l, c: 0 }, f: { l: pos.l, c: TV.lines[pos.l].length } };
+    tvSelecting = false;
+  } else if (e.shiftKey && TV.sel) {
+    TV.sel.f = pos;
+    tvSelecting = true;
+  } else {
+    TV.sel = { a: pos, f: { ...pos } };
+    tvSelecting = true;
+  }
   tvRender();
   tvStatus();
   e.preventDefault();
@@ -3467,11 +3626,14 @@ document.addEventListener("mousemove", (e) => {
   const r = sc.getBoundingClientRect();
   if (e.clientY < r.top + 28) sc.scrollTop -= 24;
   else if (e.clientY > r.bottom - 28) sc.scrollTop += 24;
+  if (e.clientX < r.left + 68) sc.scrollLeft = Math.max(0, sc.scrollLeft - 24);
+  else if (e.clientX > r.right - 24) sc.scrollLeft += 24;
   TV.sel.f = tvPosFromEvent(e);
   tvRender();
   tvStatus();
 });
 document.addEventListener("mouseup", () => { tvSelecting = false; });
+window.addEventListener("blur", () => { tvSelecting = false; closeViewerFmtMenu(); });
 $("viewer-lines").addEventListener("dblclick", (e) => {
   if (viewerMode !== "text" || !TV.lines.length) return;
   const pos = tvPosFromEvent(e);
@@ -3487,10 +3649,22 @@ $("viewer-lines").addEventListener("dblclick", (e) => {
 });
 
 function tvKeys(e) {
-  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
+  const inInput = e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA" || e.target.tagName === "SELECT");
+  if (e.key === "F3") {
+    e.preventDefault();
+    if ($("viewer-findbar").classList.contains("hidden")) openFindBar();
+    else tvFindJump(e.shiftKey ? -1 : 1);
+    return;
+  }
   const mod = e.ctrlKey || e.metaKey;
   if (!mod) return;
   const k = e.key.toLowerCase();
+  if (k === "f") {
+    e.preventDefault();
+    openFindBar();
+    return;
+  }
+  if (inInput) return;
   if (k === "a") {
     e.preventDefault();
     if (!TV.lines.length) return;
@@ -3506,9 +3680,6 @@ function tvKeys(e) {
       e.preventDefault();
       copyText(tvSelText());
     }
-  } else if (k === "f") {
-    e.preventDefault();
-    openFindBar();
   }
 }
 
@@ -3523,8 +3694,14 @@ function tvStatus() {
 
 // ---------- 文件内查找 ----------
 function openFindBar() {
+  closeViewerFmtMenu();
   $("viewer-findbar").classList.remove("hidden");
   const inp = $("viewer-find-input");
+  const sel = tvSelText();
+  if (sel && !sel.includes("\n") && sel.length <= 120 && inp.value !== sel) {
+    inp.value = sel;
+    tvFindRun();
+  }
   inp.focus();
   inp.select();
 }
@@ -3542,8 +3719,14 @@ function tvFindRun() {
   TV.findHits = [];
   TV.findPos = -1;
   if (q) {
-    for (let i = 0; i < TV.lines.length && TV.findHits.length < 2000; i++) {
-      if (TV.lines[i].includes(q)) TV.findHits.push(i);
+    const maxHits = 5000;
+    for (let i = 0; i < TV.lines.length && TV.findHits.length < maxHits; i++) {
+      const line = TV.lines[i];
+      let at = line.indexOf(q);
+      while (at >= 0 && TV.findHits.length < maxHits) {
+        TV.findHits.push({ l: i, c: at });
+        at = line.indexOf(q, at + 1);
+      }
     }
   }
   $("viewer-find-count").textContent = q
@@ -3557,12 +3740,22 @@ function tvFindJump(dir) {
     if (!TV.findHits.length) return;
   }
   TV.findPos = (TV.findPos + dir + TV.findHits.length) % TV.findHits.length;
-  const l = TV.findHits[TV.findPos];
-  const c = TV.lines[l].indexOf(TV.findQ);
+  const hit = TV.findHits[TV.findPos];
+  const l = hit.l, c = hit.c;
   TV.sel = { a: { l, c }, f: { l, c: c + TV.findQ.length } };
   const sc = $("viewer-scroll");
   sc.scrollTop = Math.max(0, l * TV_LINE_H - sc.clientHeight / 2);
+  // 长行横向自动滚到命中列可视范围内
+  const hitLeft = tvStrW(TV.lines[l].slice(0, c));
+  const hitW = tvStrW(TV.findQ);
+  const viewW = Math.max(0, sc.clientWidth - 68);
+  if (viewW > 0) {
+    if (hitLeft < sc.scrollLeft || hitLeft + hitW > sc.scrollLeft + viewW) {
+      sc.scrollLeft = Math.max(0, hitLeft - viewW / 3);
+    }
+  }
   $("viewer-find-count").textContent = I18N.t("common.matches", { v: TV.findPos + 1, length: TV.findHits.length });
+  tvEnsureHlVisible();
   tvRender();
   tvStatus();
 }
@@ -3617,7 +3810,7 @@ $("viewer-copy-all").addEventListener("click", () => {
 });
 $("viewer-banner-origin").addEventListener("click", () => {
   TV.transformed = null;
-  TV.lang = langOfExt(TV.ext);
+  TV.lang = TV.origLang || langOfExt(TV.ext);
   $("viewer-banner").classList.add("hidden");
   tvSetText(TV.origText);
 });
@@ -3662,7 +3855,15 @@ $("viewer-rename-ok").addEventListener("click", async () => {
     TV.name = finalName;
     TV.ext = fileExt(finalName);
     TV.lang = langOfExt(TV.ext);
+    TV.origLang = TV.lang;
+    // v1.4.2：同步刷新磁盘新路径，避免改名后点击“弹出到新窗口”仍拿旧路径报文件不存在。
+    const info = await invoke("file_info", { messageId: TV.msgId }).catch(() => null);
+    if (info && info.path) TV.path = info.path;
     $("viewer-title").textContent = finalName;
+    if (window.__VIEWER_REQ__) {
+      document.title = finalName;
+      window.__TAURI__?.window?.getCurrentWindow?.().setTitle?.(finalName).catch?.(() => {});
+    }
     viewerRenameHide();
     // 若正看着显示层变换结果，先回原文再按新语言重排高亮
     if (TV.transformed) {
@@ -3684,7 +3885,7 @@ $("viewer-rename-ok").addEventListener("click", async () => {
 // ---------- #7 按语言格式化（v2.6.6，全轻量自研、只改显示） ----------
 // 入口已并入格式化菜单（见上方 openViewerFmtMenu 第一项），此处只留实现。
 function tvLangLabel(lang) {
-  return { py: "Python", js: "JavaScript", c: I18N.t("common.javaCFamily"), sql: "SQL", ms: "MagicAPI", json: "JSON" }[lang] || I18N.t("common.generalCleanup");
+  return { py: "Python", js: "JavaScript", c: I18N.t("common.javaCFamily"), rust: "Rust", go: "Go", sql: "SQL", ms: "MagicAPI", json: "JSON", markup: "HTML / XML", css: "CSS", shell: "Shell" }[lang] || I18N.t("common.generalCleanup");
 }
 function tvFormatByLang() {
   const src = TV.origText;
@@ -3708,6 +3909,7 @@ function tvFormatByLang() {
     tvSetText(out);
     $("viewer-banner-text").textContent =
       I18N.t("viewer.appliedFormatDisplayOnlyTheOriginalTextWasNotChanged", { v: tvLangLabel(lang) });
+    $("viewer-banner-origin").classList.remove("hidden");
     $("viewer-banner").classList.remove("hidden");
     $("viewer-banner-copy").onclick = () => copyText(TV.text);
   } catch (e) {
@@ -3799,8 +4001,9 @@ function tvApplyTransform(kind) {
       const d = new Date(v);
       if (isNaN(d.getTime())) { showToast(I18N.t("viewer.theTimestampIsOutOfRange")); return; }
       const out = I18N.t("common.localTime", { v: m[0], v1: fmtDateTime(d) });
-      TV.transformed = kind;
       $("viewer-banner-text").textContent = I18N.t("viewer.timestampConvertedOriginalTextNotChanged", { out: out });
+      // 时间戳转换未改正文显示，仅提示转换结果，无需显示「查看原文」按钮
+      $("viewer-banner-origin").classList.add("hidden");
       $("viewer-banner").classList.remove("hidden");
       $("viewer-banner-copy").onclick = () => copyText(out);
       return;
@@ -3809,23 +4012,19 @@ function tvApplyTransform(kind) {
     if (kind === "jsonPretty") out = JSON.stringify(JSON.parse(src), null, 2);
     else if (kind === "jsonMin") out = JSON.stringify(JSON.parse(src));
     else if (kind === "xmlPretty") out = xmlPretty(src);
-    else if (kind === "reindent") out = reindentCode(src);
+    else if (kind === "reindent") out = reindentCode(src, TV.lang);
     else if (kind === "b64enc") out = b64EncodeText(src);
     else if (kind === "b64dec") out = b64DecodeText(src);
     else if (kind === "urlEnc") out = encodeURIComponent(src);
     else if (kind === "urlDec") out = decodeURIComponent(src);
     else return;
     TV.transformed = kind;
+    if (kind === "jsonPretty" || kind === "jsonMin") TV.lang = "json";
+    else if (kind === "xmlPretty") TV.lang = "markup";
     tvSetText(out);
-    if (kind === "jsonPretty" || kind === "jsonMin") {
-      TV.lang = "json";
-      TV.hl.clear();
-      TV.stateAt = TV.lines.length <= TV_FULL_HL ? new Array(TV.lines.length + 1) : null;
-      if (TV.lines.length <= TV_FULL_HL) tvHighlightRange(0, TV.lines.length);
-      tvRender();
-    }
     $("viewer-banner-text").textContent =
       I18N.t("common.appliedDisplayOnlyTheOriginalTextWasNotChanged", { v: tvFmtLabel(kind) });
+    $("viewer-banner-origin").classList.remove("hidden");
     $("viewer-banner").classList.remove("hidden");
     $("viewer-banner-copy").onclick = () => copyText(TV.text);
   } catch (e) {

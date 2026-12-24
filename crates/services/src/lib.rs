@@ -3767,6 +3767,19 @@ impl Node {
         }
     }
 
+    /// 写入纯文本到系统剪贴板（v1.4.2 兜底）：独立弹出窗口等场景下浏览器
+    /// `navigator.clipboard.writeText` 可能被权限或焦点策略拒绝，由后端原生
+    /// 剪贴板通道兜底写入，确保复制选区/全文始终可用。
+    pub fn copy_text_blocking(&self, text: &str) -> Result<(), ServiceError> {
+        match self.with_clipboard(|cb| cb.set_text(text.to_string())) {
+            Some(Ok(())) => Ok(()),
+            Some(Err(_)) => Err(ServiceError::Other(
+                "剪贴板正被其他程序占用，请稍后再试".into(),
+            )),
+            None => Err(ServiceError::Other("系统剪贴板不可用".into())),
+        }
+    }
+
     fn emit_clipboard_state(&self, connected: bool) {
         self.emit(Event::ClipboardState {
             local: self.clipboard_local_on(),

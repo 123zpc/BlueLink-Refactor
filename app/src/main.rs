@@ -1872,6 +1872,17 @@ async fn copy_image_clipboard(state: State<'_, AppState>, path: String) -> Resul
     Ok(format!("{w}×{h}"))
 }
 
+/// 复制纯文本到系统剪贴板（v1.4.2 兜底）：独立查看器窗口等场景下
+/// `navigator.clipboard.writeText` 可能被拒绝，由后端原生剪贴板通道兜底写入。
+#[tauri::command]
+async fn copy_text_clipboard(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || node.copy_text_blocking(&text))
+        .await
+        .map_err(|e| format!("复制失败：{e}"))?
+        .map_err(|e| e.to_string())
+}
+
 // ---------- 彩签分类（v2.2：颜色即分类） ----------
 #[tauri::command]
 fn list_categories(state: State<'_, AppState>) -> Result<Vec<Category>, String> {
@@ -2148,14 +2159,44 @@ fn file_info(
 /// 应用托管文件同步改磁盘名），返回最终生效的文件名。
 #[tauri::command]
 fn rename_message_file(
+    app: AppHandle,
     state: State<'_, AppState>,
     message_id: String,
     new_name: String,
 ) -> Result<String, String> {
-    state
+    let final_name = state
         .node
         .rename_message_file(&message_id, &new_name)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let new_path = state
+        .node
+        .storage
+        .get_message(&message_id)
+        .ok()
+        .flatten()
+        .and_then(|m| m.file_id)
+        .and_then(|fid| state.node.storage.get_file(&fid).ok().flatten())
+        .map(|f| f.path)
+        .unwrap_or_default();
+    if !new_path.is_empty() {
+        let new_key = normalize_viewer_path_key(&new_path);
+        if let Ok(mut map) = viewer_windows_map().lock() {
+            for entry in map.values_mut() {
+                if entry.msg_id.as_deref() == Some(message_id.as_str()) {
+                    entry.path_key = new_key.clone();
+                }
+            }
+        }
+    }
+    let _ = app.emit(
+        "file_renamed",
+        serde_json::json!({
+            "message_id": message_id,
+            "name": final_name,
+            "path": new_path,
+        }),
+    );
+    Ok(final_name)
 }
 
 /// 打开文件（#9 定版）：返回 "viewer" 表示应走内置查看器（文本/
@@ -2169,66 +2210,220 @@ fn open_file(path: String) -> Result<String, String> {
     }
 }
 
-/// QA 354：把文本查看器弹到独立系统窗口（边看边聊）。
-/// 新窗口与主窗口同源（index.html），靠初始化脚本注入 __VIEWER_REQ__
-/// 进入查看器模式，复用同一套 TV 文本模型/查找/格式化逻辑，不另写分叉。
-/// 位置按主窗口右下级联错开，避免完全重叠；建窗失败返回原文，前端报出。
+#[derive(Clone)]
+struct ViewerWindowEntry {
+    path_key: String,
+    msg_id: Option<String>,
+}
+
+fn viewer_windows_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, ViewerWindowEntry>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, ViewerWindowEntry>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn normalize_viewer_path_key(path: &str) -> String {
+    let resolved = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_string());
+    #[cfg(windows)]
+    {
+        resolved.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
+fn compute_viewer_position(
+    app: &AppHandle,
+    logical_w: f64,
+    logical_h: f64,
+    cascade_idx: usize,
+) -> Option<(f64, f64)> {
+    let main = app.get_webview_window("main")?;
+    if main.is_minimized().unwrap_or(false) {
+        return None;
+    }
+    let pos = main.outer_position().ok()?;
+    // Windows 最小化或异常离屏坐标（如 -32000）直接回落居中
+    if pos.x <= -10_000 || pos.y <= -10_000 {
+        return None;
+    }
+    let scale = main.scale_factor().unwrap_or(1.0).max(0.5);
+    let off_logical = 48.0 + 48.0 * ((cascade_idx % 6) as f64);
+    let mut lx = pos.x as f64 / scale + off_logical;
+    let mut ly = pos.y as f64 / scale + off_logical;
+    if let Ok(Some(mon)) = main.current_monitor().or_else(|_| main.primary_monitor()) {
+        let wa = mon.work_area();
+        let m_scale = mon.scale_factor().max(0.5);
+        let min_x = wa.position.x as f64 / m_scale;
+        let min_y = wa.position.y as f64 / m_scale;
+        let max_x = (min_x + wa.size.width as f64 / m_scale - logical_w).max(min_x);
+        let max_y = (min_y + wa.size.height as f64 / m_scale - logical_h).max(min_y);
+        lx = lx.clamp(min_x, max_x);
+        ly = ly.clamp(min_y, max_y);
+    }
+    Some((lx, ly))
+}
+
+/// QA 354 / v1.4.2：把文本查看器弹到独立系统窗口（边看边聊）。
+/// 必须是 `async fn` 并在 `spawn_blocking` 中调用 `WebviewWindowBuilder::build()`：
+/// 在 Windows 上，同步命令直接跑在 WebView2 的 UI 线程 IPC 回调里，同步建窗会
+/// 触发 WebView2 重入死锁（wry#583），导致新窗口异常且整个应用无法关闭。
+/// 同一文件若已在独立查看器打开则直接唤到前台复用，避免重复建窗；窗口坐标钳制在
+/// 当前显示器工作区内，并按主题预设标题栏与首帧底色消除深色闪白。
 #[tauri::command]
-fn open_viewer_window(app: tauri::AppHandle, path: String, name: String) -> Result<String, String> {
-    use tauri::{Manager, WebviewUrl};
-    static VIEWER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = VIEWER_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let label = format!("viewer-{n}");
-    let req = serde_json::json!({ "path": path, "name": name, "label": label });
-    let init_script = format!(
-        "window.__VIEWER_REQ__={};",
-        serde_json::to_string(&req).map_err(|e| e.to_string())?
-    );
-    let mut builder =
-        tauri::WebviewWindowBuilder::new(&app, label.clone(), WebviewUrl::App("index.html".into()))
-            .title(&name)
-            .inner_size(1000.0, 650.0)
-            .min_inner_size(600.0, 400.0)
-            .decorations(true)
-            .initialization_script(&init_script);
-    // 级联位置：主窗口右下错开 48px 起，每多一个已开的查看器窗口再加 48px；
-    // 取不到主窗口位置时居中。注意：outer_position 是物理像素，position
-    // 要逻辑像素，须按主窗口缩放换算。
-    if let Some(main) = app.get_webview_window("main") {
-        if let Ok(pos) = main.outer_position() {
-            let count = app
-                .webview_windows()
-                .keys()
-                .filter(|l| l.starts_with("viewer-"))
-                .count() as i32;
-            let off = 48 + 48 * count;
-            let scale = main.scale_factor().unwrap_or(1.0);
-            builder = builder.position((pos.x + off) as f64 / scale, (pos.y + off) as f64 / scale);
+#[allow(clippy::too_many_arguments)]
+async fn open_viewer_window(
+    app: AppHandle,
+    path: String,
+    name: String,
+    theme: Option<String>,
+    msg_id: Option<String>,
+    scroll_top: Option<f64>,
+    find_q: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        use tauri::WebviewUrl;
+        if !std::path::Path::new(&path).is_file() {
+            return Err("文件不存在或已被移动".into());
+        }
+        let path_key = normalize_viewer_path_key(&path);
+        // 清理已销毁的旧记录，并检查同一文件是否已在某个查看器窗口打开
+        let existing = {
+            let mut map = viewer_windows_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.retain(|lbl, _| app.get_webview_window(lbl).is_some());
+            map.iter()
+                .find(|(_, e)| e.path_key == path_key)
+                .map(|(lbl, _)| lbl.clone())
+        };
+        if let Some(existing_label) = existing {
+            if let Some(win) = app.get_webview_window(&existing_label) {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+                let wv: &tauri::Webview<tauri::Wry> = win.as_ref();
+                let _ = wv.set_focus();
+                return Ok(existing_label);
+            }
+        }
+
+        static VIEWER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = VIEWER_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let label = format!("viewer-{n}");
+        let req = serde_json::json!({
+            "path": path,
+            "name": name,
+            "label": label,
+            "msgId": msg_id,
+            "scrollTop": scroll_top.unwrap_or(0.0),
+            "findQ": find_q,
+        });
+        let req_json = serde_json::to_string(&req)
+            .map_err(|e| e.to_string())?
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        let init_script = format!("window.__VIEWER_REQ__={req_json};");
+
+        let explicit_theme = match theme.as_deref() {
+            Some("dark") => Some(tauri::Theme::Dark),
+            Some("light") => Some(tauri::Theme::Light),
+            _ => None,
+        };
+        let effective_dark = match explicit_theme {
+            Some(tauri::Theme::Dark) => true,
+            Some(tauri::Theme::Light) => false,
+            _ => app
+                .get_webview_window("main")
+                .and_then(|m| m.theme().ok())
+                .map(|t| matches!(t, tauri::Theme::Dark))
+                .unwrap_or(false),
+        };
+        let bg = if effective_dark {
+            tauri::window::Color(0x17, 0x18, 0x1A, 0xFF)
+        } else {
+            tauri::window::Color(0xF5, 0xF5, 0xF4, 0xFF)
+        };
+
+        let logical_w = 1000.0;
+        let logical_h = 650.0;
+        let cascade_idx = app
+            .webview_windows()
+            .keys()
+            .filter(|l| l.starts_with("viewer-"))
+            .count();
+
+        let mut builder = tauri::WebviewWindowBuilder::new(
+            &app,
+            label.clone(),
+            WebviewUrl::App("index.html".into()),
+        )
+        .title(&name)
+        .inner_size(logical_w, logical_h)
+        .min_inner_size(600.0, 400.0)
+        .decorations(true)
+        .theme(explicit_theme)
+        .background_color(bg)
+        .initialization_script(&init_script);
+
+        if let Some((lx, ly)) = compute_viewer_position(&app, logical_w, logical_h, cascade_idx) {
+            builder = builder.position(lx, ly);
         } else {
             builder = builder.center();
         }
-    } else {
-        builder = builder.center();
-    }
-    builder.build().map_err(|e| e.to_string())?;
-    Ok(label)
+
+        let win = builder.build().map_err(|e| e.to_string())?;
+        {
+            let mut map = viewer_windows_map()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.insert(label.clone(), ViewerWindowEntry { path_key, msg_id });
+        }
+        let cleanup_label = label.clone();
+        win.on_window_event(move |event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if let Ok(mut map) = viewer_windows_map().lock() {
+                    map.remove(&cleanup_label);
+                }
+            }
+        });
+        let _ = win.show();
+        let _ = win.set_focus();
+        Ok(label)
+    })
+    .await
+    .map_err(|e| format!("弹出窗口失败：{e}"))?
 }
 
-/// QA 354：查看器窗口内关闭自己。前端 window 插件未给查看器窗口授权
-/// （capability 只覆 main 窗口），故走核心命令由 Rust 侧关窗；主窗口
-/// 的遮罩关闭不走这里（只藏遮罩，不调此命令）。
+/// QA 354 / v1.4.2：查看器窗口内关闭自己。仅允许 `viewer-*` 标签调用，防止误关主窗口；
+/// 异步执行并使用 `destroy()` 立即释放窗口，避免在 IPC 回调里重入关窗事件导致卡死。
 #[tauri::command]
-fn close_viewer_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    window.close().map_err(|e| e.to_string())
+async fn close_viewer_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    let label = window.label().to_string();
+    if !label.starts_with("viewer-") {
+        return Ok(());
+    }
+    if let Ok(mut map) = viewer_windows_map().lock() {
+        map.remove(&label);
+    }
+    window.destroy().map_err(|e| e.to_string())
 }
 
-/// QA 354：关掉所有查看器弹出窗口（label 前缀 viewer-）。主窗口关闭
-/// （藏托盘/退出）时调用，不留孤儿窗口；弹出窗口自己关闭不走这里。
-fn close_viewer_windows(main: &tauri::WebviewWindow) {
-    use tauri::Manager as _;
-    for (label, win) in main.app_handle().webview_windows() {
+/// QA 354 / v1.4.2：强制销毁所有查看器弹出窗口（label 前缀 viewer-）。
+/// 主窗口隐藏到托盘、托盘退出或应用重启前调用，不留孤儿窗口且不阻断退出流程。
+fn close_viewer_windows(app: &AppHandle) {
+    if let Ok(mut map) = viewer_windows_map().lock() {
+        map.clear();
+    }
+    for (label, win) in app.webview_windows() {
         if label.starts_with("viewer-") {
-            let _ = win.close();
+            let _ = win.destroy();
         }
     }
 }
@@ -2725,6 +2920,8 @@ static CLIP_HOTKEY_ACTIVE: std::sync::Mutex<Option<String>> = std::sync::Mutex::
 /// v1.0.3 的后端信号只认「曾最小化」，关到托盘再打开这条最高频路径
 /// 没信号、前端只剩不可靠的页面 focus 路径，托盘恢复后焦点仍丢。
 static WINDOW_WAS_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// v1.4.2：进程已进入退出/重启流程的全局标记，置位后 CloseRequested 绝不再 prevent_close。
+static APP_QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 前端主界面已就绪（QA 303）：ui_ready 到达时置位。setup 的 8 秒兜底
 /// 只在它从未置位（前端异常没调 ui_ready）时才亮窗——旧版兜底不查此
@@ -2844,6 +3041,8 @@ async fn set_local_api(
 /// 直接 restart 会启到旧版或失效路径）；其余情况走 Tauri 标准 restart。
 #[tauri::command]
 fn restart_app(app: AppHandle) {
+    APP_QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
+    close_viewer_windows(&app);
     #[cfg(target_os = "linux")]
     {
         if let Ok(img) = std::env::var("APPIMAGE") {
@@ -3554,17 +3753,31 @@ pub(crate) fn show_main_window(app: &AppHandle) {
 /// Goodbye 发送已有 300ms best-effort 超时；这里再套 2 秒总超时，
 /// 断开流程万一卡住也不许拖住退出本身。
 fn graceful_quit(app: &AppHandle) {
-    use tauri::Manager as _;
     // 防重入：连点关闭/托盘退出重复触发时只跑一遍退出流程（评审整改）
-    static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if APP_QUITTING.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
+    }
+    // v1.4.2：立即销毁所有查看器弹出窗口并藏起主窗口，界面即时响应，绝不留孤儿窗口或堵住退出。
+    close_viewer_windows(app);
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.hide();
     }
     let handle = app.clone();
     let node = app.state::<AppState>().node.clone();
     bluelink_services::log_line("app", "用户退出应用：先通知对端断开，再退出进程");
     tauri::async_runtime::spawn(async move {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), node.disconnect()).await;
+        // 再次清理可能在 disconnect 间隙残余的窗口后触发退出
+        close_viewer_windows(&handle);
+        if let Some(main) = handle.get_webview_window("main") {
+            let _ = main.destroy();
+        }
+        // 兜底看门狗：若 WebView2/系统消息泵异常卡住导致 handle.exit(0) 未在 3 秒内结束进程，
+        // 强制退出，保证应用绝不陷入“无法关闭”的僵尸态。
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::process::exit(0);
+        });
         handle.exit(0);
     });
 }
@@ -4654,12 +4867,12 @@ fn main() {
                     // 再走，拦下关闭、优雅退出接管（与托盘退出同路）。
                     if let Some(window) = app.get_webview_window("main") {
                         let handle = app.handle().clone();
-                        let win = window.clone();
                         window.on_window_event(move |event| {
                             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                                if APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return;
+                                }
                                 api.prevent_close();
-                                // QA 354：退出前先关掉所有查看器弹出窗口，不留孤儿窗口。
-                                close_viewer_windows(&win);
                                 graceful_quit(&handle);
                             }
                         });
@@ -4668,11 +4881,19 @@ fn main() {
                 if tray_ok {
                     if let Some(window) = app.get_webview_window("main") {
                         let win = window.clone();
+                        let handle = app.handle().clone();
                         window.on_window_event(move |event| {
                             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                                if APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                                    return;
+                                }
                                 api.prevent_close();
-                                // QA 354：主窗口藏到托盘时一并关掉所有查看器弹出窗口，不留孤儿窗口。
-                                close_viewer_windows(&win);
+                                // QA 354 / v1.4.2：主窗口藏到托盘时异步销毁所有查看器弹出窗口，
+                                // 避免在 WndProc 回调内同步重入销毁子窗口，且不留孤儿窗口。
+                                let app_h = handle.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    close_viewer_windows(&app_h);
+                                });
                                 // #5：hide 成功才记「曾隐藏到托盘」（失败还
                                 // 置位会让下次普通获焦误发 window-restored，
                                 // 第三方评审采纳）；恢复获焦时补发该信号
@@ -4769,6 +4990,7 @@ fn main() {
             log_frontend_verbose,
             capture_window_snapshot,
             copy_image_clipboard,
+            copy_text_clipboard,
             ui_ready,
             list_categories,
             rename_category,

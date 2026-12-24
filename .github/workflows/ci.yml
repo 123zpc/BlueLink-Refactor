@@ -53,6 +53,7 @@ jobs:
           node qa/markdown_regression.mjs
           node qa/tokenizer_regression.mjs
           node qa/veil_and_locate_regression.mjs
+          node qa/text_viewer_regression.mjs
 
   # P2-5：版本号五处须一致（根 Cargo.toml、app/tauri.conf.json、
   # package.json、package-lock.json 两处），发版时人工 bump，漏一处

@@ -587,8 +587,17 @@ function refreshAllCategoryUI(mid) {
 /** 复制文字到系统剪贴板（与 AI 回答「复制」同一条 navigator.clipboard 路径），
  * 成败都给 toast，不静默。 */
 async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); showToast(I18N.t("common.copied")); }
-  catch (_) { showToast(I18N.t("settings.copyFailedTheSystemClipboardIsUnavailable")); }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(I18N.t("common.copied"));
+    return;
+  } catch (_) { /* 独立弹出窗口或无焦点态下回落后端原生剪贴板通道 */ }
+  try {
+    await invoke("copy_text_clipboard", { text });
+    showToast(I18N.t("common.copied"));
+  } catch (_) {
+    showToast(I18N.t("settings.copyFailedTheSystemClipboardIsUnavailable"));
+  }
 }
 
 /** 消息右键菜单（v2.5.1 补齐）：文字消息给「复制」；文件消息（含图片——
@@ -1365,9 +1374,11 @@ function resnapIfFollowing() {
     setTimeout(snap, 180);
   }
 }
-window.addEventListener("focus", () => resnapIfFollowing());
-listen("window-restored", () => resnapIfFollowing()).catch(() => {});
-document.addEventListener("visibilitychange", () => { if (!document.hidden) resnapIfFollowing(); });
+if (!window.__VIEWER_REQ__) {
+  window.addEventListener("focus", () => resnapIfFollowing());
+  listen("window-restored", () => resnapIfFollowing()).catch(() => {});
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) resnapIfFollowing(); });
+}
 for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
   if (!c) continue;
   c.addEventListener("load", (e) => {
@@ -2124,8 +2135,10 @@ function verifyComposerFocus(el) {
   setTimeout(() => check(false), 120);
   setTimeout(() => check(true), 400);
 }
-window.addEventListener("focus", () => restoreComposerFocus("page", false));
-listen("window-restored", () => restoreComposerFocus("backend", true)).catch(() => {});
+if (!window.__VIEWER_REQ__) {
+  window.addEventListener("focus", () => restoreComposerFocus("page", false));
+  listen("window-restored", () => restoreComposerFocus("backend", true)).catch(() => {});
+}
 $("btn-ai-stop").addEventListener("click", () => invoke("ai_stop"));
 // ⑥ AI 页「回到最新」：上滑后出现，点按回底并恢复跟随
 $("ai-messages").addEventListener("scroll", syncAiBottomBtn);
@@ -2178,6 +2191,16 @@ function positionToast() {
   const t = $("toast");
   if (!t) return;
   let bottom = TOAST_FALLBACK_BOTTOM;
+  const viewer = $("viewer");
+  if (viewer && !viewer.classList.contains("hidden")) {
+    const st = $("viewer-status");
+    if (st && st.offsetParent !== null) {
+      const sr = st.getBoundingClientRect();
+      if (sr.height > 0) bottom = Math.round(window.innerHeight - sr.top + TOAST_GAP);
+    }
+    t.style.bottom = bottom + "px";
+    return;
+  }
   for (const id of ["composer", "ai-composer"]) {
     const c = $(id);
     if (c && c.offsetParent !== null) {
@@ -3059,6 +3082,10 @@ $("palette-input").addEventListener("keydown", (e) => {
 });
 $("palette").addEventListener("click", (e) => { if (e.target === $("palette")) closePalette(); });
 document.addEventListener("keydown", (e) => {
+  // v1.4.2：独立查看器窗口或查看器全屏打开时，Ctrl+K 不得弹出主界面命令面板，
+  // Ctrl+A 交由查看器自身的数据层选区模型（tvKeys）处理，避免原生 DOM 选区叠加冲突。
+  const viewerEl = $("viewer");
+  if (window.__VIEWER_REQ__ || (viewerEl && !viewerEl.classList.contains("hidden"))) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); openPalette(); }
   // #16 Ctrl+A 作用域（v2.6.5）：只作用于焦点/选区所在的内容区，绝不
   // 跨区把整个界面选蓝。输入框走原生全选（不拦）；光标在某个消息

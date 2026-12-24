@@ -1299,6 +1299,9 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* ---------- 内置查看器（v2.6.0）：页内全屏覆盖层 ---------- */
 #viewer { position: fixed; inset: 0; z-index: 55; background: var(--bg);
   display: flex; flex-direction: column; }
+/* v1.4.2：独立查看器窗口隐藏主界面 DOM，避免隐藏中的输入框/标题栏干扰布局、焦点与 toast 定位 */
+body.viewer-standalone #titlebar,
+body.viewer-standalone #app { display: none !important; }
 .viewer-top { display: flex; align-items: center; gap: 10px; padding: 8px 12px;
   background: var(--panel); border-bottom: 1px solid var(--border); flex: none; }
 /* QA 355：查看器打开时窗口拖不动——#viewer 全屏盖住标题栏拖拽区，顶栏空白处
@@ -1350,7 +1353,10 @@ section { display: flex; flex-direction: column; height: 100%; }
 .tv-code { position: relative; }
 .tv-rect { position: absolute; top: 1px; bottom: 1px; border-radius: 2px; pointer-events: none; }
 .tv-rect.sel { background: rgba(37, 99, 235, 0.30); }
-.tv-rect.hit { background: rgba(217, 119, 6, 0.38); }
+.tv-rect.hit { background: rgba(217, 119, 6, 0.34); }
+.tv-rect.hit.hit-cur { background: rgba(217, 119, 6, 0.62); box-shadow: inset 0 0 0 1px rgba(217, 119, 6, 0.9); }
+.tv-error { padding: 36px 24px; text-align: center; color: var(--text-2);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13.5px; line-height: 22px; }
 #viewer-status { padding: 5px 12px; border-top: 1px solid var(--border);
   background: var(--panel); flex: none; }
 .tk-kw { color: #7C3AED; }
