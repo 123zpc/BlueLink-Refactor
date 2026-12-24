@@ -1,0 +1,50 @@
+name: 自动重跑 0 步排队取消的作业
+
+# 兜底策略：当 CI 或 发布安装包 中有作业因 GitHub Actions 托管池拥堵（排队满 15 分钟、
+# 未分到任何 runner、0 步即被平台取消）导致整个工作流失败时，自动执行一次 rerun-failed-jobs。
+# 严格防死循环与防误重试：
+#   1. 最多重试到第 5 次尝试（run_attempt < 5）；
+#   2. 仅当所有非成功、非跳过的作业都同时满足 conclusion == "cancelled"、
+#      runner_name == "" 且 steps 长度为 0 时才重跑；任何真实代码/编译失败绝不重跑。
+on:
+  workflow_run:
+    workflows: ["CI", "发布安装包"]
+    types: [completed]
+
+jobs:
+  retry-if-queue-cancelled:
+    name: 检测 0 步排队取消并自动重跑
+    if: ${{ github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: 检查失败原因并决定是否重跑
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "目标运行: #${RUN_ID}, 第 ${ATTEMPT} 次尝试"
+          if [ "${ATTEMPT}" -ge 5 ]; then
+            echo "已达最大自动重试上限 (5 次)，停止自动重跑。"
+            exit 0
+          fi
+
+          jobs_json=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${ATTEMPT}/jobs?per_page=100")
+          bad_count=$(echo "${jobs_json}" | jq '[.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")] | length')
+          zero_step_cancelled=$(echo "${jobs_json}" | jq '[.jobs[] | select(.conclusion == "cancelled" and ((.runner_name // "") == "") and ((.steps // []) | length == 0))] | length')
+
+          echo "异常作业数: ${bad_count}，其中 0 步排队取消数: ${zero_step_cancelled}"
+          if [ "${bad_count}" -eq 0 ] || [ "${bad_count}" -ne "${zero_step_cancelled}" ]; then
+            echo "存在非 0 步排队取消的失败作业（或无异常作业），不执行自动重跑。"
+            exit 0
+          fi
+
+          echo "确认为纯平台排队取消（0 步未分到 runner），等待 45 秒后调用 rerun-failed-jobs..."
+          sleep 45
+          gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+          echo "已提交 rerun-failed-jobs。"

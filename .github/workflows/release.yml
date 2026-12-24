@@ -1,14 +1,17 @@
 name: 发布安装包
 
 # 打 v* 标签时触发：在三平台分别打包，并把安装包挂到对应的 GitHub Release（草稿）。
-# v1.4.1：支持 workflow_dispatch 指定 tag 与单平台补跑（例如 macos-latest 排队超时后单补）。
+# v1.4.1：支持 workflow_dispatch 指定 tag 与单平台补跑。
+# v1.4.2：macOS 改用 macos-15-intel 交叉编译 --target aarch64-apple-darwin（规避 GitHub
+# Actions macOS ARM64 池 15 分钟 0 步排队取消，actions/runner-images#15291），产物仍为原生
+# Apple Silicon 包与 darwin-aarch64 更新键；并将 verify-installer 解耦为仅依赖 Windows 打包。
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "要构建或补跑的标签（例如 v1.4.1）"
+        description: "要构建或补跑的标签（例如 v1.4.2）"
         required: true
         type: string
       os:
@@ -20,27 +23,25 @@ on:
           - all
           - windows-latest
           - ubuntu-latest
-          - macos-latest
+          - macos-15-intel
+          - macos-15
+      verify_installer:
+        description: "单跑非 Windows 平台时是否顺带校验草稿 Release 的 Windows 安装包哈希"
+        required: false
+        default: true
+        type: boolean
 
 jobs:
-  bundle:
-    name: 打包（${{ matrix.os }}）
-    runs-on: ${{ matrix.os }}
+  bundle-windows:
+    name: 打包（windows-latest）
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.os == 'all' || inputs.os == 'windows-latest' }}
+    runs-on: windows-latest
     permissions:
       contents: write
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.os && inputs.os != 'all' && format('["{0}"]', inputs.os) || '["ubuntu-latest","windows-latest","macos-latest"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - name: 安装 Linux 桌面构建依赖（Tauri/WebKit）
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
       - name: Rust 编译缓存
@@ -58,7 +59,6 @@ jobs:
       # 再由下方 tauri-action 以 --features simpleble 打包。Linux/macOS 不启用
       # （不引入 CMake/D-Bus 原生依赖），其包内 SimpleBLE 入口会如实回落经典蓝牙。
       - name: 校验 Windows 构建包含 SimpleBLE
-        if: runner.os == 'Windows'
         run: cargo tree -p bluelink-app --features simpleble -i simplersble
       # ②(a) 防再犯（v1.0.2）：latest.json 的 notes 由 tauri-action 在
       # 创建 Release 时按当时正文生成——v1.0.1 那次正文是事后在网页
@@ -104,14 +104,74 @@ jobs:
           includeUpdaterJson: true
           # 用仓库钉死的本地 CLI（见上方 npm ci 步骤），不走全局浮动安装
           tauriScript: "npm run tauri"
-          args: ${{ runner.os == 'Windows' && '--features simpleble' || '' }}
+          args: "--features simpleble"
+
+  bundle-unix:
+    name: 打包（${{ matrix.os }}）
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.os == 'all' || inputs.os == 'ubuntu-latest' || inputs.os == 'macos-15-intel' || inputs.os == 'macos-15' }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.os != 'all' && inputs.os != 'windows-latest') && format('["{0}"]', inputs.os) || '["ubuntu-latest","macos-15-intel"]') }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: 安装 Linux 桌面构建依赖（Tauri/WebKit）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - name: 安装 Apple Silicon 交叉编译目标（Intel macOS Runner）
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: rustup target add aarch64-apple-darwin
+      - name: Rust 编译缓存
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin' || '' }}
+      - name: 安装钉死的 Tauri CLI（版本见 package.json）
+        run: npm ci --ignore-scripts
+      - name: 读取发布说明
+        id: notes
+        shell: bash
+        run: |
+          tag="${{ inputs.tag || github.ref_name }}"
+          f="docs/releases/${tag}.md"
+          test -f "$f" || { echo "缺少发布说明 $f"; exit 1; }
+          d="BLUELINK_NOTES_$(date +%s)_$$_$RANDOM"
+          {
+            echo "body<<$d"
+            cat "$f"
+            echo "$d"
+          } >> "$GITHUB_OUTPUT"
+      - name: 打包并上传到 Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          tagName: ${{ inputs.tag || github.ref_name }}
+          releaseName: "BlueLink ${{ inputs.tag || github.ref_name }}"
+          releaseBody: ${{ steps.notes.outputs.body }}
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          tauriScript: "npm run tauri"
+          args: ${{ runner.os == 'macOS' && runner.arch == 'X64' && '--target aarch64-apple-darwin' || '' }}
 
   # 安装包构成防漂移校验（QA 231）：草稿建好后拆 Windows 安装包，
   # 核对 NSIS 插件 nsis_tauri_utils.dll 的 sha256 必须与 v1.0.6 包内
   # 原件一致；不一致说明打包工具链又漂移了，直接红灯，不许发布。
+  # v1.4.2：仅依赖 bundle-windows，不再被 macOS 队列阻塞。
   verify-installer:
     name: 校验安装包构成（防工具链漂移）
-    needs: bundle
+    needs: [bundle-windows]
+    if: ${{ always() && needs.bundle-windows.result != 'failure' && needs.bundle-windows.result != 'cancelled' && (github.event_name != 'workflow_dispatch' || inputs.os == 'all' || inputs.os == 'windows-latest' || inputs.verify_installer) }}
     runs-on: windows-latest
     permissions:
       contents: write
