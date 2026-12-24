@@ -1,7 +1,7 @@
 /**
  * 前端主题扫掠与消息定位回归测试（v1.4.0 / v1.4.1）：
  * - PART 1 (ui/app-shell.js): 零重捕 C1 连续反向扫掠、1 帧无缝卸载、Muse #3 resize/尺寸校验、
- *   以及 O3 qa366log 降级至 log_frontend_verbose。
+ *   以及 O3 qa366log 已删除（主题切换零诊断日志）。
  * - PART 2 (ui/app-core.js): smoothCenterElement 实时跟踪单程居中（零过冲回弹）、边界夹紧、
  *   用户滚轮中断与清理、locatePreserveAnchor 锚定防漂移。
  * - PART 3 (ui/app-core.js + ui/boot-theme.js + ui/index.html):
@@ -208,7 +208,7 @@ function createVeilHarness({ dpr = 1.5, innerWidth = 1280, innerHeight = 800, ca
   };
 }
 
-// Test 1A: Normal full Light -> Dark sweep preserves exact 1.2s veilCurve & routes logs to verbose (O3)
+// Test 1A: Normal full Light -> Dark sweep preserves exact 1.2s veilCurve & writes no diagnostic logs (O3)
 {
   const h = createVeilHarness();
   h.requestTheme("dark");
@@ -223,10 +223,10 @@ function createVeilHarness({ dpr = 1.5, innerWidth = 1280, innerHeight = 800, ca
   assert.equal(h.Veil.snapshot, null);
   assert.equal(h.activeUrls.size, 0);
   assert.equal(h.storage.get("bl-theme"), "dark");
-  // O3: qa366log must NOT pollute permanent log_frontend
-  assert.equal(h.logs.length, 0, "qa366log must not write to permanent log_frontend");
-  assert(h.verboseLogs.length > 0, "qa366log should write to log_frontend_verbose");
-  console.log("PASS 1A: Normal 1.2s sweep preserves veilCurve, 1 capture, and O3 verbose-only logging");
+  // O3: qa366log removed — theme switch must write to neither log_frontend nor log_frontend_verbose
+  assert.equal(h.logs.length, 0, "theme switch must not write to permanent log_frontend");
+  assert.equal(h.verboseLogs.length, 0, "qa366log removed: theme switch must not write to log_frontend_verbose either");
+  console.log("PASS 1A: Normal 1.2s sweep preserves veilCurve, 1 capture, and O3 no diagnostic logging");
 }
 
 // Test 1B: Mid-sweep interrupt Light -> Dark -> Light (ZERO recapture, C1 smooth turnaround, 1-frame return)
