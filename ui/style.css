@@ -731,7 +731,8 @@ section { display: flex; flex-direction: column; height: 100%; }
 .composer-row { display: flex; gap: 8px; align-items: flex-end; }
 .composer-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; /* 圆角收口至规范上限 10（原 14，QA 290 待裁收尾） */
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.16); padding: 7px; }
-.composer-card:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 8px 28px rgba(0, 0, 0, 0.16); }
+.composer-card:focus-within,
+.composer-card.focus-hold { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft), 0 8px 28px rgba(0, 0, 0, 0.16); }
 .composer-card textarea { flex: 1; min-width: 0; border: none; background: transparent; padding: 7px 6px;
   font: inherit; line-height: 1.5; resize: none; color: var(--text); max-height: 168px; overflow-y: auto;
   scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }

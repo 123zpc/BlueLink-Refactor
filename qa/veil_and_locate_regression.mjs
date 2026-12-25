@@ -996,7 +996,88 @@ function createLocateEndToEndHarness() {
   msgMock.scrollTop = 8115;
   btnCtx.__syncBottomBtn();
   assert(btnClasses.has("hidden"), "v1.4.5: restoring at bottom must re-hide #btn-bottom");
-  console.log("PASS 3F: v1.4.4/v1.4.5 Taskbar minimize/restore anti-jank, focus atomic, and #btn-bottom guards");
+  // 4) v1.4.6: .composer-card.focus-hold holds visual focus ring across blur->60ms->focus rebind
+  //    and releases cleanly upon el.focus() or outside pointerdown
+  assert(styleCss.includes(".composer-card.focus-hold"), "v1.4.6: style.css must define .composer-card.focus-hold matching :focus-within");
+  const f0 = chatSrc.indexOf("let lastComposerId = null;");
+  const f1 = chatSrc.indexOf("let focusVerifySeq = 0;");
+  assert(f0 > 0 && f1 > f0, "failed to slice focus-hold block from ui/app-chat.js");
+  const cardClasses = new Set();
+  const docListeners = new Map();
+  const timers = [];
+  let activeEl = null;
+  let blurCalls = 0;
+  let focusCalls = 0;
+  let verifyCalls = 0;
+  const cardMock = {
+    classList: {
+      add: (c) => cardClasses.add(c),
+      remove: (c) => cardClasses.delete(c),
+      contains: (c) => cardClasses.has(c),
+    },
+    contains: (node) => node === inputMock,
+  };
+  const inputMock = {
+    id: "input",
+    tagName: "TEXTAREA",
+    offsetParent: {},
+    closest: (sel) => (sel === ".composer-card" ? cardMock : null),
+    blur() { blurCalls++; activeEl = null; },
+    focus() { focusCalls++; activeEl = inputMock; },
+  };
+  activeEl = inputMock;
+  const focusCtx = vm.createContext({
+    Date: { now: () => 10_000 },
+    state: { view: "chat" },
+    setTitlebarNoHover() {},
+    _tbNoHoverActive: false,
+    isWindowMinimizedOrHidden: () => hidden || winW < 80 || winH < 80,
+    verifyComposerFocus() { verifyCalls++; },
+    invoke: () => Promise.resolve(),
+    $: (id) => (id === "input" ? inputMock : null),
+    setTimeout(fn, ms) { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout(id) { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
+    document: {
+      get hidden() { return hidden; },
+      get activeElement() { return activeEl; },
+      querySelector: () => null,
+      addEventListener(ev, fn) {
+        if (!docListeners.has(ev)) docListeners.set(ev, []);
+        docListeners.get(ev).push(fn);
+      },
+    },
+  });
+  vm.runInContext(
+    chatSrc.slice(f0, f1) + "\nglobalThis.__restoreComposerFocus = restoreComposerFocus;\n",
+    focusCtx,
+  );
+  // Minimize while #input is active -> .focus-hold locks ring immediately
+  hidden = true; winW = 0; winH = 0;
+  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  assert(cardClasses.has("focus-hold"), "v1.4.6: hiding while #input focused must engage .focus-hold");
+  // Restore -> backend triggers restoreComposerFocus while active === #input (residual fake focus)
+  hidden = false; winW = 900; winH = 600;
+  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  focusCtx.__restoreComposerFocus("backend", true);
+  assert.equal(blurCalls, 1, "v1.4.6: residual fake focus must still blur to break WebView2 stale state");
+  assert.equal(activeEl, null);
+  assert(cardClasses.has("focus-hold"), "v1.4.6: .focus-hold MUST stay lit during the 60ms blur->focus gap");
+  // Run the 60ms re-focus timer -> real focus returns & .focus-hold hands off seamlessly
+  const reFocusTimer = timers.find((t) => !t.cleared && t.ms === 60);
+  assert(reFocusTimer, "v1.4.6: expected 60ms re-focus timer");
+  reFocusTimer.fn();
+  assert.equal(focusCalls, 1);
+  assert.equal(activeEl, inputMock);
+  assert(!cardClasses.has("focus-hold"), "v1.4.6: .focus-hold must release immediately once el.focus() lands");
+  assert.equal(verifyCalls, 1);
+  // Outside pointerdown clears .focus-hold immediately if user clicks elsewhere before restore completes
+  hidden = true;
+  for (const fn of docListeners.get("visibilitychange") || []) fn();
+  assert(cardClasses.has("focus-hold"));
+  hidden = false;
+  for (const fn of docListeners.get("pointerdown") || []) fn({ target: { id: "outside" } });
+  assert(!cardClasses.has("focus-hold"), "v1.4.6: clicking outside composer must immediately release .focus-hold");
+  console.log("PASS 3F: v1.4.4-v1.4.6 Taskbar anti-jank, focus atomic, #btn-bottom & seamless .focus-hold verified");
 }
 
 console.log("\nALL VEIL & LOCATE REGRESSION TESTS PASSED!");

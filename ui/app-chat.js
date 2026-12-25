@@ -2030,8 +2030,38 @@ $("ai-input").addEventListener("paste", async (e) => {
 let lastComposerId = null; // 最后聚焦的主输入框 id（"input" | "ai-input"）
 let lastComposerAt = 0;
 let lastOtherInputAt = 0; // 最后一次聚焦别处控件的时间戳（判定先后用）
+// v1.4.6：视觉焦点锁定——最小化→恢复的 220ms 等待及 blur→60ms→focus 破假焦点
+// 期间，给 .composer-card 临时挂 .focus-hold 保持蓝色边框与柔影不熄灭，焦点还回
+// 后无缝交棒给原生 :focus-within；用户点别处、切焦点或超 600ms 兜底自动摘除。
+let _focusHoldCard = null;
+let _focusHoldTimer = 0;
+function holdComposerFocusRing(el) {
+  const card = el && typeof el.closest === "function" ? el.closest(".composer-card") : null;
+  if (!card) return;
+  if (_focusHoldCard && _focusHoldCard !== card) _focusHoldCard.classList.remove("focus-hold");
+  _focusHoldCard = card;
+  card.classList.add("focus-hold");
+}
+function releaseComposerFocusRing() {
+  if (_focusHoldTimer) {
+    clearTimeout(_focusHoldTimer);
+    _focusHoldTimer = 0;
+  }
+  if (_focusHoldCard) {
+    _focusHoldCard.classList.remove("focus-hold");
+    _focusHoldCard = null;
+  }
+}
+document.addEventListener("pointerdown", (e) => {
+  if (_focusHoldCard && (!_focusHoldCard.contains || !_focusHoldCard.contains(e.target))) {
+    releaseComposerFocusRing();
+  }
+}, { capture: true, passive: true });
 document.addEventListener("focusin", (e) => {
   const t = e.target;
+  if (_focusHoldCard && (!_focusHoldCard.contains || !_focusHoldCard.contains(t))) {
+    releaseComposerFocusRing();
+  }
   if (!t || (t.tagName !== "INPUT" && t.tagName !== "TEXTAREA")) return;
   if (t.id === "input" || t.id === "ai-input") {
     lastComposerId = t.id;
@@ -2053,7 +2083,14 @@ let lastFocusDoneAt = 0; // 上次真正执行还焦点的时刻（双路同轮�
 // 页面路径据此也走强制重抢，兜后端 window-restored 信号漏发的场合。
 let pageWasHidden = false;
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) pageWasHidden = true;
+  if (document.hidden) {
+    pageWasHidden = true;
+    const ae = document.activeElement;
+    if (ae && (ae.id === "input" || ae.id === "ai-input")) holdComposerFocusRing(ae);
+  } else if (_focusHoldCard) {
+    if (_focusHoldTimer) clearTimeout(_focusHoldTimer);
+    _focusHoldTimer = setTimeout(releaseComposerFocusRing, 600);
+  }
 });
 // QA 337：关到托盘 hide / 最小化时鼠标正悬在标题栏按钮上，窗口隐藏后页面
 // 收不到鼠标离开事件，恢复时渲染器仍以为鼠标在按钮上、:hover 卡住，关闭
@@ -2083,10 +2120,12 @@ function restoreComposerFocus(source, force) {
   };
   if (isWindowMinimizedOrHidden()) return;
   if (document.querySelector(FOCUS_BLOCKER_SEL)) {
+    releaseComposerFocusRing();
     note("窗口恢复还焦点：有对话框/菜单/查看器打开，跳过");
     return;
   }
   if (lastOtherInputAt > lastComposerAt) { // 失焦前最后停在别处控件
+    releaseComposerFocusRing();
     note("窗口恢复还焦点：失焦前停在别处控件，跳过");
     return;
   }
@@ -2095,37 +2134,50 @@ function restoreComposerFocus(source, force) {
     el = state.view === "ai" ? $("ai-input") : state.view === "chat" ? $("input") : null;
   }
   if (!el || el.offsetParent === null) {
+    releaseComposerFocusRing();
     note("窗口恢复还焦点：当前页无主输入框，跳过");
     return;
   }
   const active = document.activeElement;
   const activeDesc = active ? active.tagName + (active.id ? "#" + active.id : "") : "无";
   if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && active !== el) {
+    releaseComposerFocusRing();
     note(`窗口恢复还焦点：焦点在别处输入控件（${activeDesc}），跳过`);
     return;
   }
-  if (active === el && !force && !pageWasHidden) return; // 页面路径旧口径：已在输入框就不动
+  if (active === el && !force && !pageWasHidden) {
+    releaseComposerFocusRing();
+    return; // 页面路径旧口径：已在输入框就不动
+  }
   const now = Date.now();
   if (now - lastFocusDoneAt < 300) return; // 页面事件与后端事件同轮先后到，只执行一次
   lastFocusDoneAt = now;
   pageWasHidden = false;
-  // v1.0.4 复测 #3：旧写法同步 blur→focus 被 WebView2 合并成空操作
-  // ——焦点没真正离开过，DOM 焦点看着在输入框（蓝圈在）、键盘焦点
-  // 却没回来，照样打不了字。改成先摘、隔一拍再落：blur 后等 60ms
-  // 让引擎真正处理完失焦，再 focus 并走原两档复核。
-  if (active === el) el.blur(); // 残留焦点先摘
+  // v1.0.4 复测 #3 / v1.4.6：残留 DOM 焦点（active === el）必须先 blur 隔 60ms 再 focus
+  // 才能破掉 WebView2 假焦点；期间用 .focus-hold 钉住外框蓝环，视觉上零熄灭闪烁。
+  // 若 active 本已不在 el 上，则直接 focus 并无缝摘掉 .focus-hold，不再空等 60ms。
   invoke("log_frontend_verbose", { msg: `窗口恢复还焦点（${source}）：恢复前 activeElement=${activeDesc}，已还给 #${el.id}` }).catch(() => {});
-  setTimeout(() => {
-    // 这 60ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
-    // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
-    // 强制重抢（评审整改）
-    if (document.hidden || document.querySelector(FOCUS_BLOCKER_SEL)) {
-      pageWasHidden = true;
-      return;
-    }
+  if (active === el) {
+    holdComposerFocusRing(el);
+    el.blur(); // 残留焦点先摘
+    setTimeout(() => {
+      // 这 60ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
+      // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
+      // 强制重抢（评审整改）
+      if (document.hidden || document.querySelector(FOCUS_BLOCKER_SEL)) {
+        releaseComposerFocusRing();
+        pageWasHidden = true;
+        return;
+      }
+      el.focus();
+      releaseComposerFocusRing();
+      verifyComposerFocus(el);
+    }, 60);
+  } else {
     el.focus();
+    releaseComposerFocusRing();
     verifyComposerFocus(el);
-  }, 60);
+  }
 }
 // v1.0.4 验后 #5：还焦点后的延时复核。旧版在 el.focus() 后同步写下
 // 「已还焦点」就收工，可 WebView2 在窗口恢复后会异步把键盘焦点重置
