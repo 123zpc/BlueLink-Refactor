@@ -2030,19 +2030,33 @@ $("ai-input").addEventListener("paste", async (e) => {
 let lastComposerId = null; // 最后聚焦的主输入框 id（"input" | "ai-input"）
 let lastComposerAt = 0;
 let lastOtherInputAt = 0; // 最后一次聚焦别处控件的时间戳（判定先后用）
-// v1.4.6：视觉焦点锁定——最小化→恢复的 220ms 等待及 blur→60ms→focus 破假焦点
-// 期间，给 .composer-card 临时挂 .focus-hold 保持蓝色边框与柔影不熄灭，焦点还回
-// 后无缝交棒给原生 :focus-within；用户点别处、切焦点或超 600ms 兜底自动摘除。
+// v1.4.6 / v1.4.8：视觉焦点锁定——窗口失焦/最小化前即刻挂 .focus-hold 保持蓝色
+// 边框与柔影不熄灭（避免 DWM 快照存成灰框、恢复时灰→蓝闪烁），隐藏态暗中 blur()
+// 破除 WebView2 假焦点（恢复时不产生可见光标闪断），直至 focus_main_webview 返回并
+// 确认焦点落定后再无缝交棒给原生 :focus-within；点外部、切焦点或超时兜底自动摘除。
 let _focusHoldCard = null;
 let _focusHoldTimer = 0;
+let _blurGraceTimer = 0;
+function clearBlurGraceTimer() {
+  if (_blurGraceTimer) {
+    clearTimeout(_blurGraceTimer);
+    _blurGraceTimer = 0;
+  }
+}
 function holdComposerFocusRing(el) {
   const card = el && typeof el.closest === "function" ? el.closest(".composer-card") : null;
   if (!card) return;
+  clearBlurGraceTimer();
+  if (_focusHoldTimer) {
+    clearTimeout(_focusHoldTimer);
+    _focusHoldTimer = 0;
+  }
   if (_focusHoldCard && _focusHoldCard !== card) _focusHoldCard.classList.remove("focus-hold");
   _focusHoldCard = card;
   card.classList.add("focus-hold");
 }
 function releaseComposerFocusRing() {
+  clearBlurGraceTimer();
   if (_focusHoldTimer) {
     clearTimeout(_focusHoldTimer);
     _focusHoldTimer = 0;
@@ -2053,7 +2067,9 @@ function releaseComposerFocusRing() {
   }
 }
 document.addEventListener("pointerdown", (e) => {
-  if (_focusHoldCard && (!_focusHoldCard.contains || !_focusHoldCard.contains(e.target))) {
+  const t = e && e.target;
+  if (t && typeof t.closest === "function" && t.closest("#tb-min, #tb-close")) return;
+  if (_focusHoldCard && (!_focusHoldCard.contains || !_focusHoldCard.contains(t))) {
     releaseComposerFocusRing();
   }
 }, { capture: true, passive: true });
@@ -2082,19 +2098,45 @@ let lastFocusDoneAt = 0; // 上次真正执行还焦点的时刻（双路同轮�
 // 页面曾被隐藏过（关到托盘 hide / 最小化都会让 document.hidden 转真）：
 // 页面路径据此也走强制重抢，兜后端 window-restored 信号漏发的场合。
 let pageWasHidden = false;
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    pageWasHidden = true;
+if (typeof window !== "undefined" && !window.__VIEWER_REQ__) {
+  window.addEventListener("blur", () => {
+    // v1.4.8：Windows 点击任务栏最小化前会先发 window.blur 再最小化，Chromium 的
+    // :focus-within 在失焦当帧就会失效，导致 DWM 把灰框存成最小化快照、再打开时灰→蓝闪烁。
+    // 失焦当帧先挂 .focus-hold 并在 160ms 宽限期内观望：若紧接着进入隐藏（最小化/托盘），
+    // visibilitychange 会取消宽限并全程锁到恢复完成；若只是切去旁窗未最小化，160ms 后自动摘除。
+    if (document.hidden) return;
     const ae = document.activeElement;
     if (ae && (ae.id === "input" || ae.id === "ai-input")) {
       holdComposerFocusRing(ae);
-    } else if (lastComposerId && lastComposerAt >= lastOtherInputAt && (!ae || ae === document.body || ae.id === "tb-min")) {
+      _blurGraceTimer = setTimeout(() => {
+        _blurGraceTimer = 0;
+        if (!document.hidden && (typeof document.hasFocus !== "function" || !document.hasFocus())) {
+          releaseComposerFocusRing();
+        }
+      }, 160);
+    }
+  });
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    pageWasHidden = true;
+    clearBlurGraceTimer();
+    const ae = document.activeElement;
+    if (ae && (ae.id === "input" || ae.id === "ai-input")) {
+      lastComposerId = ae.id;
+      lastComposerAt = Date.now();
+      holdComposerFocusRing(ae);
+      // v1.4.8：趁窗口完全不可见时暗中 blur() 破除 WebView2 残留假焦点（textarea 会保留光标与选区位置），
+      // 恢复时直接执行单次 el.focus({ preventScroll: true })，不再在肉眼可见时灭光标 50ms 再亮。
+      ae.blur();
+    } else if (lastComposerId && lastComposerAt >= lastOtherInputAt && (!ae || ae === document.body || ae.id === "tb-min" || ae.id === "tb-close")) {
       const comp = $(lastComposerId);
       if (comp && comp.offsetParent !== null) holdComposerFocusRing(comp);
     }
   } else if (_focusHoldCard) {
+    clearBlurGraceTimer();
     if (_focusHoldTimer) clearTimeout(_focusHoldTimer);
-    _focusHoldTimer = setTimeout(releaseComposerFocusRing, 600);
+    _focusHoldTimer = setTimeout(releaseComposerFocusRing, 700);
   }
 });
 // QA 337：关到托盘 hide / 最小化时鼠标正悬在标题栏按钮上，窗口隐藏后页面
@@ -2158,25 +2200,39 @@ function restoreComposerFocus(source, force) {
   if (now - lastFocusDoneAt < 300) return; // 页面事件与后端事件同轮先后到，只执行一次
   lastFocusDoneAt = now;
   pageWasHidden = false;
-  // v1.0.4 复测 #3 / v1.4.6 / v1.4.7：残留 DOM 焦点（active === el）必须先 blur 再
-  // 隔 50ms 重新 focus 才能破掉 WebView2 假焦点（期间由 .focus-hold 钉住蓝框不闪）；
-  // 即使 active !== el 也统一等 50ms 待后端首拍 SetFocus+MoveFocus 落定后再 el.focus()，
-  // 并在 el.focus() 之后立刻调 focus_main_webview 把 OS 键盘与 IME 推入活跃输入框。
+  // v1.0.4 复测 #3 / v1.4.6 / v1.4.7 / v1.4.8：常规最小化已在 visibilitychange 隐藏态
+  // 暗中 blur()，此处保留兜底 blur() 兼容绕过隐藏态的路径；统一等 50ms 待后端首拍
+  // SetFocus+MoveFocus 落定后再单次 el.focus({ preventScroll: true })，并等异步
+  // focus_main_webview 返回且下一帧确认焦点落定后再无缝摘掉 .focus-hold。
   holdComposerFocusRing(el);
-  if (active === el) el.blur(); // 残留焦点先摘
+  if (active === el) el.blur(); // 残留焦点先摘（隐藏态未摘时的兜底）
   invoke("log_frontend_verbose", { msg: `窗口恢复还焦点（${source}）：恢复前 activeElement=${activeDesc}，已还给 #${el.id}` }).catch(() => {});
   setTimeout(() => {
     // 这 50ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
     // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
     // 强制重抢（评审整改）
     if (document.hidden || document.querySelector(FOCUS_BLOCKER_SEL)) {
-      releaseComposerFocusRing();
+      if (!document.hidden) releaseComposerFocusRing();
       pageWasHidden = true;
       return;
     }
-    el.focus();
-    invoke("focus_main_webview").catch(() => {});
-    releaseComposerFocusRing();
+    el.focus({ preventScroll: true });
+    const releaseIfSettled = () => {
+      if (!_focusHoldCard || document.hidden) return;
+      if (document.activeElement === el && (typeof document.hasFocus !== "function" || document.hasFocus())) {
+        releaseComposerFocusRing();
+      } else {
+        if (_focusHoldTimer) clearTimeout(_focusHoldTimer);
+        _focusHoldTimer = setTimeout(releaseComposerFocusRing, 240);
+      }
+    };
+    invoke("focus_main_webview").catch(() => {}).finally(() => {
+      if (typeof requestAnimationFrame === "function") {
+        requestAnimationFrame(releaseIfSettled);
+      } else {
+        releaseIfSettled();
+      }
+    });
     verifyComposerFocus(el);
   }, 50);
 }
@@ -2204,7 +2260,7 @@ function verifyComposerFocus(el) {
       return;
     }
     // 焦点落在 BODY/按钮等非输入元素：被异步重置抢走了，再聚焦一次并同步原生 WebView 焦点
-    el.focus();
+    el.focus({ preventScroll: true });
     invoke("focus_main_webview").catch(() => {});
     if (final) {
       const ae2 = document.activeElement;
@@ -2221,6 +2277,7 @@ function verifyComposerFocus(el) {
 }
 if (!window.__VIEWER_REQ__) {
   window.addEventListener("focus", () => {
+    clearBlurGraceTimer();
     // v1.4.4 / v1.4.5：从最小化/托盘隐藏态恢复时（pageWasHidden），t=0 正在起播 ~200ms
     // Windows DWM 任务栏缩放动画；后端会在 220ms 先完成 wv.set_focus() 并派发
     // window-restored（届时会清除此兜底定时器）。此处延后到 280ms 严格错峰兜底，

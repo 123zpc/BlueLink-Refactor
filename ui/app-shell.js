@@ -2074,6 +2074,10 @@ async function initTitlebar() {
     const cur = activeTarget ? effTheme(activeTarget) : domTheme();
     requestTheme(cur === "dark" ? "light" : "dark");
   });
+  $("tb-min").addEventListener("mousedown", (e) => {
+    // v1.4.8：鼠标点最小化不抢走输入框 DOM 焦点，避免最小化前蓝框先灭导致 DWM 快照存成灰框、恢复时灰→蓝闪烁
+    e.preventDefault();
+  });
   $("tb-min").addEventListener("click", async () => {
     const btn = $("tb-min");
     if (btn) btn.blur();
@@ -2084,6 +2088,10 @@ async function initTitlebar() {
     try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (e) { showToast(I18N.t("window.failedToMaximize") + winErrText(e)); }
   };
   $("tb-max").addEventListener("click", toggleMax);
+  $("tb-close").addEventListener("mousedown", (e) => {
+    // v1.4.8：同 #tb-min，避免点 X 隐藏到托盘前抢走输入框焦点导致托盘恢复时灰→蓝闪烁
+    e.preventDefault();
+  });
   $("tb-close").addEventListener("click", async () => {
     // QA 367 / v1.4.4：点 X 时鼠标正悬在按钮上、:hover 红底已提交；后端 hide() 同步
     // 执行，WebView2 保留隐藏前最后一帧（红底帧），托盘重开首帧仍是红底。
