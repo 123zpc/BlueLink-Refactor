@@ -3726,6 +3726,106 @@ fn install_update_package(
     }
 }
 
+/// v1.4.7：判定主窗口当前是否仍处于系统前台活跃态。
+/// Windows 下直接用 Win32 GetForegroundWindow / GetAncestor(GA_ROOT) 作为权威判据，
+/// 彻底绕开 tao::Window::is_focused() 与 WebView2 build_as_child 恢复期
+/// add_LostFocus 偶发抖动导致的恢复任务误跳过。
+#[cfg(windows)]
+fn is_window_foreground(
+    win: &tauri::WebviewWindow,
+    _focused_flag: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetForegroundWindow, IsIconic, IsWindowVisible, GA_ROOT,
+    };
+    let Ok(raw) = win.hwnd() else {
+        return true;
+    };
+    let target = HWND(raw.0);
+    unsafe {
+        if !IsWindowVisible(target).as_bool() || IsIconic(target).as_bool() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        !fg.0.is_null() && (fg == target || GetAncestor(fg, GA_ROOT) == target)
+    }
+}
+
+#[cfg(not(windows))]
+fn is_window_foreground(
+    win: &tauri::WebviewWindow,
+    focused_flag: &std::sync::atomic::AtomicBool,
+) -> bool {
+    !win.is_minimized().unwrap_or(false)
+        && win.is_visible().unwrap_or(false)
+        && focused_flag.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// v1.4.7：将操作系统键盘焦点可靠推入 WebView2 渲染子窗。
+/// - `bounce_parent = true`（恢复首拍）：在主线程先通过 Win32 `SetFocus(top_hwnd)` 把焦点从
+///   可能卡死的 `WRY_WEBVIEW` / `Chrome_WidgetWin_1` 包装子窗摘回顶层父窗，再派发
+///   `wv.set_focus()`（`ICoreWebView2Controller::MoveFocus`），破除 Tauri `unstable`
+///   （`build_as_child`）下最小化恢复后 `MoveFocus` 被当成空操作的僵局。
+/// - `bounce_parent = false`（DOM `el.focus()` 之后二次补推）：直接调用 `wv.set_focus()`，
+///   不离开输入框即可把 OS 键盘与输入法（IME/TSF）落入活跃编辑控件。
+fn kick_webview_focus(win: &tauri::WebviewWindow, bounce_parent: bool) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetForegroundWindow, IsIconic, IsWindowVisible, GA_ROOT,
+        };
+        let Ok(raw) = win.hwnd() else {
+            return;
+        };
+        let raw_addr = raw.0 as usize;
+        let win_c = win.clone();
+        let _ = win.run_on_main_thread(move || {
+            let top = HWND(raw_addr as *mut core::ffi::c_void);
+            let active = unsafe {
+                if !IsWindowVisible(top).as_bool() || IsIconic(top).as_bool() {
+                    false
+                } else {
+                    let fg = GetForegroundWindow();
+                    !fg.0.is_null() && (fg == top || GetAncestor(fg, GA_ROOT) == top)
+                }
+            };
+            if !active {
+                return;
+            }
+            let _ = win_c.set_focus();
+            if bounce_parent {
+                unsafe {
+                    let _ = SetFocus(Some(top));
+                }
+            }
+            let wv: &tauri::Webview<tauri::Wry> = win_c.as_ref();
+            let _ = wv.set_focus();
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = bounce_parent;
+        if win.is_minimized().unwrap_or(false) || !win.is_visible().unwrap_or(false) {
+            return;
+        }
+        let _ = win.set_focus();
+        let wv: &tauri::Webview<tauri::Wry> = win.as_ref();
+        let _ = wv.set_focus();
+    }
+}
+
+/// v1.4.7：前端在 DOM `el.focus()` 落定后主动触发一次原生 WebView 焦点同步，
+/// 保证 OS 键盘/IME 与页面活跃输入框严格先后衔接（async 避开主线程阻塞）。
+#[tauri::command]
+async fn focus_main_webview(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        kick_webview_focus(&win, false);
+    }
+}
+
 /// 原生窗口标题栏主题跟随应用主题（v2.5.2）：Windows 用原生标题栏，
 /// 应用切深色时标题栏默认仍是白色，需经此命令同步（Window::set_theme
 /// 需 tauri 的 unstable 特性）。"dark" → 深色、"light" → 浅色、
@@ -4259,59 +4359,72 @@ fn main() {
                     let was_minimized = std::sync::Arc::new(AtomicBool::new(false));
                     let is_focused_now = std::sync::Arc::new(AtomicBool::new(true));
                     let restore_gen = std::sync::Arc::new(AtomicU64::new(0));
-                    let flag = was_minimized.clone();
                     let focused_flag = is_focused_now.clone();
                     let gen_counter = restore_gen.clone();
+                    let schedule_restore = move || {
+                        // v1.4.7：两阶段避开 ~200ms Windows DWM 任务栏缩放动画并确保键盘输入立即可用：
+                        // 1) 210ms（动画落定）：用 Win32 GetForegroundWindow 权威判前台（不依赖 tao::is_focused
+                        //    也不怕 build_as_child 偶发 LostFocus 抖动），先 SetFocus(top)+MoveFocus 破除
+                        //    WRY_WEBVIEW/Chrome_WidgetWin_1 包装壳僵局，再发 window-restored 通知前端；
+                        // 2) 前端在 50ms 后 el.focus() 并主动调 focus_main_webview；
+                        // 3) 330ms（+120ms，晚于前端 el.focus()）：后端补一次轻量 MoveFocus（无父窗反弹）
+                        //    作为双保险，与 v1.0.7~v1.4.3 实证有效的「DOM 聚焦后再推原生焦点」节拍一致。
+                        let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                        let win3 = win2.clone();
+                        let focused_c = focused_flag.clone();
+                        let gen_c = gen_counter.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(210)).await;
+                            if gen_c.load(Ordering::SeqCst) != my_gen
+                                || !is_window_foreground(&win3, &focused_c)
+                            {
+                                return;
+                            }
+                            bluelink_services::log_verbose(
+                                "app",
+                                "窗口恢复：DWM 恢复动画落定，首拍反弹同步 WebView 焦点并通知前端（window-restored）",
+                            );
+                            kick_webview_focus(&win3, true);
+                            let _ = win3.emit("window-restored", ());
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            if gen_c.load(Ordering::SeqCst) != my_gen
+                                || !is_window_foreground(&win3, &focused_c)
+                            {
+                                return;
+                            }
+                            kick_webview_focus(&win3, false);
+                        });
+                    };
+                    let win_ev = win.clone();
+                    let flag_ev = was_minimized;
+                    let focused_ev = is_focused_now;
                     win.on_window_event(move |event| {
                         match event {
-                            tauri::WindowEvent::Resized(_) => {
-                                // Tauri 2 没有专门的最小化事件：在尺寸变化与
-                                // 失焦这两个时机顺手查一次最小化状态并记账。
-                                if let Ok(true) = win2.is_minimized() {
-                                    flag.store(true, Ordering::SeqCst);
+                            tauri::WindowEvent::Resized(size) => {
+                                // Tauri 2 没有专门的最小化/还原事件：最小化时记账；
+                                // 还原成非零尺寸时即便 build_as_child 未触发 GotFocus 也能可靠启动恢复链。
+                                if let Ok(true) = win_ev.is_minimized() {
+                                    flag_ev.store(true, Ordering::SeqCst);
+                                } else if size.width > 0
+                                    && size.height > 0
+                                    && flag_ev.swap(false, Ordering::SeqCst)
+                                {
+                                    WINDOW_WAS_HIDDEN.store(false, Ordering::SeqCst);
+                                    schedule_restore();
                                 }
                             }
                             tauri::WindowEvent::Focused(false) => {
-                                focused_flag.store(false, Ordering::SeqCst);
-                                if let Ok(true) = win2.is_minimized() {
-                                    flag.store(true, Ordering::SeqCst);
+                                focused_ev.store(false, Ordering::SeqCst);
+                                if let Ok(true) = win_ev.is_minimized() {
+                                    flag_ev.store(true, Ordering::SeqCst);
                                 }
                             }
                             tauri::WindowEvent::Focused(true) => {
-                                focused_flag.store(true, Ordering::SeqCst);
-                                if flag.swap(false, Ordering::SeqCst)
+                                focused_ev.store(true, Ordering::SeqCst);
+                                if flag_ev.swap(false, Ordering::SeqCst)
                                     || WINDOW_WAS_HIDDEN.swap(false, Ordering::SeqCst)
                                 {
-                                    // v1.4.4 / v1.4.5：消除任务栏恢复卡顿并确保输入焦点必回——
-                                    // Windows 任务栏恢复会播放 ~200ms DWM 缩放动画，延后 220ms
-                                    // 待动画落定后再同步 WebView 焦点并通知前端（window-restored）。
-                                    // 注意：绝不能调 win3.is_focused()！在 Windows 单 WebView 窗口下
-                                    // wry 将焦点移入 WebView2 子窗后，顶层 tao HWND 收到 WM_KILLFOCUS
-                                    // 导致 tao::Window::is_focused() 恒返回 false；改用由 WebView2
-                                    // GotFocus/LostFocus 合成的 focused_flag + restore_gen 代号精确判态。
-                                    let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
-                                    let win3 = win2.clone();
-                                    let focused_c = focused_flag.clone();
-                                    let gen_c = gen_counter.clone();
-                                    tauri::async_runtime::spawn(async move {
-                                        tokio::time::sleep(std::time::Duration::from_millis(220))
-                                            .await;
-                                        if gen_c.load(Ordering::SeqCst) != my_gen
-                                            || !focused_c.load(Ordering::SeqCst)
-                                            || win3.is_minimized().unwrap_or(false)
-                                            || !win3.is_visible().unwrap_or(false)
-                                        {
-                                            return;
-                                        }
-                                        bluelink_services::log_verbose(
-                                            "app",
-                                            "窗口恢复：DWM 恢复动画落定，已同步 WebView 焦点并通知前端（window-restored）",
-                                        );
-                                        let _ = win3.set_focus();
-                                        let wv: &tauri::Webview<tauri::Wry> = win3.as_ref();
-                                        let _ = wv.set_focus();
-                                        let _ = win3.emit("window-restored", ());
-                                    });
+                                    schedule_restore();
                                 }
                             }
                             _ => {}
@@ -5045,6 +5158,7 @@ fn main() {
             discard_update_package,
             update_needs_elevation,
             direct_update_fetch,
+            focus_main_webview,
             set_window_theme,
             clean_cache,
             clear_chat_history,

@@ -941,15 +941,23 @@ function createLocateEndToEndHarness() {
   guardCtx.__setNoHover(false);
   assert(!tbClasses.has("no-hover"), "v1.4.4: #titlebar .no-hover must clear cleanly");
 
-  // 2) Backend defers focus sync 220ms past Windows 200ms DWM taskbar restore animation (no 150ms OS thread SetForegroundWindow)
-  //    and v1.4.5 tracks focus via WebView2-synthesized WindowEvent::Focused atomics (NEVER tao win3.is_focused(), which is always false on Windows single-webview!)
+  // 2) v1.4.7: Backend defers Stage 1 past 200ms DWM zoom (210ms) using Win32 GetForegroundWindow
+  //    + SetFocus(top) parent-bounce + MoveFocus (fixes Tauri unstable build_as_child stale wrapper),
+  //    triggers on both Resized(unminimize) and Focused(true), and fires Stage 2 (+120ms = 330ms)
+  //    plus exposes focus_main_webview for JS right after el.focus().
   const mainRsCodeOnly = mainRs.replace(/\/\/[^\n]*/g, "");
-  assert(mainRsCodeOnly.includes("Duration::from_millis(220)"), "v1.4.4: main.rs must defer restore focus 220ms post-DWM animation");
+  assert(mainRsCodeOnly.includes("Duration::from_millis(210)"), "v1.4.7: Stage 1 must defer 210ms past DWM animation");
+  assert(mainRsCodeOnly.includes("Duration::from_millis(120)"), "v1.4.7: Stage 2 backup must fire 120ms after Stage 1 (post el.focus())");
   assert(!mainRsCodeOnly.includes("Duration::from_millis(150)"), "v1.4.4: main.rs must not interrupt DWM animation at 150ms");
-  assert(!mainRsCodeOnly.includes("win3.is_focused()"), "v1.4.5: main.rs restore task must NOT call tao win3.is_focused() (always false when WebView2 holds focus on Windows)");
-  assert(mainRsCodeOnly.includes("focused_c.load(Ordering::SeqCst)"), "v1.4.5: main.rs must check WebView2-synthesized focused_flag atomic");
+  assert(!mainRsCodeOnly.includes("win3.is_focused()"), "v1.4.5: main.rs restore task must NOT call tao win3.is_focused()");
+  assert(mainRsCodeOnly.includes("is_window_foreground("), "v1.4.7: main.rs must use Win32 GetForegroundWindow check");
+  assert(mainRsCodeOnly.includes("SetFocus(Some(top))"), "v1.4.7: Stage 1 must break build_as_child stale wrapper via Win32 SetFocus(top)");
+  assert(mainRsCodeOnly.includes("kick_webview_focus(&win3, true)"), "v1.4.7: Stage 1 must bounce parent then MoveFocus");
+  assert(mainRsCodeOnly.includes("kick_webview_focus(&win3, false)"), "v1.4.7: Stage 2 must call MoveFocus post el.focus() without parent bounce");
+  assert(mainRsCodeOnly.includes("async fn focus_main_webview("), "v1.4.7: focus_main_webview command must be async (no main-thread deadlock)");
+  assert(mainRsCodeOnly.includes("focus_main_webview,"), "v1.4.7: focus_main_webview must be registered in invoke_handler!");
   assert(chatSrc.includes("scheduleWindowWakeResnap"), "v1.4.4: app-chat.js must coalesce wake resnap events");
-  assert(chatSrc.includes("}, 280);"), "v1.4.5: JS window.focus fallback must yield cleanly behind backend 220ms window-restored");
+  assert(chatSrc.includes("}, 280);"), "v1.4.5: JS window.focus fallback must yield cleanly behind backend window-restored");
 
   // 3) v1.4.5: syncBottomBtn must ignore collapsed minimize viewports (QA 362: 1x1 clientHeight=28, bloated scrollHeight=12619)
   //    and must hide #btn-bottom cleanly once restored at the bottom
@@ -980,24 +988,22 @@ function createLocateEndToEndHarness() {
     },
   });
   vm.runInContext(coreSrc.slice(b0, b1) + "\nglobalThis.__syncBottomBtn = syncBottomBtn;\n", btnCtx);
-  // Before minimize: at bottom -> hidden
   hidden = false; winW = 900; winH = 600;
   btnCtx.__syncBottomBtn();
   assert(btnClasses.has("hidden"), "v1.4.5: #btn-bottom must stay hidden at bottom");
-  // During minimize collapse (before document.hidden even flips!): clientHeight=28, scrollHeight balloons to 12619 -> dist=4476 > 400
   msgMock.clientHeight = 28;
   msgMock.scrollHeight = 12619;
   btnCtx.__syncBottomBtn();
   assert(btnClasses.has("hidden"), "v1.4.5: collapsed viewport (clientHeight<40) must NOT reveal #btn-bottom");
-  // Even if #btn-bottom was somehow un-hidden before restore, restoring to bottom hides it cleanly
   btnClasses.delete("hidden");
   msgMock.clientHeight = 644;
   msgMock.scrollHeight = 8759;
   msgMock.scrollTop = 8115;
   btnCtx.__syncBottomBtn();
   assert(btnClasses.has("hidden"), "v1.4.5: restoring at bottom must re-hide #btn-bottom");
-  // 4) v1.4.6: .composer-card.focus-hold holds visual focus ring across blur->60ms->focus rebind
-  //    and releases cleanly upon el.focus() or outside pointerdown
+
+  // 4) v1.4.6 / v1.4.7: .composer-card.focus-hold holds visual focus ring across blur->50ms->focus,
+  //    invokes focus_main_webview strictly AFTER el.focus(), and releases cleanly upon focus or outside click
   assert(styleCss.includes(".composer-card.focus-hold"), "v1.4.6: style.css must define .composer-card.focus-hold matching :focus-within");
   const f0 = chatSrc.indexOf("let lastComposerId = null;");
   const f1 = chatSrc.indexOf("let focusVerifySeq = 0;");
@@ -1005,6 +1011,7 @@ function createLocateEndToEndHarness() {
   const cardClasses = new Set();
   const docListeners = new Map();
   const timers = [];
+  const focusEvents = [];
   let activeEl = null;
   let blurCalls = 0;
   let focusCalls = 0;
@@ -1022,8 +1029,8 @@ function createLocateEndToEndHarness() {
     tagName: "TEXTAREA",
     offsetParent: {},
     closest: (sel) => (sel === ".composer-card" ? cardMock : null),
-    blur() { blurCalls++; activeEl = null; },
-    focus() { focusCalls++; activeEl = inputMock; },
+    blur() { blurCalls++; activeEl = null; focusEvents.push("blur"); },
+    focus() { focusCalls++; activeEl = inputMock; focusEvents.push("focus"); },
   };
   activeEl = inputMock;
   const focusCtx = vm.createContext({
@@ -1033,11 +1040,12 @@ function createLocateEndToEndHarness() {
     _tbNoHoverActive: false,
     isWindowMinimizedOrHidden: () => hidden || winW < 80 || winH < 80,
     verifyComposerFocus() { verifyCalls++; },
-    invoke: () => Promise.resolve(),
+    invoke: (cmd) => { focusEvents.push(`invoke:${cmd}`); return Promise.resolve(); },
     $: (id) => (id === "input" ? inputMock : null),
     setTimeout(fn, ms) { const id = timers.length + 1; timers.push({ id, fn, ms, cleared: false }); return id; },
     clearTimeout(id) { const t = timers.find((x) => x.id === id); if (t) t.cleared = true; },
     document: {
+      body: { id: "body" },
       get hidden() { return hidden; },
       get activeElement() { return activeEl; },
       querySelector: () => null,
@@ -1051,33 +1059,32 @@ function createLocateEndToEndHarness() {
     chatSrc.slice(f0, f1) + "\nglobalThis.__restoreComposerFocus = restoreComposerFocus;\n",
     focusCtx,
   );
-  // Minimize while #input is active -> .focus-hold locks ring immediately
   hidden = true; winW = 0; winH = 0;
   for (const fn of docListeners.get("visibilitychange") || []) fn();
   assert(cardClasses.has("focus-hold"), "v1.4.6: hiding while #input focused must engage .focus-hold");
-  // Restore -> backend triggers restoreComposerFocus while active === #input (residual fake focus)
   hidden = false; winW = 900; winH = 600;
   for (const fn of docListeners.get("visibilitychange") || []) fn();
   focusCtx.__restoreComposerFocus("backend", true);
-  assert.equal(blurCalls, 1, "v1.4.6: residual fake focus must still blur to break WebView2 stale state");
+  assert.equal(blurCalls, 1, "v1.4.7: residual fake focus must still blur to break WebView2 stale state");
   assert.equal(activeEl, null);
-  assert(cardClasses.has("focus-hold"), "v1.4.6: .focus-hold MUST stay lit during the 60ms blur->focus gap");
-  // Run the 60ms re-focus timer -> real focus returns & .focus-hold hands off seamlessly
-  const reFocusTimer = timers.find((t) => !t.cleared && t.ms === 60);
-  assert(reFocusTimer, "v1.4.6: expected 60ms re-focus timer");
+  assert(cardClasses.has("focus-hold"), "v1.4.6: .focus-hold MUST stay lit during the 50ms blur->focus gap");
+  const reFocusTimer = timers.find((t) => !t.cleared && t.ms === 50);
+  assert(reFocusTimer, "v1.4.7: expected 50ms re-focus timer");
   reFocusTimer.fn();
   assert.equal(focusCalls, 1);
   assert.equal(activeEl, inputMock);
   assert(!cardClasses.has("focus-hold"), "v1.4.6: .focus-hold must release immediately once el.focus() lands");
   assert.equal(verifyCalls, 1);
-  // Outside pointerdown clears .focus-hold immediately if user clicks elsewhere before restore completes
+  const idxFocus = focusEvents.indexOf("focus");
+  const idxKick = focusEvents.indexOf("invoke:focus_main_webview");
+  assert(idxFocus >= 0 && idxKick > idxFocus, `v1.4.7: focus_main_webview must run strictly AFTER el.focus(), got ${JSON.stringify(focusEvents)}`);
   hidden = true;
   for (const fn of docListeners.get("visibilitychange") || []) fn();
   assert(cardClasses.has("focus-hold"));
   hidden = false;
   for (const fn of docListeners.get("pointerdown") || []) fn({ target: { id: "outside" } });
   assert(!cardClasses.has("focus-hold"), "v1.4.6: clicking outside composer must immediately release .focus-hold");
-  console.log("PASS 3F: v1.4.4-v1.4.6 Taskbar anti-jank, focus atomic, #btn-bottom & seamless .focus-hold verified");
+  console.log("PASS 3F: v1.4.4-v1.4.7 Win32 2-stage focus handoff, #btn-bottom & seamless .focus-hold verified");
 }
 
 console.log("\nALL VEIL & LOCATE REGRESSION TESTS PASSED!");

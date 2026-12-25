@@ -2086,7 +2086,12 @@ document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     pageWasHidden = true;
     const ae = document.activeElement;
-    if (ae && (ae.id === "input" || ae.id === "ai-input")) holdComposerFocusRing(ae);
+    if (ae && (ae.id === "input" || ae.id === "ai-input")) {
+      holdComposerFocusRing(ae);
+    } else if (lastComposerId && lastComposerAt >= lastOtherInputAt && (!ae || ae === document.body || ae.id === "tb-min")) {
+      const comp = $(lastComposerId);
+      if (comp && comp.offsetParent !== null) holdComposerFocusRing(comp);
+    }
   } else if (_focusHoldCard) {
     if (_focusHoldTimer) clearTimeout(_focusHoldTimer);
     _focusHoldTimer = setTimeout(releaseComposerFocusRing, 600);
@@ -2153,31 +2158,27 @@ function restoreComposerFocus(source, force) {
   if (now - lastFocusDoneAt < 300) return; // 页面事件与后端事件同轮先后到，只执行一次
   lastFocusDoneAt = now;
   pageWasHidden = false;
-  // v1.0.4 复测 #3 / v1.4.6：残留 DOM 焦点（active === el）必须先 blur 隔 60ms 再 focus
-  // 才能破掉 WebView2 假焦点；期间用 .focus-hold 钉住外框蓝环，视觉上零熄灭闪烁。
-  // 若 active 本已不在 el 上，则直接 focus 并无缝摘掉 .focus-hold，不再空等 60ms。
+  // v1.0.4 复测 #3 / v1.4.6 / v1.4.7：残留 DOM 焦点（active === el）必须先 blur 再
+  // 隔 50ms 重新 focus 才能破掉 WebView2 假焦点（期间由 .focus-hold 钉住蓝框不闪）；
+  // 即使 active !== el 也统一等 50ms 待后端首拍 SetFocus+MoveFocus 落定后再 el.focus()，
+  // 并在 el.focus() 之后立刻调 focus_main_webview 把 OS 键盘与 IME 推入活跃输入框。
+  holdComposerFocusRing(el);
+  if (active === el) el.blur(); // 残留焦点先摘
   invoke("log_frontend_verbose", { msg: `窗口恢复还焦点（${source}）：恢复前 activeElement=${activeDesc}，已还给 #${el.id}` }).catch(() => {});
-  if (active === el) {
-    holdComposerFocusRing(el);
-    el.blur(); // 残留焦点先摘
-    setTimeout(() => {
-      // 这 60ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
-      // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
-      // 强制重抢（评审整改）
-      if (document.hidden || document.querySelector(FOCUS_BLOCKER_SEL)) {
-        releaseComposerFocusRing();
-        pageWasHidden = true;
-        return;
-      }
-      el.focus();
+  setTimeout(() => {
+    // 这 50ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
+    // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
+    // 强制重抢（评审整改）
+    if (document.hidden || document.querySelector(FOCUS_BLOCKER_SEL)) {
       releaseComposerFocusRing();
-      verifyComposerFocus(el);
-    }, 60);
-  } else {
+      pageWasHidden = true;
+      return;
+    }
     el.focus();
+    invoke("focus_main_webview").catch(() => {});
     releaseComposerFocusRing();
     verifyComposerFocus(el);
-  }
+  }, 50);
 }
 // v1.0.4 验后 #5：还焦点后的延时复核。旧版在 el.focus() 后同步写下
 // 「已还焦点」就收工，可 WebView2 在窗口恢复后会异步把键盘焦点重置
@@ -2202,8 +2203,9 @@ function verifyComposerFocus(el) {
       if (final) invoke("log_frontend_verbose", { msg: `窗口恢复还焦点：最终焦点在别处输入控件 ${desc(ae)}（用户已自行切换，不再抢）` }).catch(() => {});
       return;
     }
-    // 焦点落在 BODY/按钮等非输入元素：被异步重置抢走了，再聚焦一次
+    // 焦点落在 BODY/按钮等非输入元素：被异步重置抢走了，再聚焦一次并同步原生 WebView 焦点
     el.focus();
+    invoke("focus_main_webview").catch(() => {});
     if (final) {
       const ae2 = document.activeElement;
       // 成功归开发者模式；「仍未恢复」是故障定案行，留 essential

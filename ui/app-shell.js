@@ -2074,7 +2074,11 @@ async function initTitlebar() {
     const cur = activeTarget ? effTheme(activeTarget) : domTheme();
     requestTheme(cur === "dark" ? "light" : "dark");
   });
-  $("tb-min").addEventListener("click", async () => { try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); } });
+  $("tb-min").addEventListener("click", async () => {
+    const btn = $("tb-min");
+    if (btn) btn.blur();
+    try { await tbWindow()?.minimize(); } catch (e) { showToast(I18N.t("window.failedToMinimize") + winErrText(e)); }
+  });
   const toggleMax = async () => {
     const w = tbWindow(); if (!w) return;
     try { await w.toggleMaximize(); paintMaxBtn(await w.isMaximized()); } catch (e) { showToast(I18N.t("window.failedToMaximize") + winErrText(e)); }
