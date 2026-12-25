@@ -291,12 +291,20 @@ function setTitlebarNoHover(on) {
 }
 wireAutoGrow("input");
 wireAutoGrow("ai-input");
+let _lastResizeW = window.innerWidth;
+let _lastResizeH = window.innerHeight;
 window.addEventListener("resize", () => {
   if (!window.__VIEWER_REQ__ && !isWindowMinimizedOrHidden()) {
-    autoGrow($("input"));
-    autoGrow($("ai-input"));
-    syncBottomBtn();
-    if (typeof syncAiBottomBtn === "function") syncAiBottomBtn();
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    if (w !== _lastResizeW || h !== _lastResizeH) {
+      _lastResizeW = w;
+      _lastResizeH = h;
+      autoGrow($("input"));
+      autoGrow($("ai-input"));
+      syncBottomBtn();
+      if (typeof syncAiBottomBtn === "function") syncAiBottomBtn();
+    }
   }
 });
 /** 构建一条消息的 DOM（无头像，靠左右对齐与底色区分双方）。opts.ai 表示 AI 会话样式。 */

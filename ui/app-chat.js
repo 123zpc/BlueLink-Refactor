@@ -2030,33 +2030,26 @@ $("ai-input").addEventListener("paste", async (e) => {
 let lastComposerId = null; // 最后聚焦的主输入框 id（"input" | "ai-input"）
 let lastComposerAt = 0;
 let lastOtherInputAt = 0; // 最后一次聚焦别处控件的时间戳（判定先后用）
-// v1.4.6 / v1.4.8：视觉焦点锁定——窗口失焦/最小化前即刻挂 .focus-hold 保持蓝色
-// 边框与柔影不熄灭（避免 DWM 快照存成灰框、恢复时灰→蓝闪烁），隐藏态暗中 blur()
-// 破除 WebView2 假焦点（恢复时不产生可见光标闪断），直至 focus_main_webview 返回并
-// 确认焦点落定后再无缝交棒给原生 :focus-within；点外部、切焦点或超时兜底自动摘除。
+// v1.4.6 / v1.4.9：输入框视觉焦点常驻锁定——只要当前 DOM 焦点仍在主输入框
+// （#input / #ai-input），即由 .composer-card.focus-hold 维持蓝色边框与柔影，
+// 不随系统窗口失焦/最小化（:focus-within 熄灭）而灰↔蓝闪跳；最小化时不改 DOM、
+// 不调用 blur()，恢复时若仍在输入框则零操作（零闪烁、零卡顿）。用户点击外部、
+// Tab 移出或在窗口活跃态主动失焦时立即摘除，绝不残留。
 let _focusHoldCard = null;
 let _focusHoldTimer = 0;
-let _blurGraceTimer = 0;
-function clearBlurGraceTimer() {
-  if (_blurGraceTimer) {
-    clearTimeout(_blurGraceTimer);
-    _blurGraceTimer = 0;
-  }
-}
 function holdComposerFocusRing(el) {
   const card = el && typeof el.closest === "function" ? el.closest(".composer-card") : null;
   if (!card) return;
-  clearBlurGraceTimer();
   if (_focusHoldTimer) {
     clearTimeout(_focusHoldTimer);
     _focusHoldTimer = 0;
   }
+  if (_focusHoldCard === card && card.classList.contains("focus-hold")) return;
   if (_focusHoldCard && _focusHoldCard !== card) _focusHoldCard.classList.remove("focus-hold");
   _focusHoldCard = card;
   card.classList.add("focus-hold");
 }
 function releaseComposerFocusRing() {
-  clearBlurGraceTimer();
   if (_focusHoldTimer) {
     clearTimeout(_focusHoldTimer);
     _focusHoldTimer = 0;
@@ -2075,73 +2068,50 @@ document.addEventListener("pointerdown", (e) => {
 }, { capture: true, passive: true });
 document.addEventListener("focusin", (e) => {
   const t = e.target;
+  if (t && (t.id === "input" || t.id === "ai-input")) {
+    lastComposerId = t.id;
+    lastComposerAt = Date.now();
+    holdComposerFocusRing(t);
+    return;
+  }
   if (_focusHoldCard && (!_focusHoldCard.contains || !_focusHoldCard.contains(t))) {
     releaseComposerFocusRing();
   }
-  if (!t || (t.tagName !== "INPUT" && t.tagName !== "TEXTAREA")) return;
-  if (t.id === "input" || t.id === "ai-input") {
-    lastComposerId = t.id;
-    lastComposerAt = Date.now();
-  } else {
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) {
     lastOtherInputAt = Date.now();
   }
 });
-// v1.0.3 验后 #1：还焦点改双路共用实现。页面 window focus 事件在
-// 「被动最小化→恢复」时可靠，但手动点标题栏最小化按钮/任务栏图标
-// 最小化后恢复，WebView2 的 activeElement 常残留旧值（仍报输入框），
-// 旧实现被「已在输入处」守卫误判跳过、键盘焦点其实已丢。故后端在
-// 窗口从最小化恢复并获得焦点时另发 window-restored 事件，前端收到后
-// 走 force 路径：目标与残留焦点是同一元素时先 blur 再 focus，逼
-// WebView2 做一次真实重聚焦。守卫口径与旧实现一致（对话框/菜单/
-// 查看器打开不抢、失焦前停在别处控件不抢、焦点真在别处输入控件不抢）。
-let lastFocusDoneAt = 0; // 上次真正执行还焦点的时刻（双路同轮去重）
-// 页面曾被隐藏过（关到托盘 hide / 最小化都会让 document.hidden 转真）：
-// 页面路径据此也走强制重抢，兜后端 window-restored 信号漏发的场合。
-let pageWasHidden = false;
-if (typeof window !== "undefined" && !window.__VIEWER_REQ__) {
-  window.addEventListener("blur", () => {
-    // v1.4.8：Windows 点击任务栏最小化前会先发 window.blur 再最小化，Chromium 的
-    // :focus-within 在失焦当帧就会失效，导致 DWM 把灰框存成最小化快照、再打开时灰→蓝闪烁。
-    // 失焦当帧先挂 .focus-hold 并在 160ms 宽限期内观望：若紧接着进入隐藏（最小化/托盘），
-    // visibilitychange 会取消宽限并全程锁到恢复完成；若只是切去旁窗未最小化，160ms 后自动摘除。
-    if (document.hidden) return;
-    const ae = document.activeElement;
-    if (ae && (ae.id === "input" || ae.id === "ai-input")) {
-      holdComposerFocusRing(ae);
-      _blurGraceTimer = setTimeout(() => {
-        _blurGraceTimer = 0;
-        if (!document.hidden && (typeof document.hasFocus !== "function" || !document.hasFocus())) {
-          releaseComposerFocusRing();
-        }
-      }, 160);
-    }
-  });
-}
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) {
-    pageWasHidden = true;
-    clearBlurGraceTimer();
-    const ae = document.activeElement;
-    if (ae && (ae.id === "input" || ae.id === "ai-input")) {
-      lastComposerId = ae.id;
-      lastComposerAt = Date.now();
-      holdComposerFocusRing(ae);
-      // v1.4.8：趁窗口完全不可见时暗中 blur() 破除 WebView2 残留假焦点（textarea 会保留光标与选区位置），
-      // 恢复时直接执行单次 el.focus({ preventScroll: true })，不再在肉眼可见时灭光标 50ms 再亮。
-      ae.blur();
-    } else if (lastComposerId && lastComposerAt >= lastOtherInputAt && (!ae || ae === document.body || ae.id === "tb-min" || ae.id === "tb-close")) {
-      const comp = $(lastComposerId);
-      if (comp && comp.offsetParent !== null) holdComposerFocusRing(comp);
-    }
-  } else if (_focusHoldCard) {
-    clearBlurGraceTimer();
-    if (_focusHoldTimer) clearTimeout(_focusHoldTimer);
-    _focusHoldTimer = setTimeout(releaseComposerFocusRing, 700);
+document.addEventListener("focusout", (e) => {
+  if (!_focusHoldCard) return;
+  // 窗口隐藏或系统级失焦（最小化/切应用）时保留蓝框状态不变，消除灰↔蓝闪烁；
+  // 仅当窗口活跃且焦点真离开当前输入卡片（如 Tab 移出、主动 blur）时立即摘除。
+  if (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
+  const next = e && e.relatedTarget;
+  if (next && _focusHoldCard.contains && _focusHoldCard.contains(next)) return;
+  const ae = document.activeElement;
+  if (ae && (ae.id === "input" || ae.id === "ai-input") && _focusHoldCard.contains && _focusHoldCard.contains(ae)) return;
+  releaseComposerFocusRing();
+});
+{
+  const initAe = document.activeElement;
+  if (initAe && (initAe.id === "input" || initAe.id === "ai-input")) {
+    lastComposerId = initAe.id;
+    lastComposerAt = Date.now();
+    holdComposerFocusRing(initAe);
   }
+}
+// v1.0.3 / v1.4.9：最小化/托盘恢复焦点护航。关闭 tauri unstable 回到标准
+// WindowContent 模式后，wry 在顶层 WM_SETFOCUS 原生调用 MoveFocus(PROGRAMMATIC)，
+// 正常最小化恢复时 activeElement 与键盘/IME 均已原地保留、零闪烁；此处仅在
+// 焦点确实离开输入框（如键盘最小化后落回 BODY）或系统焦点尚未落定时做温和补救。
+let lastFocusDoneAt = 0; // 上次真正执行还焦点的时刻（双路同轮去重）
+let pageWasHidden = false;
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) pageWasHidden = true;
 });
 // QA 337：关到托盘 hide / 最小化时鼠标正悬在标题栏按钮上，窗口隐藏后页面
 // 收不到鼠标离开事件，恢复时渲染器仍以为鼠标在按钮上、:hover 卡住，关闭
-// 按钮红底残留到鼠标移进窗口才清。页面隐藏时在 <html> 上挂 no-hover 压住
+// 按钮红底残留到鼠标移进窗口才清。页面隐藏时在 #titlebar 上挂 no-hover 压住
 // 所有 .tb-btn 的 :hover 底色（关闭红与图钉/最小化/最大化灰一并压住）；
 // 摘的时机必须是下次窗口内 pointermove，不能是 visibilitychange 回可见——
 // 那时 :hover 仍匹配，红会立刻回来。
@@ -2192,57 +2162,31 @@ function restoreComposerFocus(source, force) {
     note(`窗口恢复还焦点：焦点在别处输入控件（${activeDesc}），跳过`);
     return;
   }
-  if (active === el && !force && !pageWasHidden) {
-    releaseComposerFocusRing();
-    return; // 页面路径旧口径：已在输入框就不动
+  // v1.4.9 零闪烁快路径：标准 WindowContent 模式下 DOM activeElement 与原生键盘焦点
+  // 在恢复首帧即原地保留——绝不执行破坏性的 blur()/focus() 闪断；仅当 document.hasFocus()
+  // 仍为假时静默补一次幂等 focus_main_webview（无 SetFocus 父窗反弹、无闪烁）。
+  if (active === el) {
+    const wasHidden = pageWasHidden;
+    pageWasHidden = false;
+    holdComposerFocusRing(el);
+    if ((force || wasHidden) && typeof document.hasFocus === "function" && !document.hasFocus()) {
+      invoke("focus_main_webview").catch(() => {});
+    }
+    return;
   }
   const now = Date.now();
   if (now - lastFocusDoneAt < 300) return; // 页面事件与后端事件同轮先后到，只执行一次
   lastFocusDoneAt = now;
   pageWasHidden = false;
-  // v1.0.4 复测 #3 / v1.4.6 / v1.4.7 / v1.4.8：常规最小化已在 visibilitychange 隐藏态
-  // 暗中 blur()，此处保留兜底 blur() 兼容绕过隐藏态的路径；统一等 50ms 待后端首拍
-  // SetFocus+MoveFocus 落定后再单次 el.focus({ preventScroll: true })，并等异步
-  // focus_main_webview 返回且下一帧确认焦点落定后再无缝摘掉 .focus-hold。
   holdComposerFocusRing(el);
-  if (active === el) el.blur(); // 残留焦点先摘（隐藏态未摘时的兜底）
   invoke("log_frontend_verbose", { msg: `窗口恢复还焦点（${source}）：恢复前 activeElement=${activeDesc}，已还给 #${el.id}` }).catch(() => {});
-  setTimeout(() => {
-    // 这 50ms 里对话框打开了、或窗口又被藏起来了：这次没真正执行
-    // 聚焦，收手并把「曾隐藏」标记还回去，下次恢复时页面路径仍走
-    // 强制重抢（评审整改）
-    if (document.hidden || document.querySelector(FOCUS_BLOCKER_SEL)) {
-      if (!document.hidden) releaseComposerFocusRing();
-      pageWasHidden = true;
-      return;
-    }
-    el.focus({ preventScroll: true });
-    const releaseIfSettled = () => {
-      if (!_focusHoldCard || document.hidden) return;
-      if (document.activeElement === el && (typeof document.hasFocus !== "function" || document.hasFocus())) {
-        releaseComposerFocusRing();
-      } else {
-        if (_focusHoldTimer) clearTimeout(_focusHoldTimer);
-        _focusHoldTimer = setTimeout(releaseComposerFocusRing, 240);
-      }
-    };
-    invoke("focus_main_webview").catch(() => {}).finally(() => {
-      if (typeof requestAnimationFrame === "function") {
-        requestAnimationFrame(releaseIfSettled);
-      } else {
-        releaseIfSettled();
-      }
-    });
-    verifyComposerFocus(el);
-  }, 50);
+  el.focus({ preventScroll: true });
+  invoke("focus_main_webview").catch(() => {});
+  verifyComposerFocus(el);
 }
-// v1.0.4 验后 #5：还焦点后的延时复核。旧版在 el.focus() 后同步写下
-// 「已还焦点」就收工，可 WebView2 在窗口恢复后会异步把键盘焦点重置
-// 回 BODY/发送按钮——日志全绿、人却打不了字（双机日志定案）。改成
-// 120ms/400ms 两档复核：焦点被抢到非输入元素就再聚焦一次；被用户
-// 点到别处输入控件则尊重用户、不抢；对话框打开则收手。400ms 档落
-// 一条「最终状态」日志：成功归开发者模式，「仍未恢复」留 essential
-// 定案（用户口径：普通日志只留重要的）。
+// v1.0.4 验后 #5：还焦点后的延时复核。改成 120ms/400ms 两档复核：焦点被抢到
+// 非输入元素就再聚焦一次；被用户点到别处输入控件则尊重用户、不抢；对话框打开
+// 则收手。400ms 档落一条「最终状态」日志：成功归开发者模式，「仍未恢复」留 essential。
 let focusVerifySeq = 0;
 function verifyComposerFocus(el) {
   const seq = ++focusVerifySeq;
@@ -2277,11 +2221,8 @@ function verifyComposerFocus(el) {
 }
 if (!window.__VIEWER_REQ__) {
   window.addEventListener("focus", () => {
-    clearBlurGraceTimer();
-    // v1.4.4 / v1.4.5：从最小化/托盘隐藏态恢复时（pageWasHidden），t=0 正在起播 ~200ms
-    // Windows DWM 任务栏缩放动画；后端会在 220ms 先完成 wv.set_focus() 并派发
-    // window-restored（届时会清除此兜底定时器）。此处延后到 280ms 严格错峰兜底，
-    // 彻底消除 JS 与后端 220ms 同点竞态导致 wv.set_focus() 冲掉 DOM 焦点的问题。
+    // v1.4.4 / v1.4.9：从最小化/托盘隐藏态恢复时（pageWasHidden），避开 ~200ms DWM 动画；
+    // 后端会在 240ms 发 window-restored（届时会清除此兜底定时器）。
     if (pageWasHidden) {
       if (_deferredRestoreFocusTimer) clearTimeout(_deferredRestoreFocusTimer);
       _deferredRestoreFocusTimer = setTimeout(() => {
