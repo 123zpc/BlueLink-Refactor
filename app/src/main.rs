@@ -4253,51 +4253,66 @@ fn main() {
                 // 与 was_minimized 一并消费；只有真从最小化/托盘回来才
                 // 发，普通切窗口不发（一次性标记去重）。
                 {
-                    use std::sync::atomic::{AtomicBool, Ordering};
+                    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
                     use tauri::Emitter as _;
                     let win2 = win.clone();
                     let was_minimized = std::sync::Arc::new(AtomicBool::new(false));
+                    let is_focused_now = std::sync::Arc::new(AtomicBool::new(true));
+                    let restore_gen = std::sync::Arc::new(AtomicU64::new(0));
                     let flag = was_minimized.clone();
+                    let focused_flag = is_focused_now.clone();
+                    let gen_counter = restore_gen.clone();
                     win.on_window_event(move |event| {
                         match event {
-                            tauri::WindowEvent::Resized(_)
-                            | tauri::WindowEvent::Focused(false) => {
+                            tauri::WindowEvent::Resized(_) => {
                                 // Tauri 2 没有专门的最小化事件：在尺寸变化与
                                 // 失焦这两个时机顺手查一次最小化状态并记账。
                                 if let Ok(true) = win2.is_minimized() {
                                     flag.store(true, Ordering::SeqCst);
                                 }
                             }
-                            tauri::WindowEvent::Focused(true)
+                            tauri::WindowEvent::Focused(false) => {
+                                focused_flag.store(false, Ordering::SeqCst);
+                                if let Ok(true) = win2.is_minimized() {
+                                    flag.store(true, Ordering::SeqCst);
+                                }
+                            }
+                            tauri::WindowEvent::Focused(true) => {
+                                focused_flag.store(true, Ordering::SeqCst);
                                 if flag.swap(false, Ordering::SeqCst)
-                                    || WINDOW_WAS_HIDDEN.swap(false, Ordering::SeqCst) =>
-                            {
-                                // v1.4.4：消除任务栏点击恢复时的 DWM 缩放动画中途卡顿——
-                                // Windows 从任务栏恢复无边框窗口（保留 WS_CAPTION|WS_MINIMIZEBOX）
-                                // 会播放约 200ms 的 DWM 缩放动画，且 wry 在 WM_SETFOCUS(t=0) 已做过
-                                // 一次 MoveFocus。旧实现在 t=0 同步二次 set_focus + emit IPC，又起
-                                // OS 线程在 t=150ms（正卡在 DWM 动画半途）调 SetForegroundWindow +
-                                // 三次 set_focus，与前端三路重排/blur/focus 撞车导致明显顿挫。
-                                // 现改为异步延后 220ms 待 DWM 动画落定后，仅在窗口仍可见且聚焦时
-                                // 执行单次 WebView 控件级聚焦并通知前端复核输入框焦点。
-                                let win3 = win2.clone();
-                                tauri::async_runtime::spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(220))
-                                        .await;
-                                    if win3.is_minimized().unwrap_or(false)
-                                        || !win3.is_visible().unwrap_or(false)
-                                        || !win3.is_focused().unwrap_or(false)
-                                    {
-                                        return;
-                                    }
-                                    bluelink_services::log_verbose(
-                                        "app",
-                                        "窗口恢复：DWM 恢复动画落定，已同步 WebView 焦点并通知前端（window-restored）",
-                                    );
-                                    let wv: &tauri::Webview<tauri::Wry> = win3.as_ref();
-                                    let _ = wv.set_focus();
-                                    let _ = win3.emit("window-restored", ());
-                                });
+                                    || WINDOW_WAS_HIDDEN.swap(false, Ordering::SeqCst)
+                                {
+                                    // v1.4.4 / v1.4.5：消除任务栏恢复卡顿并确保输入焦点必回——
+                                    // Windows 任务栏恢复会播放 ~200ms DWM 缩放动画，延后 220ms
+                                    // 待动画落定后再同步 WebView 焦点并通知前端（window-restored）。
+                                    // 注意：绝不能调 win3.is_focused()！在 Windows 单 WebView 窗口下
+                                    // wry 将焦点移入 WebView2 子窗后，顶层 tao HWND 收到 WM_KILLFOCUS
+                                    // 导致 tao::Window::is_focused() 恒返回 false；改用由 WebView2
+                                    // GotFocus/LostFocus 合成的 focused_flag + restore_gen 代号精确判态。
+                                    let my_gen = gen_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                                    let win3 = win2.clone();
+                                    let focused_c = focused_flag.clone();
+                                    let gen_c = gen_counter.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        tokio::time::sleep(std::time::Duration::from_millis(220))
+                                            .await;
+                                        if gen_c.load(Ordering::SeqCst) != my_gen
+                                            || !focused_c.load(Ordering::SeqCst)
+                                            || win3.is_minimized().unwrap_or(false)
+                                            || !win3.is_visible().unwrap_or(false)
+                                        {
+                                            return;
+                                        }
+                                        bluelink_services::log_verbose(
+                                            "app",
+                                            "窗口恢复：DWM 恢复动画落定，已同步 WebView 焦点并通知前端（window-restored）",
+                                        );
+                                        let _ = win3.set_focus();
+                                        let wv: &tauri::Webview<tauri::Wry> = win3.as_ref();
+                                        let _ = wv.set_focus();
+                                        let _ = win3.emit("window-restored", ());
+                                    });
+                                }
                             }
                             _ => {}
                         }

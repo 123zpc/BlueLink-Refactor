@@ -1354,7 +1354,9 @@ function resnapIfFollowing() {
   // 定位自己管滚动位置。
   if (state.locateInProgress || isWindowMinimizedOrHidden()) return;
   for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
-    if (!c || c.offsetParent === null || !state.follow[key]) continue;
+    if (!c || c.offsetParent === null) continue;
+    const syncBtn = key === "chat" ? syncBottomBtn : syncAiBottomBtn;
+    if (!state.follow[key]) { syncBtn(); continue; }
     // QA 333：跟随开着但尾部被裁时，挂载底不是真底——跳到真最新
     // （与旧行为一致：以前全量挂载时这里贴的就是真底）。
     if (key === "chat" && state.chatHasNewer) { jumpToLatestChat(); continue; }
@@ -1363,13 +1365,16 @@ function resnapIfFollowing() {
     if (!wasAtBottom(key)) {
       const a = state.scrollAnchor[key];
       if (a && Math.abs(c.scrollTop - a.top) > 1) c.scrollTop = a.top;
+      syncBtn();
       continue;
     }
-    // QA 346 / v1.4.4：延时拍认定位旗与最小化态，且已在底部（误差 ≤1px）时不重复写 scrollTop。
+    // QA 346 / v1.4.4 / v1.4.5：延时拍认定位旗与最小化态，已在底部（误差 ≤1px）时不重复写 scrollTop，
+    // 但始终同步「回到底部」按钮显隐，防止窗口恢复后残留误显按钮。
     const snap = () => {
       if (state.follow[key] && !state.locateInProgress && !isWindowMinimizedOrHidden()) {
         const maxTop = Math.max(0, c.scrollHeight - c.clientHeight);
         if (Math.abs(maxTop - c.scrollTop) > 1) c.scrollTop = maxTop;
+        syncBtn();
       }
     };
     snap();
@@ -1377,14 +1382,19 @@ function resnapIfFollowing() {
     setTimeout(snap, 180);
   }
 }
-// v1.4.4：任务栏点击恢复时 focus / visibilitychange / window-restored 三路事件会先后到达，
-// 合并为单次延时贴底（从最小化隐藏态恢复时避开 200ms DWM 缩放动画，把 3×3=9 次强制布局压到 1 次）。
+// v1.4.4 / v1.4.5：任务栏点击恢复时 focus / visibilitychange / window-restored 三路事件会先后到达，
+// 合并为单次延时贴底与按钮同步（从最小化隐藏态恢复时避开 200ms DWM 缩放动画，且 250ms 内不重复跑）。
 let _wakeResnapTimer = 0;
+let _lastWakeResnapAt = 0;
 function scheduleWindowWakeResnap(delayMs = 16) {
   if (_wakeResnapTimer) return;
+  if (Date.now() - _lastWakeResnapAt < 250) return;
   _wakeResnapTimer = setTimeout(() => {
     _wakeResnapTimer = 0;
-    if (!isWindowMinimizedOrHidden()) resnapIfFollowing();
+    if (!isWindowMinimizedOrHidden()) {
+      _lastWakeResnapAt = Date.now();
+      resnapIfFollowing();
+    }
   }, delayMs);
 }
 if (!window.__VIEWER_REQ__) {
@@ -1406,6 +1416,7 @@ for (const [c, key] of [[$("messages"), "chat"], [$("ai-messages"), "ai"]]) {
 }
 function syncAiBottomBtn() {
   const c = $("ai-messages");
+  if (!c || isWindowMinimizedOrHidden() || c.offsetParent === null || c.clientHeight < 40 || c.scrollHeight <= 0) return;
   $("btn-ai-bottom").classList.toggle("hidden", nearBottomEl(c, 80));
 }
 // 默认 AI 这次会走哪条路（与 updateAiState 的口径一致）：local 本机；
@@ -2156,15 +2167,16 @@ function verifyComposerFocus(el) {
 }
 if (!window.__VIEWER_REQ__) {
   window.addEventListener("focus", () => {
-    // v1.4.4：从最小化/托盘隐藏态恢复时（pageWasHidden），t=0 正在起播约 200ms 的
-    // Windows DWM 任务栏缩放动画；延后 220ms 再做 blur/focus 还焦点（与后端 220ms
-    // window-restored 自然合并只跑一次），避免动画途中绘制焦点阴影环与跨进程 IPC 造成卡顿。
+    // v1.4.4 / v1.4.5：从最小化/托盘隐藏态恢复时（pageWasHidden），t=0 正在起播 ~200ms
+    // Windows DWM 任务栏缩放动画；后端会在 220ms 先完成 wv.set_focus() 并派发
+    // window-restored（届时会清除此兜底定时器）。此处延后到 280ms 严格错峰兜底，
+    // 彻底消除 JS 与后端 220ms 同点竞态导致 wv.set_focus() 冲掉 DOM 焦点的问题。
     if (pageWasHidden) {
       if (_deferredRestoreFocusTimer) clearTimeout(_deferredRestoreFocusTimer);
       _deferredRestoreFocusTimer = setTimeout(() => {
         _deferredRestoreFocusTimer = 0;
         restoreComposerFocus("page", false);
-      }, 220);
+      }, 280);
       return;
     }
     restoreComposerFocus("page", false);

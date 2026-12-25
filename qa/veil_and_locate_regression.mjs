@@ -942,10 +942,61 @@ function createLocateEndToEndHarness() {
   assert(!tbClasses.has("no-hover"), "v1.4.4: #titlebar .no-hover must clear cleanly");
 
   // 2) Backend defers focus sync 220ms past Windows 200ms DWM taskbar restore animation (no 150ms OS thread SetForegroundWindow)
-  assert(mainRs.includes("Duration::from_millis(220)"), "v1.4.4: main.rs must defer restore focus 220ms post-DWM animation");
-  assert(!mainRs.includes("Duration::from_millis(150)"), "v1.4.4: main.rs must not interrupt DWM animation at 150ms");
+  //    and v1.4.5 tracks focus via WebView2-synthesized WindowEvent::Focused atomics (NEVER tao win3.is_focused(), which is always false on Windows single-webview!)
+  const mainRsCodeOnly = mainRs.replace(/\/\/[^\n]*/g, "");
+  assert(mainRsCodeOnly.includes("Duration::from_millis(220)"), "v1.4.4: main.rs must defer restore focus 220ms post-DWM animation");
+  assert(!mainRsCodeOnly.includes("Duration::from_millis(150)"), "v1.4.4: main.rs must not interrupt DWM animation at 150ms");
+  assert(!mainRsCodeOnly.includes("win3.is_focused()"), "v1.4.5: main.rs restore task must NOT call tao win3.is_focused() (always false when WebView2 holds focus on Windows)");
+  assert(mainRsCodeOnly.includes("focused_c.load(Ordering::SeqCst)"), "v1.4.5: main.rs must check WebView2-synthesized focused_flag atomic");
   assert(chatSrc.includes("scheduleWindowWakeResnap"), "v1.4.4: app-chat.js must coalesce wake resnap events");
-  console.log("PASS 3F: v1.4.4 Taskbar minimize/restore anti-jank guards (0x0 guard, scoped #titlebar.no-hover, 220ms post-DWM focus)");
+  assert(chatSrc.includes("}, 280);"), "v1.4.5: JS window.focus fallback must yield cleanly behind backend 220ms window-restored");
+
+  // 3) v1.4.5: syncBottomBtn must ignore collapsed minimize viewports (QA 362: 1x1 clientHeight=28, bloated scrollHeight=12619)
+  //    and must hide #btn-bottom cleanly once restored at the bottom
+  const b0 = coreSrc.indexOf("function syncBottomBtn()");
+  const b1 = coreSrc.indexOf("/** 点引用块跳到原消息");
+  assert(b0 > 0 && b1 > b0, "failed to slice syncBottomBtn from ui/app-core.js");
+  const btnClasses = new Set(["hidden"]);
+  const msgMock = {
+    offsetParent: {},
+    clientHeight: 644,
+    scrollHeight: 8759,
+    scrollTop: 8115, // dead bottom (dist = 0)
+  };
+  const btnCtx = vm.createContext({
+    state: { chatHasNewer: false, quoteFrom: null },
+    isWindowMinimizedOrHidden: () => hidden || winW < 80 || winH < 80,
+    $: (id) => {
+      if (id === "messages") return msgMock;
+      if (id === "btn-bottom") {
+        return {
+          classList: {
+            toggle(c, on) { if (on) btnClasses.add(c); else btnClasses.delete(c); },
+            contains(c) { return btnClasses.has(c); },
+          },
+        };
+      }
+      return null;
+    },
+  });
+  vm.runInContext(coreSrc.slice(b0, b1) + "\nglobalThis.__syncBottomBtn = syncBottomBtn;\n", btnCtx);
+  // Before minimize: at bottom -> hidden
+  hidden = false; winW = 900; winH = 600;
+  btnCtx.__syncBottomBtn();
+  assert(btnClasses.has("hidden"), "v1.4.5: #btn-bottom must stay hidden at bottom");
+  // During minimize collapse (before document.hidden even flips!): clientHeight=28, scrollHeight balloons to 12619 -> dist=4476 > 400
+  msgMock.clientHeight = 28;
+  msgMock.scrollHeight = 12619;
+  btnCtx.__syncBottomBtn();
+  assert(btnClasses.has("hidden"), "v1.4.5: collapsed viewport (clientHeight<40) must NOT reveal #btn-bottom");
+  // Even if #btn-bottom was somehow un-hidden before restore, restoring to bottom hides it cleanly
+  btnClasses.delete("hidden");
+  msgMock.clientHeight = 644;
+  msgMock.scrollHeight = 8759;
+  msgMock.scrollTop = 8115;
+  btnCtx.__syncBottomBtn();
+  assert(btnClasses.has("hidden"), "v1.4.5: restoring at bottom must re-hide #btn-bottom");
+  console.log("PASS 3F: v1.4.4/v1.4.5 Taskbar minimize/restore anti-jank, focus atomic, and #btn-bottom guards");
 }
 
 console.log("\nALL VEIL & LOCATE REGRESSION TESTS PASSED!");

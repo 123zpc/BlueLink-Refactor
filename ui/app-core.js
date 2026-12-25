@@ -295,6 +295,8 @@ window.addEventListener("resize", () => {
   if (!window.__VIEWER_REQ__ && !isWindowMinimizedOrHidden()) {
     autoGrow($("input"));
     autoGrow($("ai-input"));
+    syncBottomBtn();
+    if (typeof syncAiBottomBtn === "function") syncAiBottomBtn();
   }
 });
 /** 构建一条消息的 DOM（无头像，靠左右对齐与底色区分双方）。opts.ai 表示 AI 会话样式。 */
@@ -955,6 +957,10 @@ async function fillQuote(el, m) {
  * 清除后回到底部按原规矩（离底 >400px）恢复。两钮各自原行为不动。 */
 function syncBottomBtn() {
   const c = $("messages");
+  // QA 362 / v1.4.5：最小化塌陷期（0×0 / 1×1，clientHeight<40）内容换行拉高会导致
+  // dist 虚高 >400，此时不得更新按钮显隐，防止恢复后虽已在底部却残留「回到底部」按钮。
+  if (!c || (typeof isWindowMinimizedOrHidden === "function" && isWindowMinimizedOrHidden())
+      || c.offsetParent === null || c.clientHeight < 40 || c.scrollHeight <= 0) return;
   const dist = c.scrollHeight - c.scrollTop - c.clientHeight;
   // QA 333：挂载底不是真底——chatHasNewer 时即使贴着挂载底边也要亮出
   // 「回到底部」（点它跳到真最新）。
@@ -2168,6 +2174,9 @@ async function jumpToLatestChat(animate = false) {
 /* 聊天区滚动：接近顶部自动翻页；离底部够远时亮出「回到底部」。 */
 $("messages").addEventListener("scroll", () => {
   const c = $("messages");
+  // QA 362 / v1.4.5：最小化塌陷期（0×0 / 1×1，clientHeight<40）浏览器触发的假 scroll
+  // 不得误触发上下翻页（loadOlderChat/loadNewerChat）或亮出「回到底部」按钮。
+  if (isWindowMinimizedOrHidden() || c.offsetParent === null || c.clientHeight < 40 || c.scrollHeight <= 0) return;
   if (c.scrollTop < 120) loadOlderChat();
   // QA 333：接近挂载底边时向下翻页（与近顶翻页对称）；尾部已挂载完时
   // chatHasNewer 为 false，loadNewerChat 直接让行。
