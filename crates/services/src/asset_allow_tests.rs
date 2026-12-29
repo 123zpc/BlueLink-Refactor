@@ -100,3 +100,43 @@ fn node_preloads_registered_paths_from_db() {
     assert!(node2.is_asset_allowed(&sent));
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn node_file_path_allowed_covers_managed_subdirs() {
+    let (node, base) = temp_node("file-allow");
+    let custom_dl = base.join("custom_dl");
+    node.set_download_dir(Some(&custom_dl)).unwrap();
+    // 切换下载目录后，旧默认下载目录与受控暂存目录仍应放行
+    let default_file = base.join("downloads").join("old.txt");
+    let custom_file = custom_dl.join("new.txt");
+    let ai_att = base.join("ai-att").join("m1").join("note.txt");
+    let pasted = base.join("pasted").join("clip.png");
+    let outbox = base.join("outbox").join("doc.txt");
+    for f in [&default_file, &custom_file, &ai_att, &pasted, &outbox] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, b"ok").unwrap();
+        assert!(
+            node.is_file_path_allowed(f),
+            "应放行受控路径 {}",
+            f.display()
+        );
+    }
+    // 未登记的目录外文件必须拒绝；登记后放行
+    let outside = base.join("outside").join("secret.txt");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, b"secret").unwrap();
+    assert!(!node.is_file_path_allowed(&outside));
+    node.register_asset_path(&outside);
+    assert!(node.is_file_path_allowed(&outside));
+    // 符号链接逃逸必须拒绝
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside2 = base.join("outside").join("real_secret.txt");
+        std::fs::write(&outside2, b"s").unwrap();
+        let link = base.join("pasted").join("escape.txt");
+        symlink(&outside2, &link).unwrap();
+        assert!(!node.is_file_path_allowed(&link));
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

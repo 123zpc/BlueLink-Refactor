@@ -281,6 +281,21 @@ async function wireEvents() {
     if (b) paintTransferState(b, rec);
   });
   await listen("update_package_ready", (e) => { relayOnPackageReady(e.payload || {}); });
+  const cancelAiStreamRaf = () => {
+    if (state.streamRaf) {
+      cancelAnimationFrame(state.streamRaf);
+      state.streamRaf = 0;
+    }
+  };
+  const flushAiStreamRender = () => {
+    state.streamRaf = 0;
+    if (!state.streamEl || state.streamWaiting) return;
+    const container = $("ai-messages");
+    state.streamEl.innerHTML = md(state.streamText, { streaming: true });
+    // 滚动定版：跟随开着才贴底；手势停跟随后流式再长也不动 scrollTop
+    if (state.follow.ai && container) container.scrollTop = container.scrollHeight;
+    syncAiBottomBtn();
+  };
   await listen("ai_chunk", (e) => {
     const container = $("ai-messages");
     // #3：只渲染当前打开会话的流——其他会话（问AI 落 ai-default 等）
@@ -297,7 +312,7 @@ async function wireEvents() {
       state.streamText = "";
     }
     // 首片到达：等待气泡原地转流式（④）——清掉等待样式与文案，
-    // 之后每片把全文重渲染 Markdown（⑫，半截围栏由 md() 容错）
+    // 之后按帧合并重渲染 Markdown（⑫，半截围栏由 md() 容错）
     if (state.streamWaiting) {
       state.streamEl.classList.remove("ai-waiting");
       state.streamEl.innerHTML = "";
@@ -306,18 +321,25 @@ async function wireEvents() {
       if (wr) wr.removeAttribute("id");
     }
     state.streamText += e.payload.delta;
-    state.streamEl.innerHTML = md(state.streamText);
-    // 滚动定版：跟随开着才贴底；手势停跟随后流式再长也不动 scrollTop
-    if (state.follow.ai) container.scrollTop = container.scrollHeight;
-    syncAiBottomBtn();
+    // 合帧渲染：每帧最多重排与重解析一次，避免高频 token 拖慢主线程
+    if (!state.streamRaf) state.streamRaf = requestAnimationFrame(flushAiStreamRender);
   });
   await listen("ai_done", (e) => {
+    cancelAiStreamRaf();
     state.streamEl = null;
     state.streamText = "";
     state.streamWaiting = false;
     loadAiMessages();
   });
-  await listen("ai_error", (e) => { clearAiWaiting(); showToast(e.payload.error); });
+  await listen("ai_error", (e) => {
+    // 若已收到首片但本帧 rAF 尚未落屏，先刷出已收内容再清等待态，避免中途报错丢掉最后 16ms 正文
+    if (state.streamRaf && !state.streamWaiting && state.streamEl && state.streamText) {
+      cancelAiStreamRaf();
+      flushAiStreamRender();
+    }
+    clearAiWaiting();
+    showToast(e.payload.error);
+  });
   // ⑤ 思考开关被当前接口忽略时的一次性小字提示（后端判定后回执）
   await listen("ai_thinking_note", () => {
     const n = $("ai-think-note");
@@ -2351,10 +2373,14 @@ function isImageExt(e) { return IMAGE_EXTS.includes(e); }
 const assetUrlCache = new Map();
 async function assetUrl(path) {
   if (!assetUrlCache.has(path)) {
-    assetUrlCache.set(path, (async () => {
-      await invoke("allow_asset_file", { path });
-      return window.__TAURI__.core.convertFileSrc(path);
-    })());
+    const p = invoke("allow_asset_file", { path }).then(
+      () => window.__TAURI__.core.convertFileSrc(path),
+      (err) => {
+        if (assetUrlCache.get(path) === p) assetUrlCache.delete(path);
+        throw err;
+      },
+    );
+    assetUrlCache.set(path, p);
   }
   return assetUrlCache.get(path);
 }

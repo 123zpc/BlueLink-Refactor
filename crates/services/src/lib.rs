@@ -1400,6 +1400,11 @@ struct PeerSession {
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const HEARTBEAT_DEAD_MS: u64 = 15_000;
 
+/// 宿主侧同时向上游发起的活跃蓝牙 AI 转发上限（适配多并发 AI 编程工具）。
+const PROXY_HOST_MAX_CONCURRENT: usize = 32;
+/// 宿主侧蓝牙 AI 转发总接纳上限（32 路执行 + 32 路可取消排队），超限回标准 503 + Retry-After。
+const PROXY_HOST_MAX_INFLIGHT: usize = 64;
+
 /// 节点：本机身份 + 存储 + 当前连接 + AI 配置。
 pub struct Node {
     pub device_id: String,
@@ -1418,6 +1423,11 @@ pub struct Node {
     peer: Mutex<Option<Arc<PeerSession>>>,
     events: broadcast::Sender<Event>,
     ai_cfg: Mutex<Option<AiConfig>>,
+    /// 共享 AI HTTP 客户端：跨请求复用连接池与 TLS 会话，降低首字延迟；
+    /// 使用 RwLock 包裹，以便在配置变更、系统唤醒或网络异常时原地刷新系统代理快照。
+    ai_http: std::sync::RwLock<reqwest::Client>,
+    /// 上次刷新共享 AI HTTP 客户端的毫秒时间戳（用于网络报错刷新节流）。
+    ai_http_refreshed_ms: AtomicU64,
     accept_waiters: Mutex<HashMap<String, oneshot::Sender<Ranges>>>,
     verify_waiters: Mutex<HashMap<String, oneshot::Sender<VerifyOutcome>>>,
     /// 中继更新等待者：查版本（req_id → 一次性应答通道）与取包
@@ -1436,6 +1446,10 @@ pub struct Node {
     /// 结算时按此表触发，上游生成立刻中止（旧版 serve 任务 detached
     /// 无句柄、谁都停不下来）。
     proxy_host_cancels: Mutex<HashMap<String, CancelToken>>,
+    /// 宿主侧 AI 转发执行许可（上限 32）：超限时进入异步可取消排队而非立刻报错。
+    proxy_host_sem: Arc<tokio::sync::Semaphore>,
+    /// 宿主侧 AI 转发总接纳许可（上限 64 = 32 执行 + 32 排队）：满后回标准 503 + Retry-After。
+    proxy_host_inflight_sem: Arc<tokio::sync::Semaphore>,
     /// 双边同连仲裁（v2.6.1，见 begin_outbound_attempt）：出站尝试登记的
     /// （目标设备名， 代号）；握手期间同名设备入站时按设备 ID 字典序裁决。
     outbound_mark: Mutex<Option<(String, u64)>>,
@@ -1665,6 +1679,8 @@ impl Node {
             peer: Mutex::new(None),
             events,
             ai_cfg: Mutex::new(None),
+            ai_http: std::sync::RwLock::new(bluelink_ai::AiClient::build_http_client()),
+            ai_http_refreshed_ms: AtomicU64::new(0),
             accept_waiters: Mutex::new(HashMap::new()),
             verify_waiters: Mutex::new(HashMap::new()),
             update_check_waiters: Mutex::new(HashMap::new()),
@@ -1673,6 +1689,8 @@ impl Node {
             recv_files: Mutex::new(HashMap::new()),
             proxy_waiters: Arc::new(Mutex::new(HashMap::new())),
             proxy_host_cancels: Mutex::new(HashMap::new()),
+            proxy_host_sem: Arc::new(tokio::sync::Semaphore::new(PROXY_HOST_MAX_CONCURRENT)),
+            proxy_host_inflight_sem: Arc::new(tokio::sync::Semaphore::new(PROXY_HOST_MAX_INFLIGHT)),
             outbound_mark: Mutex::new(None),
             glare_yield_gen: Mutex::new(None),
             outbound_gen: std::sync::atomic::AtomicU64::new(0),
@@ -1703,6 +1721,42 @@ impl Node {
             }
         }
         Ok(node)
+    }
+
+    /// 复用节点级共享 AI HTTP 客户端（reqwest::Client 内部自带 Arc 连接池）。
+    pub fn ai_http_client(&self) -> reqwest::Client {
+        match self.ai_http.read() {
+            Ok(g) => g.clone(),
+            Err(e) => e.into_inner().clone(),
+        }
+    }
+
+    /// 原地重建共享 AI HTTP 客户端，以拉取最新的系统代理与网络环境快照。
+    pub fn refresh_ai_http_client(&self) {
+        let next = bluelink_ai::AiClient::build_http_client();
+        match self.ai_http.write() {
+            Ok(mut g) => *g = next,
+            Err(e) => *e.into_inner() = next,
+        }
+        self.ai_http_refreshed_ms
+            .store(now_ms() as u64, Ordering::Relaxed);
+    }
+
+    /// 上游网络失败时节流刷新共享 AI HTTP 客户端（3 秒冷却），防止并发断网时反复重建。
+    fn maybe_refresh_ai_http_on_network_err(&self) {
+        const COOLDOWN_MS: u64 = 3_000;
+        let now = now_ms() as u64;
+        let prev = self.ai_http_refreshed_ms.load(Ordering::Relaxed);
+        if prev.abs_diff(now) < COOLDOWN_MS {
+            return;
+        }
+        if self
+            .ai_http_refreshed_ms
+            .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.refresh_ai_http_client();
+        }
     }
 
     /// 本机连接码。
@@ -1749,6 +1803,30 @@ impl Node {
             .read()
             .map(|set| set.contains(&target))
             .unwrap_or(false)
+    }
+
+    /// 通用文件命令放行判定（P0-2 扩展）：在 is_asset_allowed 之外，
+    /// 额外放行默认下载目录（兼容切换目录前的旧文件）与数据目录下的
+    /// 受控暂存子目录（ai-att、pasted、outbox）；全部经 canonicalize
+    /// 校验，防符号链接逃逸。
+    pub fn is_file_path_allowed(&self, path: &Path) -> bool {
+        if self.is_asset_allowed(path) {
+            return true;
+        }
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let mut candidates = vec![self.default_download_dir.clone()];
+        if let Some(data_root) = self.default_download_dir.parent() {
+            candidates.push(data_root.join("ai-att"));
+            candidates.push(data_root.join("pasted"));
+            candidates.push(data_root.join("outbox"));
+        }
+        let roots: Vec<PathBuf> = candidates
+            .into_iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
+        is_path_under_roots(&target, &roots)
     }
 
     /// 修改保存目录：传 None 恢复默认。目录会被创建并持久化到设置，立即生效。
@@ -1805,6 +1883,8 @@ impl Node {
     /// 设置 AI 配置（None 表示未配置）。
     pub async fn set_ai_config(&self, cfg: Option<AiConfig>) {
         *self.ai_cfg.lock().await = cfg;
+        // 配置保存后刷新共享 HTTP 客户端，以便立即感知新的系统代理或网络设置
+        self.refresh_ai_http_client();
     }
 
     async fn session(&self) -> Result<Arc<PeerSession>, ServiceError> {
@@ -2594,6 +2674,8 @@ impl Node {
         // QA 311：先自增唤醒纪元——后台重连等待循环据此立即重拨，
         // 不必等它自己判断是否需要重启窗口。
         self.reconnect_wake.fetch_add(1, Ordering::SeqCst);
+        // 唤醒后系统代理/DNS/网络栈可能已变化，同步刷新共享 AI HTTP 客户端
+        self.refresh_ai_http_client();
         if self.is_connected().await || self.reconnect_active.load(Ordering::Relaxed) {
             return;
         }
@@ -3203,20 +3285,84 @@ impl Node {
                     // 请求方无此字段、serde default 得 None
                     passthrough: params,
                 };
-                // 取消注册表（QA 277）：serve 结束自动摘除；收到
-                // AiProxyCancel 或会话断开结算时按 request_id 触发。
+                let inflight_permit = match self.proxy_host_inflight_sem.clone().try_acquire_owned()
+                {
+                    Ok(p) => p,
+                    Err(_) => {
+                        log::log_line("ai", "AI 转发请求被拒：宿主执行与排队均已达上限（64）");
+                        let msg = "对方 AI 转发繁忙，请稍后重试";
+                        let body = serde_json::json!({
+                            "error": {
+                                "message": msg,
+                                "type": "bluelink_error",
+                                "param": null,
+                                "code": "service_unavailable"
+                            }
+                        })
+                        .to_string();
+                        let _ = session
+                            .conn
+                            .send(&Frame::Control(Control::AiProxyDone {
+                                request_id,
+                                error: Some(msg.into()),
+                                thinking_applied: None,
+                                tool_calls: None,
+                                finish_reason: None,
+                                usage: None,
+                                error_status: Some(503),
+                                error_body: Some(body),
+                                error_retry_after: Some("2".into()),
+                                response_id: None,
+                                model: None,
+                                system_fingerprint: None,
+                            }))
+                            .await;
+                        return Ok(());
+                    }
+                };
+                // 取消注册表（QA 277）：排队与执行全程可取消；结束自动摘除。
                 let cancel = CancelToken::new();
                 self.proxy_host_cancels
                     .lock()
                     .await
                     .insert(request_id.clone(), cancel.clone());
                 let rid_cleanup = request_id.clone();
+                let run_sem = self.proxy_host_sem.clone();
                 tokio::spawn(async move {
-                    // RAII 清理（FF07-3）：serve 正常返回、出错
-                    // 还是 panic 展开，注册表条目都由守卫摘除。
+                    let _inflight_permit = inflight_permit;
+                    // RAII 清理（FF07-3）：排队取消、serve 正常返回、出错
+                    // 还是 panic 展开，注册表条目与总接纳许可都由守卫释放。
                     let _host_guard = HostCancelGuard {
                         node: node.clone(),
                         request_id: rid_cleanup,
+                    };
+                    let _run_permit = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            log::log_line("ai", "AI 转发排队期间已取消：对方停止了本次请求");
+                            let _ = session2
+                                .conn
+                                .send(&Frame::Control(Control::AiProxyDone {
+                                    request_id,
+                                    error: Some("对方已取消本次生成".into()),
+                                    thinking_applied: None,
+                                    tool_calls: None,
+                                    finish_reason: None,
+                                    usage: None,
+                                    error_status: None,
+                                    error_body: None,
+                                    error_retry_after: None,
+                                    response_id: None,
+                                    model: None,
+                                    system_fingerprint: None,
+                                }))
+                                .await;
+                            return;
+                        }
+                        p = run_sem.acquire_owned() => match p {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        }
                     };
                     let _ = node
                         .serve_ai_proxy(session2, request_id, messages, &opts, cancel)
@@ -6589,7 +6735,7 @@ impl Node {
     /// 只开系统代理模式的 Clash 也能同路）。根证书除内置集外再并
     /// 入系统证书库——经企业代理出网时对端证书常由企业 CA 签发，
     /// 只认内置集会误判连不上。
-    fn update_http_client() -> reqwest::Client {
+    pub fn update_http_client() -> reqwest::Client {
         let mut builder = reqwest::Client::builder()
             .tls_built_in_native_certs(true)
             // 总超时与取包等待者（十分钟）对齐，防慢速连接无限挂起
@@ -7340,6 +7486,7 @@ impl Node {
             }
             return Err(e);
         }
+        self.register_asset_path(Path::new(&meta.path));
         log::log_line(
             "files",
             &format!(
@@ -7407,6 +7554,11 @@ impl Node {
             None
         };
         let exists = path.as_ref().map(|p| p.exists()).unwrap_or(false);
+        if exists {
+            if let Some(p) = path.as_deref() {
+                self.register_asset_path(p);
+            }
+        }
         Ok(Some(MessageFileInfo {
             name: meta.name,
             size: meta.size,
@@ -7438,6 +7590,11 @@ impl Node {
                 None
             };
             let exists = path.as_ref().map(|p| p.exists()).unwrap_or(false);
+            if exists {
+                if let Some(p) = path.as_deref() {
+                    self.register_asset_path(p);
+                }
+            }
             out.push(MessageFileInfo {
                 name: meta.name,
                 size: meta.size,
@@ -8196,7 +8353,7 @@ impl Node {
                         msgs.len()
                     ),
                 );
-                let client = AiClient::new(cfg.clone());
+                let client = AiClient::with_http(cfg.clone(), self.ai_http_client());
                 let applied_of = |applied: bool| opts.thinking.map(|_| applied);
                 if cfg.stream {
                     let mut cb = on_delta;
@@ -8212,6 +8369,9 @@ impl Node {
                             if matches!(e, bluelink_ai::AiError::Cancelled) {
                                 log::log_line("ai", "AI 请求已取消（本机接口）");
                             } else {
+                                if matches!(e, bluelink_ai::AiError::Network) {
+                                    self.maybe_refresh_ai_http_on_network_err();
+                                }
                                 log::log_line("ai", &format!("AI 请求失败（本机接口）：{e}"));
                             }
                             e
@@ -8238,6 +8398,9 @@ impl Node {
                         if matches!(e, bluelink_ai::AiError::Cancelled) {
                             log::log_line("ai", "AI 请求已取消（本机接口）");
                         } else {
+                            if matches!(e, bluelink_ai::AiError::Network) {
+                                self.maybe_refresh_ai_http_on_network_err();
+                            }
                             log::log_line("ai", &format!("AI 请求失败（本机接口）：{e}"));
                         }
                         e
@@ -8385,7 +8548,7 @@ impl Node {
                     msgs.len()
                 ),
             );
-            let client = AiClient::new(cfg.clone());
+            let client = AiClient::with_http(cfg.clone(), self.ai_http_client());
             let applied_of = |applied: bool| opts.thinking.map(|_| applied);
             if cfg.stream {
                 let out = client
@@ -8415,6 +8578,9 @@ impl Node {
                         if matches!(e, bluelink_ai::AiError::Cancelled) {
                             log::log_line("ai", "AI 网关请求已取消（本机接口）");
                         } else {
+                            if matches!(e, bluelink_ai::AiError::Network) {
+                                self.maybe_refresh_ai_http_on_network_err();
+                            }
                             log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
                         }
                         e
@@ -8439,6 +8605,9 @@ impl Node {
                     if matches!(e, bluelink_ai::AiError::Cancelled) {
                         log::log_line("ai", "AI 网关请求已取消（本机接口）");
                     } else {
+                        if matches!(e, bluelink_ai::AiError::Network) {
+                            self.maybe_refresh_ai_http_on_network_err();
+                        }
                         log::log_line("ai", &format!("AI 网关请求失败（本机接口）：{e}"));
                     }
                     e
@@ -9027,19 +9196,11 @@ impl Node {
                     .count() as u64
             })
             .sum();
-        let client = AiClient::new(cfg.clone());
+        let client = AiClient::with_http(cfg.clone(), self.ai_http_client());
         // 事件先入通道、由转发任务顺序发出，保证分片先于 Done 到达
         // （不能逐段 spawn，会乱序）。QA 282：通道承载事件版——
-        // 正文/思考增量各成一帧，响应元信息附在首个出站分片上。
-        enum HostFwd {
-            Text(String),
-            Reasoning(String),
-            Meta {
-                id: Option<String>,
-                model: Option<String>,
-                system_fingerprint: Option<String>,
-            },
-        }
+        // 正文/思考增量按类型自适应合帧（慢链路减帧、快链路零等待），
+        // 响应元信息附在首个出站分片上。
         // 无界通道（评审 QA 282）：事件回调是同步的、转发任务受
         // 蓝牙发送速度限制，有界通道满时 try_send 会静默丢增量；
         // 无界的内存占用与响应全文同量级（客户端本就全量累积）
@@ -9050,35 +9211,19 @@ impl Node {
             // 元信息待附着：Meta 事件先到、先攒着，附在首个出站分片
             // 上（同一响应内恒定）；全程无分片时只随 Done 带回
             let mut pending_meta: Option<(Option<String>, Option<String>, Option<String>)> = None;
-            while let Some(item) = rx.recv().await {
-                let (delta, reasoning) = match item {
-                    HostFwd::Meta {
-                        id,
-                        model,
-                        system_fingerprint,
-                    } => {
-                        pending_meta = Some((id, model, system_fingerprint));
-                        continue;
-                    }
-                    HostFwd::Text(t) => (t, None),
-                    HostFwd::Reasoning(r) => {
-                        // 空思考增量按无增量处理：Some("") 会绕过
-                        // 下面的全空片判定、白占一帧并抢走待附着的
-                        // 元信息（评审 QA 282）
-                        (String::new(), if r.is_empty() { None } else { Some(r) })
-                    }
-                };
-                // 全空分片不转发：上游流式首片常只有角色、内容为空，
-                // 转发空片纯属浪费帧（请求侧对全空片亦整片丢弃）
-                if delta.is_empty() && reasoning.is_none() {
-                    continue;
-                }
-                let (mid, mmodel, mfp) = pending_meta.take().unwrap_or((None, None, None));
+            let mut carry: Option<HostFwd> = None;
+            while let Some(chunk) =
+                recv_coalesced_host_fwd(&mut rx, &mut carry, &mut pending_meta, || {
+                    conn_fwd.outbound_lag() > 0
+                })
+                .await
+            {
+                let (mid, mmodel, mfp) = chunk.meta.unwrap_or((None, None, None));
                 let _ = conn_fwd
                     .send(&Frame::Control(Control::AiProxyChunk {
                         request_id: rid_fwd.clone(),
-                        delta,
-                        reasoning,
+                        delta: chunk.delta,
+                        reasoning: chunk.reasoning,
                         response_id: mid,
                         model: mmodel,
                         system_fingerprint: mfp,
@@ -9198,6 +9343,9 @@ impl Node {
                 }
             }
             Err(e) => {
+                if matches!(e, bluelink_ai::AiError::Network) {
+                    self.maybe_refresh_ai_http_on_network_err();
+                }
                 // 上游错误原文截断后记日志（文案含状态码、不含密钥）
                 let brief: String = e.to_string().chars().take(120).collect();
                 log::log_line("ai", &format!("AI 转发失败：上游返回 {brief}"));
@@ -9208,6 +9356,116 @@ impl Node {
         };
         session.conn.send(&Frame::Control(done)).await?;
         Ok(())
+    }
+}
+
+/// 单次合帧上限字节数：兼顾低帧头开销与流式首字实时性。
+const MAX_COALESCE_BYTES: usize = 4096;
+
+enum HostFwd {
+    Text(String),
+    Reasoning(String),
+    Meta {
+        id: Option<String>,
+        model: Option<String>,
+        system_fingerprint: Option<String>,
+    },
+}
+
+struct CoalescedChunk {
+    delta: String,
+    reasoning: Option<String>,
+    meta: Option<(Option<String>, Option<String>, Option<String>)>,
+}
+
+/// 从转发通道按需合并同类型相邻增量：仅当 `should_coalesce()` 为真
+/// （例如存在真实空中滞留）时贪婪合并已积压的同类型分片以减少帧头开销；
+/// 空闲态零额外等待并保持逐片直发。遇异类非空增量放回 carry 槽严格保序，
+/// 全空片一律跳过以防误抢 meta。
+async fn recv_coalesced_host_fwd(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<HostFwd>,
+    carry: &mut Option<HostFwd>,
+    pending_meta: &mut Option<(Option<String>, Option<String>, Option<String>)>,
+    should_coalesce: impl Fn() -> bool,
+) -> Option<CoalescedChunk> {
+    loop {
+        let first = match carry.take() {
+            Some(item) => item,
+            None => rx.recv().await?,
+        };
+        match first {
+            HostFwd::Meta {
+                id,
+                model,
+                system_fingerprint,
+            } => {
+                *pending_meta = Some((id, model, system_fingerprint));
+            }
+            HostFwd::Text(mut text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                if should_coalesce() {
+                    while text.len() < MAX_COALESCE_BYTES {
+                        match rx.try_recv() {
+                            Ok(HostFwd::Text(more)) => text.push_str(&more),
+                            Ok(HostFwd::Meta {
+                                id,
+                                model,
+                                system_fingerprint,
+                            }) => {
+                                *pending_meta = Some((id, model, system_fingerprint));
+                            }
+                            Ok(HostFwd::Reasoning(r)) if r.is_empty() => continue,
+                            Ok(other @ HostFwd::Reasoning(_)) => {
+                                *carry = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                return Some(CoalescedChunk {
+                    delta: text,
+                    reasoning: None,
+                    meta: pending_meta.take(),
+                });
+            }
+            HostFwd::Reasoning(mut r) => {
+                if r.is_empty() {
+                    continue;
+                }
+                if should_coalesce() {
+                    while r.len() < MAX_COALESCE_BYTES {
+                        match rx.try_recv() {
+                            Ok(HostFwd::Reasoning(more)) => {
+                                if !more.is_empty() {
+                                    r.push_str(&more);
+                                }
+                            }
+                            Ok(HostFwd::Meta {
+                                id,
+                                model,
+                                system_fingerprint,
+                            }) => {
+                                *pending_meta = Some((id, model, system_fingerprint));
+                            }
+                            Ok(HostFwd::Text(t)) if t.is_empty() => continue,
+                            Ok(other @ HostFwd::Text(_)) => {
+                                *carry = Some(other);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                return Some(CoalescedChunk {
+                    delta: String::new(),
+                    reasoning: Some(r),
+                    meta: pending_meta.take(),
+                });
+            }
+        }
     }
 }
 

@@ -1425,30 +1425,37 @@ pub struct AiClient {
 }
 
 impl AiClient {
+    /// 构建可复用的 HTTP 客户端（带连接与单次读静默超时），供上层节点共享连接池与 TLS 会话。
+    pub fn build_http_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            // 超时兜底（QA 277）：连接 15 秒、单次读静默 300 秒。
+            // read_timeout 是「两次读之间」的上限、不是总时长——
+            // 长生成只要持续吐字就不会触发，只兜上游彻底挂死
+            // （旧版无任何超时，挂死即永等，只能靠外部丢 future）。
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .read_timeout(std::time::Duration::from_secs(300))
+            .build()
+            .unwrap_or_else(|_| {
+                // 构建失败回退也不能静默丢掉超时（P04-1）：只设
+                // 超时的 builder 失败近乎不可能，真失败多半是
+                // TLS 栈初始化问题——原样重建一次，超时仍在；
+                // 再失败才退默认客户端（此时 TLS 已坏、带不带
+                // 超时都连不上，不构成额外风险）。
+                reqwest::Client::builder()
+                    .connect_timeout(std::time::Duration::from_secs(15))
+                    .read_timeout(std::time::Duration::from_secs(300))
+                    .build()
+                    .unwrap_or_else(|_| reqwest::Client::new())
+            })
+    }
+
+    /// 使用外部共享的 HTTP 客户端构造 AI 客户端，避免每次请求重建连接池与 TLS 握手。
+    pub fn with_http(cfg: AiConfig, http: reqwest::Client) -> Self {
+        Self { cfg, http }
+    }
+
     pub fn new(cfg: AiConfig) -> Self {
-        Self {
-            cfg,
-            http: reqwest::Client::builder()
-                // 超时兜底（QA 277）：连接 15 秒、单次读静默 300 秒。
-                // read_timeout 是「两次读之间」的上限、不是总时长——
-                // 长生成只要持续吐字就不会触发，只兜上游彻底挂死
-                // （旧版无任何超时，挂死即永等，只能靠外部丢 future）。
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .read_timeout(std::time::Duration::from_secs(300))
-                .build()
-                .unwrap_or_else(|_| {
-                    // 构建失败回退也不能静默丢掉超时（P04-1）：只设
-                    // 超时的 builder 失败近乎不可能，真失败多半是
-                    // TLS 栈初始化问题——原样重建一次，超时仍在；
-                    // 再失败才退默认客户端（此时 TLS 已坏、带不带
-                    // 超时都连不上，不构成额外风险）。
-                    reqwest::Client::builder()
-                        .connect_timeout(std::time::Duration::from_secs(15))
-                        .read_timeout(std::time::Duration::from_secs(300))
-                        .build()
-                        .unwrap_or_else(|_| reqwest::Client::new())
-                }),
-        }
+        Self::with_http(cfg, Self::build_http_client())
     }
 
     fn endpoint(&self) -> String {

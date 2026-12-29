@@ -27,6 +27,7 @@ const state = {
   streamEl: null,
   streamText: "",
   streamWaiting: false,
+  streamRaf: 0,
   categories: [],
   catEditId: null,
   pendingFiles: [],
@@ -77,6 +78,8 @@ function esc(s) {
 // 消息同屏互不串扰；暂存超过 500 段时整体清空（极老气泡的复制按钮
 // 会提示失效，可接受）。
 const MD_CODE_BLOCKS = new Map();
+// 流式渲染期间的代码块临时暂存（每次流式重渲清空重建），避免高频 token 撑爆 MD_CODE_BLOCKS 误清历史气泡。
+const MD_STREAM_CODE_BLOCKS = new Map();
 let MD_CODE_SEQ = 0;
 
 function mdInline(t) {
@@ -107,7 +110,10 @@ function mdInline(t) {
   return s;
 }
 
-function md(s) {
+function md(s, opts = null) {
+  const streaming = !!(opts && opts.streaming);
+  let streamCodeSeq = 0;
+  if (streaming) MD_STREAM_CODE_BLOCKS.clear();
   const lines = String(s ?? "").split("\n");
   let out = "", listOpen = false;
   const closeList = () => { if (listOpen) { out += "</ul>"; listOpen = false; } };
@@ -122,9 +128,15 @@ function md(s) {
       while (i < lines.length && !/^```\s*$/.test(lines[i])) { buf.push(lines[i]); i++; }
       i++; // 吃掉闭合围栏；流式未闭合时 i 已到尾，无妨
       const raw = buf.join("\n");
-      if (MD_CODE_BLOCKS.size > 500) MD_CODE_BLOCKS.clear();
-      const id = ++MD_CODE_SEQ;
-      MD_CODE_BLOCKS.set(id, raw);
+      let id;
+      if (streaming) {
+        id = "s-" + (++streamCodeSeq);
+        MD_STREAM_CODE_BLOCKS.set(id, raw);
+      } else {
+        if (MD_CODE_BLOCKS.size > 500) MD_CODE_BLOCKS.clear();
+        id = ++MD_CODE_SEQ;
+        MD_CODE_BLOCKS.set(id, raw);
+      }
       const lang = fence[1] || I18N.t("common.code");
       // #7 代码高亮（v2.6.2）：已闭合的代码块按围栏语言走查看器同一
       // 套 tokenizer 上色（浅/深同主题）；流式中未闭合的块先素色，
@@ -179,7 +191,8 @@ function md(s) {
 document.addEventListener("click", (e) => {
   const btn = e.target.closest ? e.target.closest("[data-mdcopy]") : null;
   if (!btn) return;
-  const raw = MD_CODE_BLOCKS.get(Number(btn.dataset.mdcopy));
+  const k = String(btn.dataset.mdcopy || "");
+  const raw = k.startsWith("s-") ? MD_STREAM_CODE_BLOCKS.get(k) : MD_CODE_BLOCKS.get(Number(k));
   if (raw === undefined) { showToast(I18N.t("ai.thisCodeSnippetHasExpiredPleaseGenerateItAgain")); return; }
   copyText(raw);
 });
@@ -1917,9 +1930,9 @@ async function loadChatMessages(opts = {}) {
   // 定位链路自己管加载（重铺分支渲染整段 2000 条），这里直接让行。
   if (state.locateInProgress) return;
   const convId = state.peerConvId;
-  await refreshFavIds();
-  await refreshRibbon();
-  const [msgs, convs] = await Promise.all([
+  const [, , msgs, convs] = await Promise.all([
+    refreshFavIds(),
+    refreshRibbon(),
     invoke("list_messages", { conversationId: convId, limit: CHAT_PAGE }),
     invoke("list_conversations").catch(() => []),
   ]);

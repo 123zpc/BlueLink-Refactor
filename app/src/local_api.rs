@@ -34,9 +34,9 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// 请求体读取总超时（P1-1）：同上。
 const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// 最大并发连接数（P1-1）：超限直接 503，不让慢速/失控客户端
-/// 把连接槽占满、饿死正常调用。
-const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+/// 最大并发连接数（P1-1）：放宽至 32 以覆盖多并发 AI 编程工具，
+/// 超限回标准 503 + Retry-After，防止失控并发把槽位占满饿死正常调用。
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
 
 /// 启动服务（返回任务句柄，上层持有以便按设置开关启停）。
 /// 必须走 Tauri 的异步运行时：setup 阶段主线程上没有 Tokio 上下文，
@@ -65,7 +65,7 @@ pub fn spawn(node: Arc<Node>) -> tauri::async_runtime::JoinHandle<()> {
 }
 
 /// 接受循环（P1-1：从 spawn() 抽出，供测试用临时端口与小信号量
-/// 驱动）。每个连接先抢一个许可，抢不到直接 503；许可由处理
+/// 驱动）。每个连接先抢一个许可，抢不到直接 503 + Retry-After；许可由处理
 /// 任务持有、连接结束释放。
 async fn serve(listener: TcpListener, node: Arc<Node>, semaphore: Arc<tokio::sync::Semaphore>) {
     while let Ok((sock, _)) = listener.accept().await {
@@ -73,13 +73,16 @@ async fn serve(listener: TcpListener, node: Arc<Node>, semaphore: Arc<tokio::syn
             Ok(p) => p,
             Err(_) => {
                 let mut sock = sock;
-                let _ = respond_error(
-                    &mut sock,
-                    503,
-                    "本地接口繁忙，请稍后重试",
-                    "service_unavailable",
-                )
-                .await;
+                let body = serde_json::json!({
+                    "error": {
+                        "message": "本地接口繁忙，请稍后重试",
+                        "type": "bluelink_error",
+                        "param": null,
+                        "code": "service_unavailable"
+                    }
+                })
+                .to_string();
+                let _ = respond_raw(&mut sock, 503, &body, Some("2")).await;
                 // 优雅关写端再丢弃：此分支未读请求，接收缓冲里留有
                 // 客户端已发的请求字节；直接 drop 会让 Windows 发
                 // RST，客户端可能收不到刚写的 503。先 shutdown
@@ -3088,12 +3091,13 @@ mod tests {
                 .unwrap();
             c2.flush().await.unwrap();
             let got = 读响应头(&mut c2, 2).await;
-            if String::from_utf8_lossy(&got).contains("503") {
+            let resp_text = String::from_utf8_lossy(&got).to_ascii_lowercase();
+            if resp_text.contains("503") && resp_text.contains("retry-after: 2") {
                 got_503 = true;
                 break;
             }
         }
-        assert!(got_503, "并发占满后应回 503");
+        assert!(got_503, "并发占满后应回 503 且携带 retry-after: 2");
         drop(c1);
         serve_task.abort();
     }

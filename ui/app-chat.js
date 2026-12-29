@@ -774,11 +774,17 @@ async function refreshRibbon() {
   if (!state.peerConvId) { layoutDateRail(); return; }
   await loadCategories();
   if (gen !== state.ribbonGen) return;
-  for (const c of state.categories) {
-    if (!c.count) continue;
-    let items = [];
-    try { items = await invoke("list_messages_by_category", { color: c.color }); } catch (_) { continue; }
-    if (gen !== state.ribbonGen) return;
+  const activeCats = state.categories.filter((c) => c.count);
+  const lists = await Promise.all(
+    activeCats.map((c) =>
+      invoke("list_messages_by_category", { color: c.color }).catch(() => [])
+    )
+  );
+  if (gen !== state.ribbonGen) return;
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < activeCats.length; i++) {
+    const c = activeCats[i];
+    const items = Array.isArray(lists[i]) ? lists[i] : [];
     const mine = items.filter((it) => it.message.conversation_id === state.peerConvId);
     if (!mine.length) continue;
     state.ribbonMsgs[c.color] = mine;
@@ -804,8 +810,9 @@ async function refreshRibbon() {
     tab.addEventListener("mouseenter", () => showRibbonList(c.color, tab));
     tab.addEventListener("mouseleave", () => scheduleHideRibbonList());
     tab.addEventListener("contextmenu", (e) => { e.preventDefault(); openRenamePop(c.color, tab); });
-    ribbon.appendChild(tab);
+    frag.appendChild(tab);
   }
+  ribbon.appendChild(frag);
   layoutDateRail(); // 彩签条高度变了，日期点列跟着重对位置（复测 #2）
 }
 
@@ -1247,14 +1254,25 @@ $("btn-ai-new-conv").addEventListener("click", async () => {
 
 async function loadAiMessages() {
   if (state.locateInProgress) return; // ㉔：定位链路自己管加载，不并发重铺
-  await refreshFavIds();
-  await refreshPinIds();
-  await refreshAiAttMap();
-  const msgs = await invoke("list_messages", { conversationId: state.aiConvId, limit: 200 });
+  const convId = state.aiConvId;
+  const [, , , msgs] = await Promise.all([
+    refreshFavIds(),
+    refreshPinIds(),
+    refreshAiAttMap(convId),
+    invoke("list_messages", { conversationId: convId, limit: 200 }),
+  ]);
+  // 快速切换会话或进入定位链路时，丢弃过期结果避免覆盖当前视图
+  if (state.locateInProgress || state.aiConvId !== convId) return;
   const container = $("ai-messages");
+  const frag = document.createDocumentFragment();
+  const nextRendered = new Set();
+  for (const m of msgs) appendMessage(frag, m, nextRendered, { ai: true, bulk: true });
   container.innerHTML = "";
   state.renderedAi.clear();
-  for (const m of msgs) appendMessage(container, m, state.renderedAi, { ai: true });
+  for (const id of nextRendered) state.renderedAi.add(id);
+  container.appendChild(frag);
+  if (state.follow.ai) container.scrollTop = container.scrollHeight;
+  syncAiBottomBtn();
   updateAiState();
   // QA 307：整表重渲染是异步完成的，switchView 的重贴底可能赶在
   // 渲染前；渲染落定后再补一轮（follow 关时内部跳过、不抢位置）。
@@ -1451,6 +1469,10 @@ function showAiWaiting(opts = {}) {
   state.streamWaiting = true;
 }
 function clearAiWaiting() {
+  if (state.streamRaf) {
+    cancelAnimationFrame(state.streamRaf);
+    state.streamRaf = 0;
+  }
   const r = $("ai-waiting-row");
   if (r) r.remove();
   delete state.aiWaitRows["ai-messages"];
@@ -1598,10 +1620,13 @@ $("btn-ai-file").addEventListener("click", async () => {
 });
 
 /** 刷新当前 AI 会话的附件清单（渲染文件片用）。 */
-async function refreshAiAttMap() {
+async function refreshAiAttMap(convId = state.aiConvId) {
   try {
-    state.aiAttMap = await invoke("ai_attachments_map", { conversationId: state.aiConvId });
-  } catch (_) { state.aiAttMap = {}; }
+    const map = await invoke("ai_attachments_map", { conversationId: convId });
+    if (state.aiConvId === convId) state.aiAttMap = map;
+  } catch (_) {
+    if (state.aiConvId === convId) state.aiAttMap = {};
+  }
 }
 
 /** 给一条 AI 用户消息的气泡挂附件文件片（名+大小，点击开查看器）。 */
@@ -2400,13 +2425,21 @@ function endSwitchSync() {
 async function loadSettings() {
   beginSwitchSync();
   try {
+    // 并行拉取互不依赖的设置项，缩短设置页切换等待时间；
+    // QA 296：notify 同样纳入 await 同步窗口内，防止单独晚闪。
+    const [idRes, cfg] = await Promise.all([
+      invoke("get_identity").catch(() => null),
+      invoke("get_ai_config"),
+      loadGatewaySettings(),
+      loadClipboardSync(),
+      loadNotifySetting(),
+    ]);
     // 身份信息每次进设置页都刷新：下载目录等字段可能已被改动，缓存会显示旧值
-    try { state.identity = await invoke("get_identity"); } catch (_) { /* 保留缓存兜底 */ }
+    if (idRes) state.identity = idRes;
     const id = state.identity;
     $("set-name").textContent = id.name;
     $("set-code").textContent = id.code_display;
     $("set-dl").textContent = id.download_dir;
-    const cfg = await invoke("get_ai_config");
     $("ai-base").value = cfg.base_url || "";
     $("ai-model").value = cfg.model || "";
     $("ai-key").placeholder = cfg.has_key ? I18N.t("settings.configuredLeaveBlankToKeep") : "sk-…";
@@ -2415,11 +2448,6 @@ async function loadSettings() {
     $("ai-max-tokens").value = cfg.max_tokens ?? "";
     $("ai-prompt").value = cfg.system_prompt || "";
     $("ai-stream").checked = cfg.stream !== false;
-    await loadGatewaySettings();
-    await loadClipboardSync();
-    // QA 296：notify 也纳入 await——它是最迟到的一批，漏在同步窗口外就会
-    // 单独再闪一下；其余批次本就都在窗口内
-    await loadNotifySetting();
     // 存储统计不在开页主链上等：先画缓存值/占位，统计回来再回填（v2.5.1 修
     // 设置页开页卡顿——后端统计已挪阻塞线程，前端也不再串行 await 它）
     loadStorageStats();

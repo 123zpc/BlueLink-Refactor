@@ -23,9 +23,9 @@ const code =
   src.slice(escStart, escEnd) + "\n" + src.slice(mdStart, mdEnd);
 // 最小桩：值与 ui/i18n/locales/zh.js 中文语言包一致
 const I18N_STUB = { t: (k) => ({ "common.copy": "复制", "common.code": "代码" })[k] ?? k };
-const { md, MD_CODE_BLOCKS } = new Function(
+const { md, MD_CODE_BLOCKS, MD_STREAM_CODE_BLOCKS } = new Function(
   "I18N",
-  `${code}; return { md, MD_CODE_BLOCKS };`
+  `${code}; return { md, MD_CODE_BLOCKS, MD_STREAM_CODE_BLOCKS };`
 )(I18N_STUB);
 
 let fail = 0;
@@ -56,6 +56,22 @@ check("代码块头部", html.includes("md-code-head") && html.includes("rust") 
 check("代码被转义显示", html.includes("&lt;hi&gt;") && !html.includes('println!("<hi>")'));
 const stored = [...MD_CODE_BLOCKS.values()];
 check("复制暂存为原始代码", stored.length === 1 && stored[0] === 'fn main() { println!("<hi>"); }', JSON.stringify(stored));
+
+// 流式渲染隔离：600 次重渲不得撑爆或清空已落定的 MD_CODE_BLOCKS
+const stableBefore = new Map(MD_CODE_BLOCKS);
+let lastStreamHtml = "";
+for (let i = 0; i < 600; i++) {
+  lastStreamHtml = md(sample, { streaming: true });
+}
+check(
+  "流式渲染不污染历史代码暂存",
+  MD_CODE_BLOCKS.size === stableBefore.size &&
+    [...stableBefore.entries()].every(([k, v]) => MD_CODE_BLOCKS.get(k) === v) &&
+    MD_STREAM_CODE_BLOCKS.size === 1 &&
+    lastStreamHtml.includes('data-mdcopy="s-1"') &&
+    MD_STREAM_CODE_BLOCKS.get("s-1") === 'fn main() { println!("<hi>"); }',
+  `hist=${MD_CODE_BLOCKS.size} stream=${MD_STREAM_CODE_BLOCKS.size}`
+);
 
 // 原始 HTML 注入：必须被转义成文本，不产生标签
 const xss = md("你好 <script>alert(1)</script> **粗**");

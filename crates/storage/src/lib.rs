@@ -23,10 +23,13 @@ CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, conversation_id TEXT, s
     file_id TEXT, reply_to TEXT, status TEXT, created_at INTEGER);
 CREATE INDEX IF NOT EXISTS idx_msg_conv ON messages(conversation_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_msg_conv_seq ON messages(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_msg_file_id ON messages(file_id);
+CREATE INDEX IF NOT EXISTS idx_msg_created_at ON messages(created_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(body, content='messages', content_rowid='rowid', tokenize='trigram');
 CREATE TABLE IF NOT EXISTS tags(id INTEGER PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE, color INTEGER, created_at INTEGER);
 CREATE TABLE IF NOT EXISTS message_tags(message_id TEXT, tag_id INTEGER, PRIMARY KEY(message_id, tag_id));
 CREATE TABLE IF NOT EXISTS message_marks(message_id TEXT, kind TEXT, created_at INTEGER, PRIMARY KEY(message_id, kind));
+CREATE INDEX IF NOT EXISTS idx_msg_marks_kind ON message_marks(kind);
 CREATE TABLE IF NOT EXISTS files(id TEXT PRIMARY KEY, name TEXT, size INTEGER, sha256 TEXT, path TEXT, mime TEXT);
 CREATE TABLE IF NOT EXISTS transfers(id TEXT PRIMARY KEY, file_id TEXT, direction TEXT, peer_id TEXT, total INTEGER,
     ranges TEXT, state TEXT, updated_at INTEGER);
@@ -34,6 +37,7 @@ CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS reading_positions(conversation_id TEXT PRIMARY KEY, message_id TEXT, updated_at INTEGER);
 CREATE TABLE IF NOT EXISTS categories(color INTEGER PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS message_category(message_id TEXT PRIMARY KEY, color INTEGER NOT NULL, note TEXT);
+CREATE INDEX IF NOT EXISTS idx_msg_cat_color ON message_category(color);
 CREATE TABLE IF NOT EXISTS ai_attachments(message_id TEXT, name TEXT, size INTEGER, path TEXT);
 CREATE INDEX IF NOT EXISTS idx_ai_att_msg ON ai_attachments(message_id);
 INSERT OR IGNORE INTO categories(color,name) VALUES (0,'灰色'),(1,'红色'),(2,'橙色'),(3,'黄色'),(4,'绿色'),(5,'青色'),(6,'蓝色'),(7,'紫色'),(8,'粉色');
@@ -85,6 +89,18 @@ impl Storage {
     /// 打开（或创建）数据库并执行建表。path 为 ":memory:" 时用内存库（测试用）。
     pub fn open(path: &str) -> Result<Self, StorageError> {
         let conn = Connection::open(path)?;
+        // 统一调优：等待锁 5 秒、临时表放内存、约 16MB 页缓存；磁盘库启用 WAL 减少写入 fsync。
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        )?;
+        if path != ":memory:" {
+            let _ = conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;",
+            );
+        }
         conn.execute_batch(SCHEMA)?;
         let s = Self {
             conn: Mutex::new(conn),
@@ -1771,5 +1787,57 @@ mod tests {
         assert!(s.search_messages("测试正文").unwrap().is_empty());
         drop(s);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_wal_pragmas_and_secondary_indexes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bluelink_wal_idx_{}_{}.db",
+            std::process::id(),
+            now_ms()
+        ));
+        let path = tmp.to_string_lossy().to_string();
+        let s = Storage::open(&path).unwrap();
+        {
+            let conn = s.lock();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            let busy: i64 = conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(busy, 5000);
+            for idx in [
+                "idx_msg_file_id",
+                "idx_msg_created_at",
+                "idx_msg_cat_color",
+                "idx_msg_marks_kind",
+            ] {
+                let exists: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        params![idx],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(exists, 1, "缺少二级索引 {idx}");
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+        // 内存库同样能正常打开并建齐索引
+        let mem = Storage::open(":memory:").unwrap();
+        let conn = mem.lock();
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_msg_file_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(exists, 1);
     }
 }

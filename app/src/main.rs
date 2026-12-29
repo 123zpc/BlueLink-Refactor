@@ -1202,15 +1202,18 @@ fn group_files(
 /// 「保存全部图片」：组内图片按序复制到目标目录（1、2、3…保留扩展名）。
 /// 返回（成功数， 总数），前端据此提示。
 #[tauri::command]
-fn save_group_images(
+async fn save_group_images(
     state: State<'_, AppState>,
     message_id: String,
     dir: String,
 ) -> Result<(usize, usize), String> {
-    state
-        .node
-        .save_group_images(&message_id, std::path::Path::new(&dir))
-        .map_err(|e| e.to_string())
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        node.save_group_images(&message_id, std::path::Path::new(&dir))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 把一段文本（代码/长文）落成本地文档后按文件发送：前端负责识别类型与命名，
@@ -1258,75 +1261,92 @@ fn list_conversations(state: State<'_, AppState>) -> Result<Vec<Conversation>, S
 }
 
 #[tauri::command]
-fn list_messages(
+async fn list_messages(
     state: State<'_, AppState>,
     conversation_id: String,
     before: Option<i64>,
     limit: Option<i64>,
 ) -> Result<Vec<Message>, String> {
-    state
-        .node
-        .storage
-        .list_messages(&conversation_id, before, limit.unwrap_or(200))
-        .map_err(|e| e.to_string())
+    let node = state.node.clone();
+    let lim = limit.unwrap_or(200);
+    tokio::task::spawn_blocking(move || {
+        node.storage
+            .list_messages(&conversation_id, before, lim)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 向下翻页（QA 333）：取某条之后的消息，时间正序返回
 #[tauri::command]
-fn list_messages_after(
+async fn list_messages_after(
     state: State<'_, AppState>,
     conversation_id: String,
     after: i64,
     limit: Option<i64>,
 ) -> Result<Vec<Message>, String> {
-    state
-        .node
-        .storage
-        .list_messages_after(&conversation_id, after, limit.unwrap_or(200))
-        .map_err(|e| e.to_string())
+    let node = state.node.clone();
+    let lim = limit.unwrap_or(200);
+    tokio::task::spawn_blocking(move || {
+        node.storage
+            .list_messages_after(&conversation_id, after, lim)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 围绕目标消息的定位窗口（v1.4.1）：突破 2000 条冷定位上限，仅返回窗口内行
 #[tauri::command]
-fn list_messages_around(
+async fn list_messages_around(
     state: State<'_, AppState>,
     conversation_id: String,
     message_id: String,
     before: Option<i64>,
     after: Option<i64>,
 ) -> Result<Option<bluelink_domain::MessageWindow>, String> {
-    state
-        .node
-        .storage
-        .list_messages_around(
-            &conversation_id,
-            &message_id,
-            before.unwrap_or(60),
-            after.unwrap_or(60),
-        )
-        .map_err(|e| e.to_string())
+    let node = state.node.clone();
+    let b = before.unwrap_or(60);
+    let a = after.unwrap_or(60);
+    tokio::task::spawn_blocking(move || {
+        node.storage
+            .list_messages_around(&conversation_id, &message_id, b, a)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 会话自然日锚点列表（v1.4.1）：轻量构建全历史日期点列
 #[tauri::command]
-fn list_conversation_day_anchors(
+async fn list_conversation_day_anchors(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<Vec<bluelink_domain::DayAnchor>, String> {
-    state
-        .node
-        .storage
-        .list_conversation_day_anchors(&conversation_id)
-        .map_err(|e| e.to_string())
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        node.storage
+            .list_conversation_day_anchors(&conversation_id)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn search_messages(state: State<'_, AppState>, query: String) -> Result<Vec<Message>, String> {
-    state
-        .node
-        .storage
-        .search_messages(&query)
-        .map_err(|e| e.to_string())
+async fn search_messages(
+    state: State<'_, AppState>,
+    query: String,
+) -> Result<Vec<Message>, String> {
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        node.storage
+            .search_messages(&query)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1370,11 +1390,14 @@ fn set_tag_color(state: State<'_, AppState>, tag: String, color: i64) -> Result<
 }
 
 #[tauri::command]
-fn list_messages_by_tag(state: State<'_, AppState>, tag: String) -> Result<Vec<Message>, String> {
-    state
-        .node
-        .storage
-        .list_messages_by_tag(&tag)
+async fn list_messages_by_tag(
+    state: State<'_, AppState>,
+    tag: String,
+) -> Result<Vec<Message>, String> {
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || node.storage.list_messages_by_tag(&tag))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -1400,11 +1423,12 @@ fn toggle_mark(
 }
 
 #[tauri::command]
-fn list_marked(state: State<'_, AppState>, kind: String) -> Result<Vec<Message>, String> {
-    state
-        .node
-        .storage
-        .list_marked(parse_mark(&kind)?)
+async fn list_marked(state: State<'_, AppState>, kind: String) -> Result<Vec<Message>, String> {
+    let mark = parse_mark(&kind)?;
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || node.storage.list_marked(mark))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -1423,8 +1447,12 @@ fn save_draft(
 
 /// 把文本写入指定路径（聊天记录导出用，路径由保存对话框选定）。
 #[tauri::command]
-fn save_text_file(path: String, content: String) -> Result<(), String> {
-    std::fs::write(&path, content).map_err(|e| format!("写入失败：{e}"))
+async fn save_text_file(path: String, content: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&path, content).map_err(|e| format!("写入失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// AI 文本附件入参（v1.0.1）：前端已解码为文本全文（类型/大小在入队
@@ -1512,21 +1540,25 @@ async fn disarm_cancel_slot(
 /// AI 文本附件清单（v1.0.1）：整个会话一调用，前端按 message_id 分组
 /// 给用户消息气泡挂文件片（名+大小，点击打开落盘副本）。
 #[tauri::command]
-fn ai_attachments_map(
+async fn ai_attachments_map(
     state: State<'_, AppState>,
     conversation_id: String,
 ) -> Result<std::collections::HashMap<String, Vec<bluelink_domain::AiAttachment>>, String> {
-    let rows = state
-        .node
-        .storage
-        .ai_attachments_for_conversation(&conversation_id)
-        .map_err(|e| e.to_string())?;
-    let mut map: std::collections::HashMap<String, Vec<bluelink_domain::AiAttachment>> =
-        std::collections::HashMap::new();
-    for r in rows {
-        map.entry(r.message_id.clone()).or_default().push(r);
-    }
-    Ok(map)
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        let rows = node
+            .storage
+            .ai_attachments_for_conversation(&conversation_id)
+            .map_err(|e| e.to_string())?;
+        let mut map: std::collections::HashMap<String, Vec<bluelink_domain::AiAttachment>> =
+            std::collections::HashMap::new();
+        for r in rows {
+            map.entry(r.message_id.clone()).or_default().push(r);
+        }
+        Ok(map)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// ㉕ 新建 AI 会话（AI 页「新建会话」）。
@@ -1568,15 +1600,19 @@ fn delete_ai_conversation(
 /// v2.6.6 #10②：清空一条 AI 会话的聊天记录（默认会话唯一放行的编辑操作）。
 /// v1.0.2 ④：delete_files=true 时连同本会话关联的托管边界内实体文件一并删除。
 #[tauri::command]
-fn clear_ai_conversation_messages(
+async fn clear_ai_conversation_messages(
     state: State<'_, AppState>,
     conversation_id: String,
     delete_files: Option<bool>,
 ) -> Result<ClearHistoryResult, String> {
-    let (messages, files_deleted) = state
-        .node
-        .clear_ai_conversation_messages(&conversation_id, delete_files.unwrap_or(false))
-        .map_err(|e| e.to_string())?;
+    let node = state.node.clone();
+    let del = delete_files.unwrap_or(false);
+    let (messages, files_deleted) = tokio::task::spawn_blocking(move || {
+        node.clear_ai_conversation_messages(&conversation_id, del)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(ClearHistoryResult {
         messages,
         files_deleted,
@@ -1809,7 +1845,9 @@ async fn test_ai_connection(
         cfg.api_key = api_key.trim().to_string();
     }
     cfg.model = model.trim().to_string();
-    let client = AiClient::new(cfg);
+    // 测试连接前刷新系统代理快照，避免切换代理/VPN 后沿用旧客户端
+    state.node.refresh_ai_http_client();
+    let client = AiClient::with_http(cfg, state.node.ai_http_client());
     let t0 = std::time::Instant::now();
     let reply = client
         .chat_once(&[ChatMessage {
@@ -1941,14 +1979,14 @@ fn get_message_category(
 }
 
 #[tauri::command]
-fn list_messages_by_category(
+async fn list_messages_by_category(
     state: State<'_, AppState>,
     color: i64,
 ) -> Result<Vec<CategorizedMessage>, String> {
-    state
-        .node
-        .storage
-        .list_messages_by_category(color)
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || node.storage.list_messages_by_category(color))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -2104,7 +2142,7 @@ struct ClearHistoryResult {
 }
 
 #[tauri::command]
-fn clear_chat_history(
+async fn clear_chat_history(
     state: State<'_, AppState>,
     range: Option<String>,
     delete_files: Option<bool>,
@@ -2112,18 +2150,17 @@ fn clear_chat_history(
     // #14：带范围参数走按范围清理（24h/7d/30d/all），缺省 = 全部（旧调用兼容）
     // v1.0.2 ④：delete_files=true 时连同范围内消息关联的托管边界内
     // 实体文件一并删除（后端执行，前端只传开关）。
-    let (messages, files_deleted) = match range {
-        Some(r) => state
-            .node
-            .clear_chat_history_range(&r, delete_files.unwrap_or(false))
-            .map_err(|e| e.to_string())?,
-        None => state
-            .node
-            // 缺省（旧调用）也走范围口径的「全部」，如实返回删除条数
-            // （第三方评审采纳：旧实现硬编码返回 0，界面会误报）
-            .clear_chat_history_range("all", delete_files.unwrap_or(false))
-            .map_err(|e| e.to_string())?,
-    };
+    let node = state.node.clone();
+    let del = delete_files.unwrap_or(false);
+    let (messages, files_deleted) = tokio::task::spawn_blocking(move || {
+        // 缺省（旧调用）也走范围口径的「全部」，如实返回删除条数
+        // （第三方评审采纳：旧实现硬编码返回 0，界面会误报）
+        let r = range.as_deref().unwrap_or("all");
+        node.clear_chat_history_range(r, del)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     Ok(ClearHistoryResult {
         messages,
         files_deleted,
@@ -2203,7 +2240,10 @@ fn rename_message_file(
 /// 代码/脚本，前端据此开查看器）；"ok" 表示后端已处理（系统打开
 /// 或文件夹定位，可执行类只定位、永不打开）。
 #[tauri::command]
-fn open_file(path: String) -> Result<String, String> {
+fn open_file(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    if !state.node.is_file_path_allowed(std::path::Path::new(&path)) {
+        return Err("拒绝访问：该文件不在允许访问的范围内".into());
+    }
     match bluelink_services::open_file(std::path::Path::new(&path)).map_err(|e| e.to_string())? {
         bluelink_services::OpenOutcome::Viewer => Ok("viewer".to_string()),
         bluelink_services::OpenOutcome::Done => Ok("ok".to_string()),
@@ -2448,21 +2488,35 @@ struct TextFileView {
 /// 编码识别与解码由前端 TextDecoder 做（UTF-8 严格校验，失败回退
 /// GBK）——WebView 自带解码器，后端零新增依赖、零体积增量。
 #[tauri::command]
-fn read_text_file(path: String) -> Result<TextFileView, String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let meta = std::fs::metadata(&path).map_err(|e| format!("文件不存在或不可读（{e}）"))?;
-    if !meta.is_file() {
-        return Err("不是文件".into());
-    }
-    if meta.len() > TEXT_VIEWER_MAX {
-        return Err(format!("TOO_LARGE:{}", meta.len()));
-    }
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取失败（{e}）"))?;
-    Ok(TextFileView {
-        size: bytes.len() as u64,
-        degraded: meta.len() > TEXT_VIEWER_DEGRADE,
-        base64: STANDARD.encode(&bytes),
+async fn read_text_file(
+    window: tauri::Window,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<TextFileView, String> {
+    // 独立查看器等非主窗强制走白名单；主窗保留对任意本地文本的读取（供 AI 框选/拖/粘文本附件）。
+    let is_main = window.label() == "main";
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        if !is_main && !node.is_file_path_allowed(std::path::Path::new(&path)) {
+            return Err("拒绝访问：该文件不在允许访问的范围内".into());
+        }
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        let meta = std::fs::metadata(&path).map_err(|e| format!("文件不存在或不可读（{e}）"))?;
+        if !meta.is_file() {
+            return Err("不是文件".into());
+        }
+        if meta.len() > TEXT_VIEWER_MAX {
+            return Err(format!("TOO_LARGE:{}", meta.len()));
+        }
+        let bytes = std::fs::read(&path).map_err(|e| format!("读取失败（{e}）"))?;
+        Ok(TextFileView {
+            size: bytes.len() as u64,
+            degraded: meta.len() > TEXT_VIEWER_DEGRADE,
+            base64: STANDARD.encode(&bytes),
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 把一个本地文件登记进 asset 协议可见范围（v2.6.0 查看器用）：
@@ -2486,7 +2540,10 @@ fn allow_asset_file(
 }
 
 #[tauri::command]
-fn reveal_file(path: String) -> Result<(), String> {
+fn reveal_file(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    if !state.node.is_file_path_allowed(std::path::Path::new(&path)) {
+        return Err("拒绝访问：该文件不在允许访问的范围内".into());
+    }
     bluelink_services::reveal_file(std::path::Path::new(&path)).map_err(|e| e.to_string())
 }
 
@@ -2495,8 +2552,16 @@ fn reveal_file(path: String) -> Result<(), String> {
 /// 用户 2026-11-20 要求，路径回退在 Windows 作废）；其他平台返回
 /// UNSUPPORTED 错误，前端维持原有回退（见 win_clipboard 模块说明）。
 #[tauri::command]
-fn copy_file_to_clipboard(path: String) -> Result<(), String> {
-    win_clipboard::set_file_list(&[path.as_str()])
+async fn copy_file_to_clipboard(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        if !node.is_file_path_allowed(std::path::Path::new(&path)) {
+            return Err("拒绝访问：该文件不在允许访问的范围内".into());
+        }
+        win_clipboard::set_file_list(&[path.as_str()])
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 读系统剪贴板里的文件列表（输入框粘贴文件时取真实路径）：在文件
@@ -2506,20 +2571,24 @@ fn copy_file_to_clipboard(path: String) -> Result<(), String> {
 /// 剪贴板被占用/所有者无响应时降级为「没有文件」+ essential 日志，
 /// 前端转走文字粘贴，绝不让粘贴被锁死的剪贴板无限期拖住。
 #[tauri::command]
-fn clipboard_file_list() -> Result<Vec<String>, String> {
-    match bluelink_services::call_with_deadline(
-        bluelink_services::CLIPBOARD_READ_BUDGET,
-        win_clipboard::get_file_list,
-    ) {
-        Some(r) => r,
-        None => {
-            bluelink_services::log_line(
-                "clipboard",
-                "粘贴读取剪贴板文件列表降级：500ms 内无响应，按没有文件处理（文字粘贴不受影响）",
-            );
-            Ok(Vec::new())
+async fn clipboard_file_list() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(|| {
+        match bluelink_services::call_with_deadline(
+            bluelink_services::CLIPBOARD_READ_BUDGET,
+            win_clipboard::get_file_list,
+        ) {
+            Some(r) => r,
+            None => {
+                bluelink_services::log_line(
+                    "clipboard",
+                    "粘贴读取剪贴板文件列表降级：500ms 内无响应，按没有文件处理（文字粘贴不受影响）",
+                );
+                Ok(Vec::new())
+            }
         }
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 剪贴板里是否有图片（只查存在性，不落盘、不返回数据）：AI 框粘贴
@@ -2529,8 +2598,12 @@ fn clipboard_file_list() -> Result<Vec<String>, String> {
 /// 不影响正常粘贴路径。存在性由 services 的轻量检查完成（不走 PNG
 /// 编码，第三方评审）。
 #[tauri::command]
-fn clipboard_has_image() -> Result<bool, String> {
-    bluelink_services::clipboard_has_image().map_err(|e| e.to_string())
+async fn clipboard_has_image() -> Result<bool, String> {
+    tokio::task::spawn_blocking(|| {
+        bluelink_services::clipboard_has_image().map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 待发附件的一条入队信息（路径 + 大小）。
@@ -2545,22 +2618,27 @@ struct StagedFile {
 /// 前端在文件路线、DataTransfer 图片都落空后才调它，两条路线都
 /// 确实没有时才给用户提示（见 ui 粘贴分流注释）。
 #[tauri::command]
-fn clipboard_take_image(state: State<'_, AppState>) -> Result<Option<StagedFile>, String> {
-    let Some(png) = bluelink_services::clipboard_image_png().map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
-    if png.is_empty() || png.len() > 32 * 1024 * 1024 {
-        return Err("图片数据无效或过大".into());
-    }
-    let dir = state.data_dir.join("pasted");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("粘贴的图片-{}.png", bluelink_domain::now_ms());
-    let path = dir.join(name);
-    std::fs::write(&path, &png).map_err(|e| e.to_string())?;
-    Ok(Some(StagedFile {
-        path: path.to_string_lossy().to_string(),
-        size: png.len() as u64,
-    }))
+async fn clipboard_take_image(state: State<'_, AppState>) -> Result<Option<StagedFile>, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(png) = bluelink_services::clipboard_image_png().map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        if png.is_empty() || png.len() > 32 * 1024 * 1024 {
+            return Err("图片数据无效或过大".into());
+        }
+        let dir = data_dir.join("pasted");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let name = format!("粘贴的图片-{}.png", bluelink_domain::now_ms());
+        let path = dir.join(name);
+        std::fs::write(&path, &png).map_err(|e| e.to_string())?;
+        Ok(Some(StagedFile {
+            path: path.to_string_lossy().to_string(),
+            size: png.len() as u64,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 待发附件的入队校验信息：文件须存在且是普通文件，返回文件名与大小。
@@ -2589,10 +2667,18 @@ fn file_attach_info(path: String) -> Result<AttachInfo, String> {
 
 /// 复制文件到目标路径（文件菜单「另存为」，目标由保存对话框选定）。
 #[tauri::command]
-fn copy_file_as(src: String, dst: String) -> Result<(), String> {
-    std::fs::copy(&src, &dst)
-        .map(|_| ())
-        .map_err(|e| format!("复制失败：{e}"))
+async fn copy_file_as(state: State<'_, AppState>, src: String, dst: String) -> Result<(), String> {
+    let node = state.node.clone();
+    tokio::task::spawn_blocking(move || {
+        if !node.is_file_path_allowed(std::path::Path::new(&src)) {
+            return Err("拒绝访问：该文件不在允许访问的范围内".into());
+        }
+        std::fs::copy(&src, &dst)
+            .map(|_| ())
+            .map_err(|e| format!("复制失败：{e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 把超大段文字落盘暂存为文档文件，返回路径（v2.6.5，#2）：粘贴/发送
@@ -2600,70 +2686,80 @@ fn copy_file_as(src: String, dst: String) -> Result<(), String> {
 /// 插入前采样判量级，超限直接调这里转成文件入待发队列。文件名由前端
 /// 按采样分类给（代码后缀或 长文.txt），这里只做基本清洗。
 #[tauri::command]
-fn stage_text_document(
+async fn stage_text_document(
     state: State<'_, AppState>,
     name: String,
     content: String,
 ) -> Result<String, String> {
-    let name: String = name
-        .chars()
-        .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
-        .collect();
-    // 清洗后为空、或只剩 "." / ".." 这类相对路径名时回落默认名
-    // （第三方评审采纳：dir.join(".") 会把暂存目录本身当写入目标）
-    let trimmed = name.trim();
-    let name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "长文.txt".to_string()
-    } else {
-        name
-    };
-    if content.len() > 64 * 1024 * 1024 {
-        return Err("内容过大，无法转为文件".into());
-    }
-    let dir = state.data_dir.join("pasted");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    // 文件名就用分类名（收方看到的也是这个名）；同名冲突时加序号后缀
-    let mut path = dir.join(&name);
-    if path.exists() {
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
-            _ => (name.clone(), String::new()),
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let name: String = name
+            .chars()
+            .filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+            .collect();
+        // 清洗后为空、或只剩 "." / ".." 这类相对路径名时回落默认名
+        // （第三方评审采纳：dir.join(".") 会把暂存目录本身当写入目标）
+        let trimmed = name.trim();
+        let name = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            "长文.txt".to_string()
+        } else {
+            name
         };
-        for n in 2..1000 {
-            let candidate = dir.join(format!("{stem} ({n}){ext}"));
-            if !candidate.exists() {
-                path = candidate;
-                break;
+        if content.len() > 64 * 1024 * 1024 {
+            return Err("内容过大，无法转为文件".into());
+        }
+        let dir = data_dir.join("pasted");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // 文件名就用分类名（收方看到的也是这个名）；同名冲突时加序号后缀
+        let mut path = dir.join(&name);
+        if path.exists() {
+            let (stem, ext) = match name.rsplit_once('.') {
+                Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+                _ => (name.clone(), String::new()),
+            };
+            for n in 2..1000 {
+                let candidate = dir.join(format!("{stem} ({n}){ext}"));
+                if !candidate.exists() {
+                    path = candidate;
+                    break;
+                }
             }
         }
-    }
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+        std::fs::write(&path, content).map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 把粘贴的图片落盘暂存，返回路径（前端在点发送时按文件发送；剪贴板图片只在无文字时走这里）。
 #[tauri::command]
-fn stage_pasted_image(
+async fn stage_pasted_image(
     state: State<'_, AppState>,
     data_base64: String,
     ext: String,
 ) -> Result<String, String> {
-    let ext = match ext.to_lowercase().as_str() {
-        "jpg" | "jpeg" => "jpg",
-        "gif" => "gif",
-        "webp" => "webp",
-        _ => "png",
-    };
-    let bytes = base64_decode(&data_base64).ok_or("图片数据无效")?;
-    if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
-        return Err("图片数据无效或过大".into());
-    }
-    let dir = state.data_dir.join("pasted");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let name = format!("粘贴的图片-{}.{}", bluelink_domain::now_ms(), ext);
-    let path = dir.join(name);
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    Ok(path.to_string_lossy().to_string())
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let ext = match ext.to_lowercase().as_str() {
+            "jpg" | "jpeg" => "jpg",
+            "gif" => "gif",
+            "webp" => "webp",
+            _ => "png",
+        };
+        let bytes = base64_decode(&data_base64).ok_or("图片数据无效")?;
+        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+            return Err("图片数据无效或过大".into());
+        }
+        let dir = data_dir.join("pasted");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let name = format!("粘贴的图片-{}.{}", bluelink_domain::now_ms(), ext);
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(path.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 极简 Base64 解码（标准字母表，容忍空白与缺省填充）。
@@ -3203,14 +3299,18 @@ fn do_verify_update_package(
 /// 中继收到的更新包验签（前端在呈现「下载完成」前调用）：验不过
 /// 直接报错，绝不进入安装。
 #[tauri::command]
-fn verify_update_package(
+async fn verify_update_package(
     app: AppHandle,
     path: String,
     signature: String,
     expected_version: String,
 ) -> Result<(), String> {
     let pubkey = updater_pubkey(&app)?;
-    do_verify_update_package(&pubkey, &path, &signature, &expected_version)
+    tokio::task::spawn_blocking(move || {
+        do_verify_update_package(&pubkey, &path, &signature, &expected_version)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// 待装包路径守门：规范化后必须位于更新暂存目录内（防前端传来的
@@ -3569,21 +3669,6 @@ fn parse_direct_update(
     Ok((version, url, signature))
 }
 
-/// 直连自取包的 HTTP 客户端（与 services 中继取包同口径：原生根
-/// 证书、600 秒总超时、认 HTTPS_PROXY 环境变量）。
-fn direct_update_http_client() -> reqwest::Client {
-    let mut builder = reqwest::Client::builder()
-        .tls_built_in_native_certs(true)
-        .timeout(std::time::Duration::from_secs(600))
-        .connect_timeout(std::time::Duration::from_secs(30));
-    if let Ok(p) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
-        if let Ok(proxy) = reqwest::Proxy::all(&p) {
-            builder = builder.proxy(proxy);
-        }
-    }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
-}
-
 /// 直连自取更新包的受理结果：本地路径 + 本次取包所据的版本与签名
 /// （同一次 latest.json 快照，前端据此核对所示版本、并以这份签名
 /// 验包，与中继取包同一纪律）。
@@ -3606,7 +3691,7 @@ async fn direct_update_fetch(
     state: State<'_, AppState>,
 ) -> Result<DirectUpdateOutcome, String> {
     const MAX_PKG_BYTES: u64 = 200 * 1024 * 1024;
-    let client = direct_update_http_client();
+    let client = bluelink_services::Node::update_http_client();
     let resp = client
         .get(updater_endpoint(&app))
         .send()
