@@ -494,9 +494,11 @@ section { display: flex; flex-direction: column; height: 100%; }
 /* 按钮高度档位（QA 290）：.btn 大档 36 / .small-btn 常档 32，高度只由
    组件类定档（与 input.text-input 同节同档、同排必须等高）；此前靠
    padding+行高凑出 38.9/31.4 等小数高且跨界面漂移。 */
+/* 定高按钮放进 Flex 行内紧邻长文案时绝不允许被压缩换行导致文字裁切 */
 .btn { border: 1px solid var(--border); background: var(--panel); color: var(--text); border-radius: 8px;
   height: 36px; padding: 8px 16px; font-size: 13.5px; font-weight: 500; cursor: pointer;
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  white-space: nowrap; flex-shrink: 0;
   transition: background-color 0.12s, border-color 0.12s; }
 .btn:hover { border-color: var(--border-strong); background: var(--panel-2); }
 .btn:active { transform: translateY(0.5px); }
@@ -786,6 +788,14 @@ section { display: flex; flex-direction: column; height: 100%; }
    浮层现为 #rename-pop/#cat-pop），全仓无引用，属死规则。 */
 .tag-pop-head { font-size: 12.5px; color: var(--text-2); }
 .row-gap { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+/* 设置页按钮旁的状态/报错文案（如测试连接返回的长 JSON）：占剩余宽度并允许任意处断行，
+   既不挤扁左侧定高按钮，也不撑出横向滚动条；超长上游错误封顶 120px 内部滚动。 */
+#ai-test-result, #local-api-result, #store-result {
+  flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.45;
+  max-height: 120px; overflow-y: auto;
+}
+.setting-row > .row-gap { min-width: 0; }
+#update-status { min-width: 0; overflow-wrap: anywhere; text-align: right; }
 
 /* 设置 */
 /* 滚动容器必须整宽（滚动条贴窗口右缘），居中只作用于内层内容；否则滚动条会浮在窗口中间 */
@@ -876,23 +886,27 @@ section { display: flex; flex-direction: column; height: 100%; }
 #viewer-scroll::-webkit-scrollbar, #search-results::-webkit-scrollbar,
 #ribbon-list::-webkit-scrollbar, #pin-list::-webkit-scrollbar, #ai-pin-list::-webkit-scrollbar,
 #update-notes::-webkit-scrollbar, .page-list::-webkit-scrollbar,
-.field textarea::-webkit-scrollbar, #connect-view::-webkit-scrollbar { width: 8px; }
+.field textarea::-webkit-scrollbar, #connect-view::-webkit-scrollbar,
+#ai-test-result::-webkit-scrollbar, #local-api-result::-webkit-scrollbar, #store-result::-webkit-scrollbar { width: 8px; }
 #viewer-scroll::-webkit-scrollbar-thumb, #search-results::-webkit-scrollbar-thumb,
 #ribbon-list::-webkit-scrollbar-thumb, #pin-list::-webkit-scrollbar-thumb, #ai-pin-list::-webkit-scrollbar-thumb,
 #update-notes::-webkit-scrollbar-thumb, .page-list::-webkit-scrollbar-thumb,
-.field textarea::-webkit-scrollbar-thumb, #connect-view::-webkit-scrollbar-thumb {
+.field textarea::-webkit-scrollbar-thumb, #connect-view::-webkit-scrollbar-thumb,
+#ai-test-result::-webkit-scrollbar-thumb, #local-api-result::-webkit-scrollbar-thumb, #store-result::-webkit-scrollbar-thumb {
   background: var(--border-strong); border-radius: 4px; }
 #viewer-scroll::-webkit-scrollbar-track, #search-results::-webkit-scrollbar-track,
 #ribbon-list::-webkit-scrollbar-track, #pin-list::-webkit-scrollbar-track, #ai-pin-list::-webkit-scrollbar-track,
 #update-notes::-webkit-scrollbar-track, .page-list::-webkit-scrollbar-track,
-.field textarea::-webkit-scrollbar-track, #connect-view::-webkit-scrollbar-track { background: transparent; }
+.field textarea::-webkit-scrollbar-track, #connect-view::-webkit-scrollbar-track,
+#ai-test-result::-webkit-scrollbar-track, #local-api-result::-webkit-scrollbar-track, #store-result::-webkit-scrollbar-track { background: transparent; }
 .bubble pre::-webkit-scrollbar, .md-code pre::-webkit-scrollbar { height: 6px; }
 .bubble pre::-webkit-scrollbar-thumb, .md-code pre::-webkit-scrollbar-thumb {
   background: var(--border-strong); border-radius: 3px; }
 /* Firefox 口径一致性（本应用 WebView 以 webkit 引擎为主，此为补全） */
 #messages, #ai-messages, #conv-list, #tag-list, #fav-list, #drawer-list, #palette-list,
 .settings-body, #viewer-scroll, #search-results, #ribbon-list, #pin-list, #ai-pin-list,
-#update-notes, .page-list, .field textarea, #bt-device-list, .connect-side, #date-rail {
+#update-notes, .page-list, .field textarea, #bt-device-list, .connect-side, #date-rail,
+#ai-test-result, #local-api-result, #store-result {
   scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
 /* QA 341：#messages 滚动条平时隐藏、悬浮才显示（只改 #messages，
    #ai-messages 不动——用户只点了右侧消息列表）。透明 thumb + 透明
@@ -1179,7 +1193,7 @@ section { display: flex; flex-direction: column; height: 100%; }
 .page-list > * { width: 100%; max-width: 920px; margin-left: auto; margin-right: auto; flex: none; }
 
 /* 设置页路径文本截断 */
-.path-text { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.path-text { min-width: 0; max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* 按钮/标题不换行护栏（全尺寸生效，防个别窄处把「停止」挤成竖排两行） */
 #btn-scan, .card-btns .btn, .device-panel-head b, #device-count { white-space: nowrap; }
