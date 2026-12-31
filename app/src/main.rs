@@ -5300,11 +5300,9 @@ fn main() {
                 }
                 tauri::RunEvent::ExitRequested {
                     code: None, api, ..
-                } => {
-                    if !APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
-                        api.prevent_exit();
-                        graceful_quit(app);
-                    }
+                } if !APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst) => {
+                    api.prevent_exit();
+                    graceful_quit(app);
                 }
                 _ => {}
             }
