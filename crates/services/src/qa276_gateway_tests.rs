@@ -222,6 +222,37 @@ async fn 转发合帧保序且跳过空片() {
             .await
             .is_none()
     );
+
+    // 拥塞态硬上限：3000 + 2000 字节不合并越界，拆为 3000 与 2000 两帧发出；
+    // 单片自身 5000 字节（首片即超限）则原样完整放出且不卡死。
+    let (tx3, mut rx3) = tokio::sync::mpsc::unbounded_channel::<HostFwd>();
+    tx3.send(HostFwd::Text("a".repeat(3000))).unwrap();
+    tx3.send(HostFwd::Text("b".repeat(2000))).unwrap();
+    tx3.send(HostFwd::Text("c".repeat(5000))).unwrap();
+    drop(tx3);
+
+    let mut pending_meta3 = None;
+    let mut carry3 = None;
+    let h1 = recv_coalesced_host_fwd(&mut rx3, &mut carry3, &mut pending_meta3, || true)
+        .await
+        .expect("首帧应为 3000 字节");
+    assert_eq!(h1.delta.len(), 3000);
+    assert!(h1.delta.bytes().all(|b| b == b'a'));
+    let h2 = recv_coalesced_host_fwd(&mut rx3, &mut carry3, &mut pending_meta3, || true)
+        .await
+        .expect("次帧应为 carry 留下的 2000 字节");
+    assert_eq!(h2.delta.len(), 2000);
+    assert!(h2.delta.bytes().all(|b| b == b'b'));
+    let h3 = recv_coalesced_host_fwd(&mut rx3, &mut carry3, &mut pending_meta3, || true)
+        .await
+        .expect("末帧应原样放出 5000 字节单片");
+    assert_eq!(h3.delta.len(), 5000);
+    assert!(h3.delta.bytes().all(|b| b == b'c'));
+    assert!(
+        recv_coalesced_host_fwd(&mut rx3, &mut carry3, &mut pending_meta3, || true)
+            .await
+            .is_none()
+    );
 }
 
 /// 宿主端总接纳上限保护：在跑 + 排队满 64 路时收到 AiProxyRequest 回标准 503 + Retry-After。

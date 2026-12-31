@@ -75,8 +75,8 @@ function esc(s) {
 // 围栏先按代码块渲染（等后续分片补上闭合围栏自然成型）。
 // 代码块原文按全局序号暂存：渲染出的 HTML 只带序号，复制按钮按序号
 // 取原文（塞进 HTML 属性一转义就对不回原文）。序号只增不复用，多条
-// 消息同屏互不串扰；暂存超过 500 段时整体清空（极老气泡的复制按钮
-// 会提示失效，可接受）。
+// 消息同屏互不串扰；暂存达到 500 段时按 FIFO 淘汰最早条目，避免整表
+// 清空导致正在浏览的历史气泡复制按钮一并失效。
 const MD_CODE_BLOCKS = new Map();
 // 流式渲染期间的代码块临时暂存（每次流式重渲清空重建），避免高频 token 撑爆 MD_CODE_BLOCKS 误清历史气泡。
 const MD_STREAM_CODE_BLOCKS = new Map();
@@ -133,7 +133,9 @@ function md(s, opts = null) {
         id = "s-" + (++streamCodeSeq);
         MD_STREAM_CODE_BLOCKS.set(id, raw);
       } else {
-        if (MD_CODE_BLOCKS.size > 500) MD_CODE_BLOCKS.clear();
+        while (MD_CODE_BLOCKS.size >= 500) {
+          MD_CODE_BLOCKS.delete(MD_CODE_BLOCKS.keys().next().value);
+        }
         id = ++MD_CODE_SEQ;
         MD_CODE_BLOCKS.set(id, raw);
       }
@@ -1427,9 +1429,17 @@ async function locateMessage(conversationId, messageId, colorHex) {
       const oldTs = oldViewportRow ? Number(oldViewportRow.dataset.ts || 0) : 0;
       const targetSeq = Number(msgs[ti].seq || 0);
       const targetTs = Number(msgs[ti].created_at || 0);
-      const portalDir = oldViewportRow
-        ? ((targetSeq && oldSeq ? targetSeq < oldSeq : targetTs < oldTs) ? -1 : 1)
-        : -1;
+      let portalDir = -1;
+      if (oldViewportRow) {
+        if (targetSeq && oldSeq && targetSeq !== oldSeq) {
+          portalDir = targetSeq < oldSeq ? -1 : 1;
+        } else if (targetTs && oldTs && targetTs !== oldTs) {
+          portalDir = targetTs < oldTs ? -1 : 1;
+        } else {
+          // 双方均缺少可比序号与时间戳时，不猜方向，直接原地落定
+          portalDir = 0;
+        }
+      }
 
       const w0 = 0;
       const w1 = msgs.length;
@@ -1479,7 +1489,7 @@ async function locateMessage(conversationId, messageId, colorHex) {
         const goal = locateCenterGoal(container, el);
         const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
         const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        if (reduced || container.clientHeight <= 0) {
+        if (reduced || container.clientHeight <= 0 || portalDir === 0) {
           container.scrollTop = goal;
           landed = true;
         } else {

@@ -85,6 +85,21 @@ check("半截围栏容错", half.includes("md-code") && half.includes("print(2)"
 const half2 = md("这是**没闭合的粗体 和 `半截代码");
 check("半截行内格式不吞字", half2.includes("没闭合的粗体") && half2.includes("半截代码"));
 
+// 历史代码暂存超上限按 FIFO 淘汰：连续渲染 505 个历史代码块，最早 6 段被淘汰（含初始 sample），最新 500 段完整保留
+const initialKey = [...MD_CODE_BLOCKS.keys()][0];
+for (let i = 1; i <= 505; i++) {
+  md(`\`\`\`js\nconst n = ${i};\n\`\`\``);
+}
+check(
+  "历史代码暂存超上限按 FIFO 淘汰",
+  MD_CODE_BLOCKS.size === 500 &&
+    !MD_CODE_BLOCKS.has(initialKey) &&
+    ![...MD_CODE_BLOCKS.values()].includes("const n = 5;") &&
+    [...MD_CODE_BLOCKS.values()].includes("const n = 6;") &&
+    [...MD_CODE_BLOCKS.values()].includes("const n = 505;"),
+  `size=${MD_CODE_BLOCKS.size}`
+);
+
 if (fail) {
   console.error(`共 ${fail} 条未通过`);
   process.exit(1);

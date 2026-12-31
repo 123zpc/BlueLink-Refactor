@@ -9408,7 +9408,17 @@ async fn recv_coalesced_host_fwd(
                 if should_coalesce() {
                     while text.len() < MAX_COALESCE_BYTES {
                         match rx.try_recv() {
-                            Ok(HostFwd::Text(more)) => text.push_str(&more),
+                            Ok(HostFwd::Text(more)) => {
+                                if more.is_empty() {
+                                    continue;
+                                }
+                                // 前瞻判限：合并后若超 4 KiB 则退回 carry 槽留待下一帧发送
+                                if text.len().saturating_add(more.len()) > MAX_COALESCE_BYTES {
+                                    *carry = Some(HostFwd::Text(more));
+                                    break;
+                                }
+                                text.push_str(&more);
+                            }
                             Ok(HostFwd::Meta {
                                 id,
                                 model,
@@ -9439,9 +9449,14 @@ async fn recv_coalesced_host_fwd(
                     while r.len() < MAX_COALESCE_BYTES {
                         match rx.try_recv() {
                             Ok(HostFwd::Reasoning(more)) => {
-                                if !more.is_empty() {
-                                    r.push_str(&more);
+                                if more.is_empty() {
+                                    continue;
                                 }
+                                if r.len().saturating_add(more.len()) > MAX_COALESCE_BYTES {
+                                    *carry = Some(HostFwd::Reasoning(more));
+                                    break;
+                                }
+                                r.push_str(&more);
                             }
                             Ok(HostFwd::Meta {
                                 id,
