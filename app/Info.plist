@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>BlueLink 需要使用蓝牙与附近的设备建立离线直连，用于聊天、剪贴板同步与文件传输。</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>BlueLink 需要使用蓝牙广播本机服务，以便附近设备发现并连接本机。</string>
+</dict>
+</plist>

@@ -4527,9 +4527,7 @@ fn main() {
             #[cfg(windows)]
             win_notify::init(app.handle().clone());
             let data_dir = app.path().app_data_dir()?;
-            let name = std::env::var("COMPUTERNAME")
-                .or_else(|_| std::env::var("HOSTNAME"))
-                .unwrap_or_else(|_| "我的电脑".to_string());
+            let name = default_device_name();
             let node = Node::new(&data_dir, &name).map_err(|e| e.to_string())?;
             // 恢复已保存的 AI 配置（全字段）
             {
@@ -5283,8 +5281,46 @@ fn main() {
             set_clipboard_sync_hotkey,
             sync_clipboard_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 BlueLink 失败");
+        .build(tauri::generate_context!())
+        .expect("启动 BlueLink 失败")
+        .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = event
+            {
+                show_main_window(app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app, event);
+        });
+}
+
+fn default_device_name() -> String {
+    if let Some(name) = ["COMPUTERNAME", "HOSTNAME"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok())
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+    {
+        return name;
+    }
+    #[cfg(target_os = "macos")]
+    for key in ["ComputerName", "LocalHostName"] {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", key])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+    }
+    "我的电脑".to_string()
 }
 
 #[cfg(test)]

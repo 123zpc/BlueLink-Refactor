@@ -994,7 +994,32 @@ pub async fn start_ble_server(
 ) -> Result<(BleServer, mpsc::Receiver<Conn>), TransportError> {
     let (event_tx, mut event_rx) = mpsc::channel::<PeripheralEvent>(128);
     let mut peripheral = GattPeripheral::new(event_tx).await.map_err(ble_err)?;
-    if !peripheral.is_powered().await.map_err(ble_err)? {
+    let mut powered = peripheral.is_powered().await.map_err(ble_err)?;
+    if !powered {
+        // macOS CoreBluetooth 刚创建 CBPeripheralManager 时状态恒为 Unknown，
+        // 需等系统回调 StateUpdate（最多 3 秒），否则 M2 等 Mac 启动必误报未开启。
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !powered && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(100), event_rx.recv()).await
+            {
+                Ok(Some(PeripheralEvent::StateUpdate { is_powered })) => {
+                    powered = is_powered;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    powered = peripheral.is_powered().await.map_err(ble_err)?;
+                }
+            }
+        }
+    }
+    if !powered {
+        #[cfg(target_os = "macos")]
+        return Err(TransportError::Ble(
+            "蓝牙未开启或未授予 BlueLink 蓝牙权限（请在「系统设置 → 隐私与安全性 → 蓝牙」允许后重启应用）"
+                .into(),
+        ));
+        #[cfg(not(target_os = "macos"))]
         return Err(TransportError::Ble("蓝牙未开启，请先打开系统蓝牙".into()));
     }
     // 关键步骤先落日志再做事：进程若死在动作里，日志尾部即崩溃点（下同）
