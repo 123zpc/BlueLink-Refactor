@@ -17,7 +17,7 @@ use std::{
     fmt::Debug,
     sync::{Arc, Mutex},
 };
-use tokio::sync::{mpsc::Sender, oneshot};
+use tokio::sync::{mpsc::Sender, oneshot, Notify};
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
@@ -25,6 +25,7 @@ pub struct IVars {
     pub sender: Sender<PeripheralEvent>,
     pub services_resolver: Arc<Mutex<HashMap<Uuid, oneshot::Sender<Option<String>>>>>,
     pub advertisement_resolver: Arc<Mutex<Option<oneshot::Sender<Option<String>>>>>,
+    pub ready_notify: Arc<Notify>,
 }
 
 declare_class!(
@@ -45,59 +46,71 @@ declare_class!(
 
     unsafe impl CBPeripheralManagerDelegate for PeripheralDelegate {
         #[method(peripheralManagerDidUpdateState:)]
-         fn delegate_peripheralmanagerdidupdatestate(&self, peripheral: &CBPeripheralManager){
-                let state = unsafe { peripheral.state() };
-                self.send_event(PeripheralEvent::StateUpdate { is_powered : state == CBManagerState::PoweredOn });
-         }
+        fn delegate_peripheralmanagerdidupdatestate(&self, peripheral: &CBPeripheralManager) {
+            let state = unsafe { peripheral.state() };
+            self.send_event(PeripheralEvent::StateUpdate {
+                is_powered: state == CBManagerState::PoweredOn,
+            });
+        }
 
         #[method(peripheralManagerDidStartAdvertising:error:)]
-        fn delegate_peripheralmanagerdidstartadvertising_error(&self, _: &CBPeripheralManager,error: Option<&NSError>){
-            let mut error_desc: Option<String> = None;
-            if let Some(error) = error {
-                error_desc = Some(error.localizedDescription().to_string());
-            }
+        fn delegate_peripheralmanagerdidstartadvertising_error(
+            &self,
+            _: &CBPeripheralManager,
+            error: Option<&NSError>,
+        ) {
+            let error_desc = error.map(|e| e.localizedDescription().to_string());
             log::debug!("Advertising, Error: {error_desc:?}");
-            if let Ok(mut resolver) = self.ivars().advertisement_resolver.lock() {
-                let sender_opt = resolver.take();
-                drop(resolver);
-                if let Some(sender) = sender_opt {
-                    let _ = sender.send(error_desc);
-                }
+            let sender_opt = {
+                let mut resolver = self
+                    .ivars()
+                    .advertisement_resolver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                resolver.take()
+            };
+            if let Some(sender) = sender_opt {
+                let _ = sender.send(error_desc);
             }
         }
 
         #[method(peripheralManager:didAddService:error:)]
-         fn delegate_peripheralmanager_didaddservice_error(&self, _: &CBPeripheralManager,service: &CBService, error: Option<&NSError>){
-            let mut error_desc: Option<String> = None;
-            if let Some(error) = error {
-                error_desc = Some(error.localizedDescription().to_string());
-            }
+        fn delegate_peripheralmanager_didaddservice_error(
+            &self,
+            _: &CBPeripheralManager,
+            service: &CBService,
+            error: Option<&NSError>,
+        ) {
+            let error_desc = error.map(|e| e.localizedDescription().to_string());
             log::debug!("AddServices, Error: {error_desc:?}");
-
-            if let  Ok(mut resolver) = self.ivars().services_resolver.lock() {
-                if let Some(sender) = resolver.remove(&service.get_uuid()) {
-                    drop(resolver);
-                    let _ = sender.send(error_desc);
-                }
+            let sender_opt = {
+                let mut resolver = self
+                    .ivars()
+                    .services_resolver
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                resolver.remove(&service.get_uuid())
+            };
+            if let Some(sender) = sender_opt {
+                let _ = sender.send(error_desc);
             }
         }
 
         #[method(peripheralManager:central:didSubscribeToCharacteristic:)]
-         fn delegate_peripheralmanager_central_didsubscribetocharacteristic(
+        fn delegate_peripheralmanager_central_didsubscribetocharacteristic(
             &self,
             _: &CBPeripheralManager,
             central: &CBCentral,
             characteristic: &CBCharacteristic,
-        ){
-            unsafe{
-                let service: Option<Retained<CBService>> = characteristic.service();
-                if service.is_none() {
+        ) {
+            unsafe {
+                let Some(service) = characteristic.service() else {
                     return;
-                }
+                };
                 self.send_event(PeripheralEvent::CharacteristicSubscriptionUpdate {
                     request: PeripheralRequest {
                         client: central.identifier().to_string(),
-                        service: characteristic.service().unwrap().get_uuid(),
+                        service: service.get_uuid(),
                         characteristic: characteristic.get_uuid(),
                     },
                     subscribed: true,
@@ -106,45 +119,45 @@ declare_class!(
         }
 
         #[method(peripheralManager:central:didUnsubscribeFromCharacteristic:)]
-         fn delegate_peripheralmanager_central_didunsubscribefromcharacteristic(
+        fn delegate_peripheralmanager_central_didunsubscribefromcharacteristic(
             &self,
             _: &CBPeripheralManager,
             central: &CBCentral,
             characteristic: &CBCharacteristic,
-        ){  unsafe{
-            let service: Option<Retained<CBService>> = characteristic.service();
-            if service.is_none() {
-                return;
+        ) {
+            unsafe {
+                let Some(service) = characteristic.service() else {
+                    return;
+                };
+                self.send_event(PeripheralEvent::CharacteristicSubscriptionUpdate {
+                    request: PeripheralRequest {
+                        client: central.identifier().to_string(),
+                        service: service.get_uuid(),
+                        characteristic: characteristic.get_uuid(),
+                    },
+                    subscribed: false,
+                });
             }
-
-            self.send_event(PeripheralEvent::CharacteristicSubscriptionUpdate {
-               request: PeripheralRequest {
-                    client: central.identifier().to_string(),
-                    service: characteristic.service().unwrap().get_uuid(),
-                    characteristic: characteristic.get_uuid(),
-                },
-                subscribed: false,
-            });
-        }}
+        }
 
         #[method(peripheralManager:didReceiveReadRequest:)]
-         fn delegate_peripheralmanager_didreceivereadrequest(
+        fn delegate_peripheralmanager_didreceivereadrequest(
             &self,
             manager: &CBPeripheralManager,
             request: &CBATTRequest,
-        ){
-            unsafe{
-                let service = request.characteristic().service();
-                if service.is_none() {
-                    return;
-                }
-                let central = request.central();
+        ) {
+            unsafe {
                 let characteristic = request.characteristic();
+                let Some(service) = characteristic.service() else {
+                    manager.respondToRequest_withResult(request, CBATTError::InvalidHandle);
+                    return;
+                };
+                let central = request.central();
 
                 self.send_read_request(
-                    PeripheralRequest{
+                    PeripheralRequest {
                         client: central.identifier().to_string(),
-                        service: characteristic.service().unwrap().get_uuid(),
+                        service: service.get_uuid(),
                         characteristic: characteristic.get_uuid(),
                     },
                     manager,
@@ -154,36 +167,57 @@ declare_class!(
         }
 
         #[method(peripheralManager:didReceiveWriteRequests:)]
-         fn delegate_peripheralmanager_didreceivewriterequests(
+        fn delegate_peripheralmanager_didreceivewriterequests(
             &self,
             manager: &CBPeripheralManager,
             requests: &NSArray<CBATTRequest>,
-        ){
+        ) {
+            let mut first_request: Option<&CBATTRequest> = None;
+            let mut final_error = CBATTError::Success;
             for request in requests {
-                unsafe{
-                    let service = request.characteristic().service();
-                    if service.is_none() {
-                        return;
-                    }
-                    let mut value: Vec<u8> = Vec::new();
-                    if let Some(ns_data) = request.value() {
-                       value = ns_data.bytes().to_vec();
-                    }
-                    let central = request.central();
+                if first_request.is_none() {
+                    first_request = Some(request);
+                }
+                unsafe {
                     let characteristic = request.characteristic();
+                    let Some(service) = characteristic.service() else {
+                        final_error = CBATTError::InvalidHandle;
+                        break;
+                    };
+                    let value: Vec<u8> = request
+                        .value()
+                        .map(|ns_data| ns_data.bytes().to_vec())
+                        .unwrap_or_default();
+                    let central = request.central();
 
-                    self.send_write_request(
-                        PeripheralRequest{
-                             client: central.identifier().to_string(),
-                            service: characteristic.service().unwrap().get_uuid(),
+                    let err = self.send_write_request(
+                        PeripheralRequest {
+                            client: central.identifier().to_string(),
+                            service: service.get_uuid(),
                             characteristic: characteristic.get_uuid(),
                         },
-                        manager,
-                        request,
+                        request.offset() as u64,
                         value,
                     );
+                    if err != CBATTError::Success {
+                        final_error = err;
+                        break;
+                    }
                 }
             }
+            if let Some(first) = first_request {
+                unsafe {
+                    manager.respondToRequest_withResult(first, final_error);
+                }
+            }
+        }
+
+        #[method(peripheralManagerIsReadyToUpdateSubscribers:)]
+        fn delegate_peripheralmanagerisreadytoupdatesubscribers(
+            &self,
+            _: &CBPeripheralManager,
+        ) {
+            self.ivars().ready_notify.notify_one();
         }
     }
 );
@@ -194,61 +228,89 @@ impl PeripheralDelegate {
             sender,
             services_resolver: Arc::new(Mutex::new(HashMap::new())),
             advertisement_resolver: Arc::new(Mutex::new(None)),
+            ready_notify: Arc::new(Notify::new()),
         });
-        return unsafe { msg_send_id![super(this), init] };
+        unsafe { msg_send_id![super(this), init] }
     }
 
-    pub fn is_waiting_for_advertisement_result(&self) -> bool {
-        if let Ok(resolver) = self.ivars().advertisement_resolver.lock() {
-            return resolver.is_some();
+    pub fn ready_notify(&self) -> Arc<Notify> {
+        self.ivars().ready_notify.clone()
+    }
+
+    /// Pre-register advertisement waiter BEFORE calling `startAdvertising:`
+    /// so fast Apple Silicon GCD callbacks cannot race ahead of waiter setup.
+    pub fn begin_advertisement_wait(&self) -> Result<oneshot::Receiver<Option<String>>, Error> {
+        let mut resolver = self
+            .ivars()
+            .advertisement_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if resolver.is_some() {
+            return Err(Error::from_string(
+                "Already in progress".to_string(),
+                ErrorType::CoreBluetooth,
+            ));
         }
-        return false;
-    }
-
-    /// Wait for delegate to ensure advertisement started successfully
-    pub async fn ensure_advertisement_started(&self) -> Result<(), Error> {
         let (sender, receiver) = oneshot::channel::<Option<String>>();
-        {
-            if let Ok(mut resolver) = self.ivars().advertisement_resolver.lock() {
-                *resolver = Some(sender);
-            }
-        }
+        *resolver = Some(sender);
+        Ok(receiver)
+    }
 
+    /// Wait for delegate to confirm advertisement started successfully.
+    pub async fn await_advertisement_started(
+        &self,
+        receiver: oneshot::Receiver<Option<String>>,
+    ) -> Result<(), Error> {
         let event = timeout(Duration::from_secs(5), receiver).await;
-
         {
-            if let Ok(mut resolver) = self.ivars().advertisement_resolver.lock() {
-                *resolver = None;
-            }
+            let mut resolver = self
+                .ivars()
+                .advertisement_resolver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *resolver = None;
         }
-        return self.resolve_event(event);
+        self.resolve_event(event)
     }
 
-    pub fn is_waiting_for_service_result(&self, service: Uuid) -> bool {
-        if let Ok(resolver) = self.ivars().services_resolver.lock() {
-            return resolver.get(&service).is_some();
+    /// Pre-register service waiter BEFORE calling `addService:`
+    /// so fast Apple Silicon GCD callbacks cannot race ahead of waiter setup.
+    pub fn begin_service_wait(
+        &self,
+        service: Uuid,
+    ) -> Result<oneshot::Receiver<Option<String>>, Error> {
+        let mut resolver = self
+            .ivars()
+            .services_resolver
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if resolver.contains_key(&service) {
+            return Err(Error::from_string(
+                "Already in progress".to_string(),
+                ErrorType::CoreBluetooth,
+            ));
         }
-        return false;
-    }
-
-    // Wait for event from delegate if service added successfully
-    pub async fn ensure_service_added(&self, service: Uuid) -> Result<(), Error> {
         let (sender, receiver) = oneshot::channel::<Option<String>>();
-        {
-            if let Ok(mut resolver) = self.ivars().services_resolver.lock() {
-                resolver.insert(service, sender);
-            }
-        }
+        resolver.insert(service, sender);
+        Ok(receiver)
+    }
 
+    /// Wait for delegate to confirm service was added successfully.
+    pub async fn await_service_added(
+        &self,
+        service: Uuid,
+        receiver: oneshot::Receiver<Option<String>>,
+    ) -> Result<(), Error> {
         let event = timeout(Duration::from_secs(5), receiver).await;
-
         {
-            if let Ok(mut resolver) = self.ivars().services_resolver.lock() {
-                resolver.remove(&service);
-            }
+            let mut resolver = self
+                .ivars()
+                .services_resolver
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            resolver.remove(&service);
         }
-
-        return self.resolve_event(event);
+        self.resolve_event(event)
     }
 
     fn resolve_event(
@@ -278,7 +340,7 @@ impl PeripheralDelegate {
             return Err(Error::from_string(error, ErrorType::CoreBluetooth));
         }
 
-        return Ok(());
+        Ok(())
     }
 }
 
@@ -313,6 +375,7 @@ impl PeripheralDelegate {
                     .await
                 {
                     log::error!("Error sending delegate event: {}", e);
+                    manager.respondToRequest_withResult(request, CBATTError::UnlikelyError);
                     return;
                 }
 
@@ -329,36 +392,32 @@ impl PeripheralDelegate {
     fn send_write_request(
         &self,
         peripheral_request: PeripheralRequest,
-        manager: &CBPeripheralManager,
-        request: &CBATTRequest,
+        offset: u64,
         value: Vec<u8>,
-    ) {
+    ) -> CBATTError {
         let sender = self.ivars().sender.clone();
-        unsafe {
-            futures::executor::block_on(async {
-                let (resp_tx, resp_rx) = oneshot::channel::<WriteRequestResponse>();
+        futures::executor::block_on(async {
+            let (resp_tx, resp_rx) = oneshot::channel::<WriteRequestResponse>();
 
-                if let Err(e) = sender
-                    .send(PeripheralEvent::WriteRequest {
-                        request: peripheral_request,
-                        value,
-                        offset: request.offset() as u64,
-                        responder: resp_tx,
-                    })
-                    .await
-                {
-                    log::error!("Error sending delegate event: {}", e);
-                    return;
-                }
+            if let Err(e) = sender
+                .send(PeripheralEvent::WriteRequest {
+                    request: peripheral_request,
+                    value,
+                    offset,
+                    responder: resp_tx,
+                })
+                .await
+            {
+                log::error!("Error sending delegate event: {}", e);
+                return CBATTError::UnlikelyError;
+            }
 
-                let mut cb_att_error = CBATTError::InvalidHandle;
-                if let Ok(result) = resp_rx.await {
-                    cb_att_error = result.response.to_cb_error();
-                }
-
-                manager.respondToRequest_withResult(request, cb_att_error);
-            });
-        };
+            if let Ok(result) = resp_rx.await {
+                result.response.to_cb_error()
+            } else {
+                CBATTError::InvalidHandle
+            }
+        })
     }
 }
 

@@ -5285,12 +5285,28 @@ fn main() {
         .expect("启动 BlueLink 失败")
         .run(|app, event| {
             #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows: false,
-                ..
-            } = event
-            {
-                show_main_window(app);
+            match event {
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } => {
+                    let main_minimized = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_minimized().ok())
+                        .unwrap_or(false);
+                    if !has_visible_windows || main_minimized {
+                        show_main_window(app);
+                    }
+                }
+                tauri::RunEvent::ExitRequested {
+                    code: None, api, ..
+                } => {
+                    if !APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                        api.prevent_exit();
+                        graceful_quit(app);
+                    }
+                }
+                _ => {}
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (app, event);

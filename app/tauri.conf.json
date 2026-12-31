@@ -39,7 +39,8 @@
     "targets": "all",
     "macOS": {
       "minimumSystemVersion": "11.0",
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "hardenedRuntime": false
     }
   },
   "identifier": "app.bluelink.desktop",
@@ -52,5 +53,5 @@
     }
   },
   "productName": "BlueLink",
-  "version": "1.5.1"
+  "version": "1.5.2"
 }

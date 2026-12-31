@@ -12,11 +12,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 2026-12：GitHub Actions macos-latest（macos-26-arm64）公共池频繁 15 分钟 0 步排队取消
-        # （actions/runner-images#15291），改用官方确认不受影响且支持至 2027-08 的 macos-15-intel。
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        # v1.5.2：切回原生 Apple Silicon（M 系列）macos-15 运行器，确保编译、Clippy 与
+        # 单元/集成测试均在真实 M 系列芯片上执行（偶发 0 步排队取消由 retry-queued-macos.yml 自动重跑）。
+        os: [ubuntu-latest, windows-latest, macos-15]
     steps:
       - uses: actions/checkout@v4
+      - name: 打印 macOS 硬件环境（确认 Apple Silicon）
+        if: runner.os == 'macOS'
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sw_vers
       - name: 安装 Linux 桌面构建依赖（Tauri/WebKit）
         if: runner.os == 'Linux'
         run: |

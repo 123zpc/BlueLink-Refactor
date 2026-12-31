@@ -2,9 +2,10 @@ name: 发布安装包
 
 # 打 v* 标签时触发：在三平台分别打包，并把安装包挂到对应的 GitHub Release（草稿）。
 # v1.4.1：支持 workflow_dispatch 指定 tag 与单平台补跑。
-# v1.4.2：macOS 改用 macos-15-intel 交叉编译 --target aarch64-apple-darwin（规避 GitHub
-# Actions macOS ARM64 池 15 分钟 0 步排队取消，actions/runner-images#15291），产物仍为原生
-# Apple Silicon 包与 darwin-aarch64 更新键；并将 verify-installer 解耦为仅依赖 Windows 打包。
+# v1.4.2：macOS 曾改用 macos-15-intel 交叉编译 --target aarch64-apple-darwin 规避队列拥堵；
+# 并将 verify-installer 解耦为仅依赖 Windows 打包。
+# v1.5.2：macOS 默认切回原生 Apple Silicon（M 系列）macos-15 构建，并在同一 M 系列运行器上
+# 增加 DMG 挂载、codesign 签名、Info.plist、动态库依赖与启动冒烟测试（保留 macos-15-intel 手动备选）。
 on:
   push:
     tags: ["v*"]
@@ -115,11 +116,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.os != 'all' && inputs.os != 'windows-latest') && format('["{0}"]', inputs.os) || '["ubuntu-latest","macos-15-intel"]') }}
+        # v1.5.2：默认在原生 Apple Silicon（M 系列）macos-15 上构建并做真机签名/启动冒烟校验；
+        # 保留 macos-15-intel 作为手动 workflow_dispatch 备选。
+        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.os != 'all' && inputs.os != 'windows-latest') && format('["{0}"]', inputs.os) || '["ubuntu-latest","macos-15"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
+      - name: 打印 macOS 构建环境（确认 M 系列原生芯片）
+        if: runner.os == 'macOS'
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          sw_vers
+          xcodebuild -version || true
       - name: 安装 Linux 桌面构建依赖（Tauri/WebKit）
         if: runner.os == 'Linux'
         run: |
@@ -127,13 +137,13 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libdbus-1-dev
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
-      - name: 安装 Apple Silicon 交叉编译目标（Intel macOS Runner）
+      - name: 安装 Apple Silicon 交叉编译目标（Intel macOS Runner 备选）
         if: runner.os == 'macOS' && runner.arch == 'X64'
         run: rustup target add aarch64-apple-darwin
       - name: Rust 编译缓存
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin' || '' }}
+          key: ${{ runner.os == 'macOS' && format('macos-{0}', runner.arch) || '' }}
       - name: 安装钉死的 Tauri CLI（版本见 package.json）
         run: npm ci --ignore-scripts
       - name: 读取发布说明
@@ -163,6 +173,99 @@ jobs:
           includeUpdaterJson: true
           tauriScript: "npm run tauri"
           args: ${{ runner.os == 'macOS' && runner.arch == 'X64' && '--target aarch64-apple-darwin' || '' }}
+      - name: 原生验证 macOS 安装包（DMG + 签名 + 依赖 + M 系列启动冒烟）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="target/release/bundle"
+          if [ -d "target/aarch64-apple-darwin/release/bundle" ]; then
+            BUNDLE_DIR="target/aarch64-apple-darwin/release/bundle"
+          fi
+          DMG=$(find "$BUNDLE_DIR/dmg" -maxdepth 1 -name '*.dmg' | head -n 1)
+          TAR=$(find "$BUNDLE_DIR/macos" -maxdepth 1 -name '*.app.tar.gz' | head -n 1)
+          test -n "$DMG" && test -f "$DMG" || { echo "未找到 DMG 产物"; exit 1; }
+          test -n "$TAR" && test -f "$TAR" || { echo "未找到 .app.tar.gz 产物"; exit 1; }
+          echo "DMG=$DMG"
+          echo "TAR=$TAR"
+
+          echo "=== 1. 校验 DMG 镜像完整性 ==="
+          hdiutil verify "$DMG"
+
+          echo "=== 2. 挂载 DMG 并拷贝 BlueLink.app ==="
+          MNT="/tmp/bluelink_dmg_mnt"
+          WORK="/tmp/bluelink_verify"
+          rm -rf "$MNT" "$WORK"
+          mkdir -p "$MNT" "$WORK"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          trap 'hdiutil detach "$MNT" -force >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+          test -d "$MNT/BlueLink.app" || { echo "DMG 内缺少 BlueLink.app"; exit 1; }
+          ditto "$MNT/BlueLink.app" "$WORK/BlueLink.app"
+          hdiutil detach "$MNT" -force || true
+
+          APP="$WORK/BlueLink.app"
+          BIN="$APP/Contents/MacOS/bluelink-app"
+          PLIST="$APP/Contents/Info.plist"
+
+          echo "=== 3. 校验原生 ARM64 架构与动态库依赖 ==="
+          ARCHS=$(lipo -archs "$BIN")
+          echo "lipo -archs: $ARCHS"
+          test "$ARCHS" = "arm64" || { echo "期望 arm64，实际: $ARCHS"; exit 1; }
+          file "$BIN"
+          otool -L "$BIN"
+          if otool -L "$BIN" | grep -E '/opt/homebrew|/usr/local|@rpath'; then
+            echo "检测到非系统动态库依赖，存在用户机缺库风险！"
+            exit 1
+          fi
+
+          echo "=== 4. 校验 Info.plist 与蓝牙权限描述 ==="
+          plutil -lint "$PLIST"
+          MIN_VER=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$PLIST")
+          BT_ALWAYS=$(/usr/libexec/PlistBuddy -c "Print :NSBluetoothAlwaysUsageDescription" "$PLIST")
+          BT_PERIPH=$(/usr/libexec/PlistBuddy -c "Print :NSBluetoothPeripheralUsageDescription" "$PLIST")
+          APP_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$PLIST")
+          echo "Version=$APP_VER MinOS=$MIN_VER"
+          test "$MIN_VER" = "11.0"
+          test -n "$BT_ALWAYS"
+          test -n "$BT_PERIPH"
+
+          echo "=== 5. 校验 codesign 签名完整性（纯 ad-hoc，不含 hardened runtime） ==="
+          codesign --verify --deep --strict --verbose=4 "$APP"
+          SIGN_INFO=$(codesign -dvvv "$APP" 2>&1)
+          echo "$SIGN_INFO"
+          echo "$SIGN_INFO" | grep -q 'flags=0x2(adhoc)' || { echo "签名标志位不是纯 adhoc (flags=0x2)"; exit 1; }
+          spctl -a -vvv "$APP" 2>&1 || true
+
+          echo "=== 6. 校验更新包 .app.tar.gz 签名完整性 ==="
+          mkdir -p "$WORK/tar_ext"
+          tar -xzf "$TAR" -C "$WORK/tar_ext"
+          codesign --verify --deep --strict --verbose=2 "$WORK/tar_ext/BlueLink.app"
+
+          echo "=== 7. M 系列芯片原生启动冒烟测试 ==="
+          if [ "${RUNNER_ARCH:-}" = "ARM64" ]; then
+            "$BIN" >"$WORK/stdout.log" 2>"$WORK/stderr.log" &
+            APP_PID=$!
+            sleep 5
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              wait "$APP_PID" || EXIT_CODE=$?
+              echo "错误：BlueLink 启动后 5 秒内异常退出（exit=${EXIT_CODE:-unknown}）！"
+              echo "--- stdout ---"; cat "$WORK/stdout.log" || true
+              echo "--- stderr ---"; cat "$WORK/stderr.log" || true
+              find "$HOME/Library/Application Support/app.bluelink.desktop" -type f -maxdepth 3 -exec head -n 80 {} + 2>/dev/null || true
+              exit 1
+            fi
+            echo "启动冒烟通过：PID=$APP_PID 稳定存活 5 秒无崩溃"
+            kill "$APP_PID" 2>/dev/null || true
+            sleep 1
+            kill -9 "$APP_PID" 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
+            echo "--- 应用启动日志 ---"
+            find "$HOME/Library/Application Support/app.bluelink.desktop" -name '*.log' -exec cat {} + 2>/dev/null || true
+            echo "--- stderr ---"
+            cat "$WORK/stderr.log" || true
+          else
+            echo "非 ARM64 Runner（${RUNNER_ARCH:-unknown}），跳过启动冒烟。"
+          fi
 
   # 安装包构成防漂移校验（QA 231）：草稿建好后拆 Windows 安装包，
   # 核对 NSIS 插件 nsis_tauri_utils.dll 的 sha256 必须与 v1.0.6 包内

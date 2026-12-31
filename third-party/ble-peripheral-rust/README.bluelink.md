@@ -56,9 +56,19 @@
 3. `src/peripheral/winrt/peripheral_manager.rs`：`update_characteristic`
    的 expect 改为返回 `Err`，由调用方按发送失败处理。
 
+## macOS CoreBluetooth 补丁（v1.5.2）
+
+针对 Apple Silicon（M 系列）macOS 实查并修复了 CoreBluetooth 后端的 5 处缺陷：
+
+1. `src/peripheral/corebluetooth/peripheral_manager.rs` / `peripheral_delegate.rs`：
+   - **服务/广播注册竞态**：原版先调 `addService:` / `startAdvertising:` 再向 resolver 写入 `oneshot::Sender`，在 M 系列快 GCD 队列上回调先于注册到达会被丢弃并 5 秒超时；改为先登记等待器再发起 CoreBluetooth 调用。
+   - **通知背压静默丢包**：原版忽略 `updateValue_forCharacteristic_onSubscribedCentrals` 的 `bool` 返回值且未实现 `peripheralManagerIsReadyToUpdateSubscribers:`，发送文件/长消息时队列满即静默丢片；改为实现就绪回调 + `Notify` 退避重试（4 秒总预算），特征缺失或超时返回 `Err`。
+   - **通道关闭 100% CPU 空转**：原版 `handle_event()` 在 `manager_tx` 释放（例如蓝牙未开启导致启动失败）后无限 `loop` 空转占满一核，且 `OnceCell` 阻止重建；改为通道关闭时停止广播并退出线程。
+2. `src/peripheral/corebluetooth/peripheral_delegate.rs` / `mac_extensions.rs`：
+   - 消除 `characteristic.service().unwrap()` 与 `Uuid::from_string` 跨 Objective-C FFI 的 panic 风险；批量写请求按 CoreBluetooth 规范对首条请求统一应答一次。
+3. `src/peripheral/corebluetooth/characteristic_utils.rs`：
+   - 仅在描述符非空时调用 `setDescriptors`。
+
 ## 未覆盖的同类风险（如实记录）
 
-- macOS 后端 `src/peripheral/corebluetooth/peripheral_delegate.rs` 也有
-  `characteristic.service().unwrap()` 一类写法（本次真机问题在 Windows，
-  且无 macOS 真机证据，未动；后续若上 macOS 真机需同口径处理）。
-- 库内部其他平台（bluez）路径未审计，本产品 Windows 为先。
+- 库内部 Linux（bluez）路径未审计，本产品当前以 Windows 与 macOS（Apple Silicon）为主。

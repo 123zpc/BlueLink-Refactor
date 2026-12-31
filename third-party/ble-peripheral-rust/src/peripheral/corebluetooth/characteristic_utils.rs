@@ -49,8 +49,8 @@ pub fn parse_characteristic(characteristic: &Characteristic) -> Retained<CBMutab
                 .collect(),
         );
 
-        mutable_char.setDescriptors(Some(&descriptors));
         if !descriptors.is_empty() {
+            mutable_char.setDescriptors(Some(&descriptors));
             log::debug!("DescriptorAdded");
         }
         return mutable_char;
