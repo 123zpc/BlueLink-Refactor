@@ -165,3 +165,80 @@ async fn 意外断线自动重连且主动断开不重连() {
     assert!(!b.is_connected().await);
     accept_alive.store(false, Ordering::Relaxed);
 }
+
+/// v1.5.3 回归：Mac ↔ Windows BLE 中纯入站被动接收方（host=true）同样登记回拨目标
+/// （inbound_origin=true，首轮错峰 +3 秒防双边撞车），意外断线后能自动反向重连，
+/// 而对端发 Goodbye 主动断开后绝不连回。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ble_纯入站会话自动登记回拨目标且意外断线触发反向重连() {
+    let win = temp_node("ble-win-sender");
+    let mac = temp_node("ble-mac-receiver");
+    // 建立模拟 BLE 连接（win 主动连 mac，mac 为纯入站 host=true）
+    let (w_io, m_io) = tokio::io::duplex(64 * 1024);
+    let w_conn = bluelink_transport::Conn::new(w_io, "ble:mac-peripheral".into());
+    let m_conn = bluelink_transport::Conn::new(m_io, "ble:win-central".into());
+    let mac_code = bluelink_domain::connection_code(&mac.device_id);
+    let w_attach = win.clone();
+    let m_attach = mac.clone();
+    let (r_w, r_m) = tokio::join!(
+        async move { w_attach.attach(w_conn, false, &mac_code).await },
+        async move { m_attach.attach(m_conn, true, "").await }
+    );
+    r_w.expect("win 出站握手应成功");
+    r_m.expect("mac 入站握手应成功");
+
+    // 核实纯入站端 mac 已自动登记 BLE 回拨目标且标记 inbound_origin=true
+    let target = mac
+        .reconnect_target
+        .lock()
+        .await
+        .clone()
+        .expect("纯入站 BLE 会话必须登记回拨目标");
+    assert_eq!(target.route, "bt:ble:win-central");
+    assert!(target.inbound_origin, "纯入站目标必须标记错峰");
+    assert_eq!(target.name, "ble-win-sender");
+
+    // 给 mac 挂一个模拟 BLE 反向重连拨号器：拉起一对新 duplex 连回 win（此时 win 当 host）
+    let win_for_dial = win.clone();
+    mac.set_reconnect_dialer(Arc::new(move |node, tgt, gen| {
+        let win_host = win_for_dial.clone();
+        Box::pin(async move {
+            assert!(tgt.route.starts_with("bt:ble:"));
+            let (a_io, b_io) = tokio::io::duplex(64 * 1024);
+            let a_conn = bluelink_transport::Conn::new(a_io, "ble:win-fresh".into());
+            let b_conn = bluelink_transport::Conn::new(b_io, "ble:mac-fresh".into());
+            if !node.reconnect_should_continue(gen) {
+                return Err("已取消".into());
+            }
+            let h = tokio::spawn(async move { win_host.attach(b_conn, true, "").await });
+            node.attach(a_conn, false, &tgt.code)
+                .await
+                .map_err(|e| e.to_string())?;
+            h.await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+    }))
+    .await;
+
+    // 模拟 win 侧意外断链（不发 Goodbye）：mac 应在错峰 5 秒后自动反向重连成功
+    let w_sess = win.peer.lock().await.clone().expect("win 应有会话");
+    win.end_session(&w_sess, "测试模拟 BLE 意外断链", SessionEnd::Fault)
+        .await;
+    let mut recovered = false;
+    for _ in 0..30 {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if mac.is_connected().await && win.is_connected().await {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "纯入站 BLE 端在意外断线后应自动反向重连成功");
+
+    // win 主动断开（带 Goodbye）：mac 绝不可自动重连
+    win.disconnect().await;
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    assert!(!mac.is_connected().await, "对端主动断开后纯入站端不许重连");
+    assert!(!win.is_connected().await);
+}

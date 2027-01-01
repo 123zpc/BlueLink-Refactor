@@ -358,3 +358,77 @@ fn text_viewer_base64_is_standard_rfc4648() {
     let bin: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
     assert_eq!(STANDARD.decode(STANDARD.encode(&bin)).unwrap(), bin);
 }
+
+#[test]
+fn ble_重连候选匹配优先新鲜地址并支持广播名与截断前缀() {
+    use crate::match_ble_candidate;
+    use bluelink_transport::ble::FoundDevice;
+    let d = |id: &str, name: &str| FoundDevice {
+        id: id.to_string(),
+        name: name.to_string(),
+        rssi: Some(-55),
+        paired: false,
+    };
+
+    // 1. 新旧地址同在：allow_old_id=false 时只选新鲜地址
+    let list = vec![d("old-1", "Mac-M2"), d("new-2", "Mac-M2")];
+    assert_eq!(
+        match_ble_candidate(&list, "Mac-M2", None, "old-1", false),
+        Some(("new-2".into(), "Mac-M2".into()))
+    );
+
+    // 2. 只有旧地址（未换地址）：前 3 秒窗口返回 None，超过窗口允许原址重连
+    let only_old = vec![d("old-1", "Mac-M2")];
+    assert_eq!(
+        match_ble_candidate(&only_old, "Mac-M2", None, "old-1", false),
+        None
+    );
+    assert_eq!(
+        match_ble_candidate(&only_old, "Mac-M2", None, "old-1", true),
+        Some(("old-1".into(), "Mac-M2".into()))
+    );
+
+    // 3. Windows 自定义昵称与系统广播名不同：靠 scan_name 命中
+    let win_list = vec![d("win-new", "DESKTOP-9988")];
+    assert_eq!(
+        match_ble_candidate(
+            &win_list,
+            "张三的台式机",
+            Some("DESKTOP-9988"),
+            "win-old",
+            false
+        ),
+        Some(("win-new".into(), "DESKTOP-9988".into()))
+    );
+
+    // 4. BLE 31 字节广播名截断前缀匹配（且不误配短名）
+    let trunc = vec![d("mac-new", "Alice's MacBook")];
+    assert_eq!(
+        match_ble_candidate(&trunc, "Alice's MacBook Pro", None, "mac-old", false),
+        Some(("mac-new".into(), "Alice's MacBook".into()))
+    );
+    let short_unrelated = vec![d("other", "Al")];
+    assert_eq!(
+        match_ble_candidate(
+            &short_unrelated,
+            "Alice's MacBook Pro",
+            None,
+            "mac-old",
+            true
+        ),
+        None
+    );
+}
+
+#[test]
+fn ble_陈旧端点错误识别覆盖超时与缺特征() {
+    use crate::is_stale_endpoint_failure;
+    assert!(is_stale_endpoint_failure("握手超时：对方未在 20 秒内响应"));
+    assert!(is_stale_endpoint_failure(
+        "BLE 连接超时：卡在步骤3/6（服务发现）"
+    ));
+    assert!(is_stale_endpoint_failure("对方缺少 BlueLink 写入特征"));
+    assert!(is_stale_endpoint_failure("Device is not connected"));
+    assert!(!is_stale_endpoint_failure("连接码不正确"));
+    assert!(!is_stale_endpoint_failure("连接已取消"));
+}

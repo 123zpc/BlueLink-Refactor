@@ -209,8 +209,28 @@ impl PeripheralManager {
             .find_map(|service| service.characteristics.get(&characteristic).map(|c| &c.obj))
             .ok_or_else(|| Error::new(HRESULT(1), "Characteristic not found"))?;
         let notify_async = char.NotifyValueAsync(&vec_to_buffer(value))?;
-        notify_async.await?;
-        return Ok(());
+        let results = notify_async.await?;
+        // BlueLink 补丁（v1.5.3）：WinRT NotifyValueAsync 在无订阅客户端或投递
+        // 失败时仍可能返回 Ok(results)，需逐条检查 GattClientNotificationResult，
+        // 避免 Windows 服务端对已断开的对端持续假装发送成功。
+        let mut count = 0usize;
+        let mut any_ok = false;
+        for res in results {
+            count += 1;
+            if res
+                .Status()
+                .is_ok_and(|s| s == windows::Devices::Bluetooth::GenericAttributeProfile::GattCommunicationStatus::Success)
+            {
+                any_ok = true;
+            }
+        }
+        if count == 0 {
+            return Err(Error::new(HRESULT(1), "No subscribed BLE clients"));
+        }
+        if !any_ok {
+            return Err(Error::new(HRESULT(1), "BLE notification delivery failed"));
+        }
+        Ok(())
     }
 
     fn are_all_services_started(&self) -> windows::core::Result<bool> {

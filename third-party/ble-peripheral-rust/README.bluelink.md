@@ -69,6 +69,10 @@
 3. `src/peripheral/corebluetooth/characteristic_utils.rs`：
    - 仅在描述符非空时调用 `setDescriptors`。
 
+## Windows WinRT 通知结果校验补丁（v1.5.3）
+
+- `src/peripheral/winrt/peripheral_manager.rs`：`update_characteristic` 校验 `NotifyValueAsync().await?` 返回的 `GattClientNotificationResult` 集合——若无任何订阅客户端（`count == 0`）或全部结果均非 `GattCommunicationStatus::Success`，返回明确 `Err` 而不再静默返回 `Ok(())`，使 Windows 服务端能即时察觉对端断链。
+
 ## 未覆盖的同类风险（如实记录）
 
 - 库内部 Linux（bluez）路径未审计，本产品当前以 Windows 与 macOS（Apple Silicon）为主。

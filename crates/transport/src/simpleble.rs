@@ -23,8 +23,8 @@ pub fn simpleble_compiled() -> bool {
 mod imp {
     use super::{FoundDevice, TransportError};
     use crate::ble::{
-        channel_stream, merge_same_name, SliceDecoder, SliceEncoder, StreamEnds, CONNECT_TIMEOUT,
-        INBOX_UUID, OUTBOX_UUID, SERVICE_UUID,
+        channel_stream_with_depth, merge_same_name, SliceDecoder, SliceEncoder, StreamEnds,
+        BLE_OUT_QUEUE_FRAMES, CONNECT_TIMEOUT, INBOX_UUID, OUTBOX_UUID, SERVICE_UUID,
     };
     use crate::Conn;
     use futures_util::StreamExt;
@@ -464,10 +464,11 @@ mod imp {
                 ),
             );
 
-            let (stream, ends) = channel_stream();
+            let (stream, ends) = channel_stream_with_depth(BLE_OUT_QUEUE_FRAMES);
             let StreamEnds {
                 incoming_tx,
-                outgoing_rx,
+                mut outgoing_rx,
+                out_queue,
                 aired_bytes,
             } = ends;
             let session = SessionTx::new(incoming_tx);
@@ -492,16 +493,10 @@ mod imp {
                 }
             });
 
-            // 出站泵：流字节 → std 通道 → 专用线程按 ATT_CHUNK 切片写 INBOX
-            // （simplersble 写是同步 FFI，不能堵异步运行时）。
-            // 写看门狗（v2.6.5，#18）：FFI 写楔死时线程本身掐不断——转发
-            // 任务兼任看门狗：队列里有货且写进度停滞超过 10 秒，判定无线
-            // 电栈楔死，主动断开链路让服务层走故障断开 + 自动重连（重连
-            // 会重新扫描捕获；bad exception 另有适配器重初始化兜底）。
-            // 旧版无任何看门狗：剪贴板大图同步期间双向帧流冻结、双边
-            // 只能靠心跳判死（真机实证 19 秒无入站、总中断约 90 秒）。
-            let (std_tx, std_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-            let mut outgoing_rx = outgoing_rx;
+            // 出站泵：专用线程直接从 OutReceiver 阻塞取帧并按 ATT_CHUNK 切片写 INBOX
+            // （simplersble 写是同步 FFI，不能堵异步运行时；直取 OutReceiver 保留优先级插队与
+            // 取消清队，不再经无界 std::sync::mpsc 吞掉背压）。
+            // 写看门狗（v2.6.5，#18）：写进度停滞超过 10 秒判定无线电栈楔死，主动拆链。
             let now_ms = || {
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -509,50 +504,37 @@ mod imp {
                     .unwrap_or(0)
             };
             let last_progress = Arc::new(std::sync::atomic::AtomicU64::new(now_ms()));
-            let pending_msgs = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let writing_now = Arc::new(AtomicBool::new(false));
+            let pump_done = Arc::new(AtomicBool::new(false));
             {
                 let p_disc = peripheral.clone();
                 let w_session = session.clone();
                 let last_progress_w = last_progress.clone();
-                let pending_w = pending_msgs.clone();
+                let writing_w = writing_now.clone();
+                let done_w = pump_done.clone();
                 tokio::spawn(async move {
                     let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     loop {
-                        tokio::select! {
-                            msg = outgoing_rx.recv() => {
-                                match msg {
-                                    Some((bytes, _slot)) => {
-                                        pending_w.fetch_add(1, Ordering::Relaxed);
-                                        // 入队也算活动（第三方评审采纳）：
-                                        // 看门狗的 10 秒窗口从「最后一片写完
-                                        // 与最后一条入队较晚者」起算，避免连接
-                                        // 空闲久后第一条消息被误判楔死。
-                                        last_progress_w.store(now_ms(), Ordering::Relaxed);
-                                        if std_tx.send(bytes).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    None => break,
-                                }
-                            }
-                            _ = tick.tick() => {
-                                let stalled = pending_w.load(Ordering::Relaxed) > 0
-                                    && now_ms().saturating_sub(last_progress_w.load(Ordering::Relaxed)) > 10_000;
-                                if stalled {
-                                    crate::probe::log(
-                                        "simpleble",
-                                        "出站写进度停滞超过 10 秒（队列有货、帧流不动），判定无线电栈楔死，主动断开链路",
-                                    );
-                                    let p2 = p_disc.clone();
-                                    let _ = tokio::task::spawn_blocking(move || {
-                                        let _ = p2.disconnect();
-                                    })
-                                    .await;
-                                    w_session.close();
-                                    break;
-                                }
-                            }
+                        tick.tick().await;
+                        if done_w.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let stalled = writing_w.load(Ordering::Relaxed)
+                            && now_ms().saturating_sub(last_progress_w.load(Ordering::Relaxed))
+                                > 10_000;
+                        if stalled {
+                            crate::probe::log(
+                                "simpleble",
+                                "出站写进度停滞超过 10 秒（队列有货、帧流不动），判定无线电栈楔死，主动断开链路",
+                            );
+                            let p2 = p_disc.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                let _ = p2.disconnect();
+                            })
+                            .await;
+                            w_session.close();
+                            break;
                         }
                     }
                 });
@@ -562,7 +544,9 @@ mod imp {
             let aired_wr = aired_bytes.clone();
             std::thread::spawn(move || {
                 let mut slicer = SliceEncoder::new();
-                while let Ok(bytes) = std_rx.recv() {
+                while let Some(bytes) = outgoing_rx.blocking_recv() {
+                    last_progress.store(now_ms(), Ordering::Relaxed);
+                    writing_now.store(true, Ordering::Relaxed);
                     let mut failed = false;
                     for data in slicer.encode(&bytes) {
                         let r = if write_command {
@@ -584,18 +568,20 @@ mod imp {
                             }
                         }
                     }
-                    pending_msgs.fetch_sub(1, Ordering::Relaxed);
+                    writing_now.store(false, Ordering::Relaxed);
                     if failed {
                         break;
                     }
                 }
+                pump_done.store(true, Ordering::Relaxed);
                 let _ = p_write.disconnect();
                 w_session.close();
             });
 
-            Ok(Conn::new_with_air(
+            Ok(Conn::new_channel(
                 stream,
                 format!("simpleble:{device_id}"),
+                out_queue,
                 aired_bytes,
             ))
         }
@@ -752,10 +738,11 @@ mod imp {
                             if lock_recovered(&link, "当前链路").is_some() {
                                 continue; // 已有链路，忽略重复订阅
                             }
-                            let (stream, ends) = channel_stream();
+                            let (stream, ends) = channel_stream_with_depth(BLE_OUT_QUEUE_FRAMES);
                             let StreamEnds {
                                 incoming_tx,
                                 mut outgoing_rx,
+                                out_queue,
                                 aired_bytes,
                             } = ends;
                             let session = SessionTx::new(incoming_tx);
@@ -766,7 +753,7 @@ mod imp {
                             let aired_sv = aired_bytes.clone();
                             tokio::spawn(async move {
                                 let mut slicer = SliceEncoder::new();
-                                while let Some((bytes, _slot)) = outgoing_rx.recv().await {
+                                while let Some(bytes) = outgoing_rx.recv().await {
                                     let mut failed = false;
                                     for piece in slicer.encode(&bytes) {
                                         match out_char.set_value(&piece) {
@@ -791,9 +778,10 @@ mod imp {
                             let addr = lock_recovered(&client_addr, "客户端地址")
                                 .clone()
                                 .unwrap_or_else(|| "peer".to_string());
-                            let conn = Conn::new_with_air(
+                            let conn = Conn::new_channel(
                                 stream,
                                 format!("simpleble:{addr}"),
+                                out_queue,
                                 aired_bytes,
                             );
                             if inbound_tx.send(conn).await.is_err() {

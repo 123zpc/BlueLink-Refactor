@@ -679,7 +679,7 @@ async fn bt_connect(
     // 设备 ID 字典序裁决让行/拒绝（见 services 的 handshake）。整个连接
     // 流程（含可能的重试）结束才注销。
     let out_gen = state.node.begin_outbound_attempt(&name).await;
-    let result = bt_connect_once(&state, gen, resolved, &device_id, &code_clean).await;
+    let result = bt_connect_once(&state, gen, resolved, &device_id, &name, &code_clean).await;
     // QA 311：经典 10049 自愈已下沉到 transport 的 connect_blocking
     // 内（SDP 重查 + 显式通道直连阶梯），手动与自动拨号共用；本处
     // 不再重建监听重试——QA 306 旧臂两次实证无效（12-15 日志：重建
@@ -702,9 +702,13 @@ async fn bt_connect(
             let mut retried = None;
             if let Some(central) = state.sble_central.clone() {
                 central.reinit().await;
-                if let Some(fresh_id) = rescan_fresh_id(&state, resolved, &device_id, &name).await {
-                    retried =
-                        Some(bt_connect_once(&state, gen, resolved, &fresh_id, &code_clean).await);
+                if let Some((fresh_id, fresh_name)) =
+                    rescan_fresh_id(&state, resolved, &device_id, &name).await
+                {
+                    retried = Some(
+                        bt_connect_once(&state, gen, resolved, &fresh_id, &fresh_name, &code_clean)
+                            .await,
+                    );
                 }
             }
             match retried {
@@ -729,12 +733,15 @@ async fn bt_connect(
                 &format!("首次连接失败（疑似缓存旧端点：{e}），清缓存并重新扫描后自动重试一次"),
             );
             match rescan_fresh_id(&state, resolved, &device_id, &name).await {
-                Some(fresh_id) => {
+                Some((fresh_id, fresh_name)) => {
                     bluelink_services::log_line(
                         resolved,
-                        &format!("重扫已定位目标新地址 {fresh_id}，开始重试"),
+                        &format!(
+                            "重扫已定位目标新地址 {fresh_id}（广播名 {fresh_name}），开始重试"
+                        ),
                     );
-                    bt_connect_once(&state, gen, resolved, &fresh_id, &code_clean).await
+                    bt_connect_once(&state, gen, resolved, &fresh_id, &fresh_name, &code_clean)
+                        .await
                 }
                 None => {
                     bluelink_services::log_line(resolved, "重扫 8 秒内未再发现目标设备，放弃重试");
@@ -825,6 +832,7 @@ async fn handle_system_wake(
     source: &'static str,
     node: Arc<Node>,
     classic_server: Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>,
+    ble_server: Option<std::sync::Arc<bluelink_transport::ble::BleServer>>,
 ) {
     static LAST_WAKE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
     {
@@ -837,63 +845,128 @@ async fn handle_system_wake(
     bluelink_services::log_line(
         "app",
         &format!(
-            "essential: 系统睡眠唤醒（来源：{source}），2 秒后重建经典蓝牙监听并重启自动重连窗口"
+            "essential: 系统睡眠唤醒（来源：{source}），2 秒后重建经典蓝牙监听、核查 BLE 广播并重启自动重连窗口"
         ),
     );
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     heal_classic_stack(&classic_server);
+    if let Some(srv) = &ble_server {
+        let _ = srv.ensure_advertising(source).await;
+    }
     node.on_system_wake().await;
 }
 
 /// 是否为「缓存旧端点」家族的失败：握手超时（连到不应答的旧端点）、
-/// 握手期连接被关（旧端点残链）、步骤1 等 10 秒仍不在扫描缓存。
+/// 握手期连接被关（旧端点残链）、步骤1 等 10 秒仍不在扫描缓存、
+/// 连接/服务发现/订阅超时或特征缺失（对端重启/地址轮换）。
 /// 都是「地址/缓存过期」的一种表现，清缓存重扫后值得自动重试一次；
 /// 连接码错误、用户取消等不在此列，重试只会再错一次。
 fn is_stale_endpoint_failure(err: &str) -> bool {
-    err.contains("握手超时") || err.contains("不在扫描范围内") || err.contains("连接已关闭")
+    let lower = err.to_lowercase();
+    err.contains("握手超时")
+        || err.contains("不在扫描范围内")
+        || err.contains("连接已关闭")
+        || err.contains("连接超时")
+        || err.contains("缺少 BlueLink")
+        || err.contains("通知发送失败")
+        || lower.contains("not connected")
+        || lower.contains("disconnected")
+        || lower.contains("timed out")
+}
+
+/// BLE 重连/重扫候选匹配（v1.5.3）：按「精确广播名 → 精确设备名 → 忽略大小写 → BLE 31 字节
+/// 截断前缀」优先级挑选目标设备；在 allow_old_id=false 的前 3 秒窗口内，优先避开刚失败的
+/// old_id，确保轮换后的新地址第一时间胜出；3 秒后若只有 old_id 出现（对端未换地址）再采纳。
+fn match_ble_candidate(
+    devices: &[bluelink_transport::ble::FoundDevice],
+    peer_name: &str,
+    scan_name: Option<&str>,
+    old_id: &str,
+    allow_old_id: bool,
+) -> Option<(String, String)> {
+    let mut wanted: Vec<String> = Vec::new();
+    for cand in [scan_name, Some(peer_name)].into_iter().flatten() {
+        let t = cand.trim();
+        if !t.is_empty() && t != "未知设备" && !wanted.iter().any(|w| w == t) {
+            wanted.push(t.to_string());
+        }
+    }
+    if wanted.is_empty() {
+        return None;
+    }
+    let find_pass = |fresh_only: bool| -> Option<(String, String)> {
+        let usable = |d: &&bluelink_transport::ble::FoundDevice| -> bool {
+            let n = d.name.trim();
+            !n.is_empty() && n != "未知设备" && (!fresh_only || d.id != old_id)
+        };
+        // 1. 精确名匹配
+        for w in &wanted {
+            if let Some(d) = devices.iter().filter(usable).find(|d| d.name.trim() == w) {
+                return Some((d.id.clone(), d.name.clone()));
+            }
+        }
+        // 2. 忽略 ASCII 大小写匹配
+        for w in &wanted {
+            if let Some(d) = devices
+                .iter()
+                .filter(usable)
+                .find(|d| d.name.trim().eq_ignore_ascii_case(w))
+            {
+                return Some((d.id.clone(), d.name.clone()));
+            }
+        }
+        // 3. BLE 31 字节广播名截断前缀匹配（两端至少 4 字符，避免短词误配）
+        for w in &wanted {
+            let w_low = w.to_lowercase();
+            if w_low.chars().count() < 4 {
+                continue;
+            }
+            if let Some(d) = devices.iter().filter(usable).find(|d| {
+                let dn = d.name.trim().to_lowercase();
+                dn.chars().count() >= 4 && (dn.starts_with(&w_low) || w_low.starts_with(&dn))
+            }) {
+                return Some((d.id.clone(), d.name.clone()));
+            }
+        }
+        None
+    };
+
+    if let Some(hit) = find_pass(true) {
+        return Some(hit);
+    }
+    if allow_old_id {
+        return find_pass(false);
+    }
+    None
 }
 
 /// 清缓存 + 强制重新扫描，按设备名找回目标的新鲜条目（最长等 8 秒）。
 /// BLE 与 SimpleBLE 各走自己的中心端；经典蓝牙不经此路（无此缓存问题）。
+/// 扫前先 stop_scan 刷新会话、留 600ms 让新鲜广播落地、找到或超时后必 stop_scan 释放无线电。
 async fn rescan_fresh_id(
     state: &AppState,
     resolved: &str,
     old_id: &str,
     name: &str,
-) -> Option<String> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+) -> Option<(String, String)> {
     match resolved {
         "simpleble" => {
             let central = state.sble_central.clone()?;
+            let _ = central.stop_scan().await;
             central.forget_device(old_id).await;
             let _ = central.start_scan().await;
-            loop {
-                if let Ok(devices) = central.list_found().await {
-                    if let Some(d) = devices.iter().find(|d| d.name == name) {
-                        return Some(d.id.clone());
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
+            let hit = poll_ble_candidate(8, name, None, old_id, || central.list_found()).await;
+            let _ = central.stop_scan().await;
+            hit
         }
         _ => {
             let central = state.central.clone()?;
+            let _ = central.stop_scan().await;
             central.forget_device(old_id).await;
             let _ = central.start_scan().await;
-            loop {
-                if let Ok(devices) = central.list_found().await {
-                    if let Some(d) = devices.iter().find(|d| d.name == name) {
-                        return Some(d.id.clone());
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return None;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            }
+            let hit = poll_ble_candidate(8, name, None, old_id, || central.list_found()).await;
+            let _ = central.stop_scan().await;
+            hit
         }
     }
 }
@@ -905,13 +978,17 @@ async fn bt_connect_once(
     gen: u64,
     resolved: &str,
     device_id: &str,
+    scan_name: &str,
     code_clean: &str,
 ) -> Result<String, String> {
-    // 自动重连路线登记（v2.6.2）：attach 成功时被服务层消费为回拨
+    // 自动重连路线登记（v2.6.2 / v1.5.3 附带广播名）：attach 成功时被服务层消费为回拨
     // 目标；连接失败则留着也无妨（下次 attach 前会被覆盖）。
     state
         .node
-        .set_pending_route(format!("bt:{resolved}:{device_id}"))
+        .set_pending_route_with_scan_name(
+            format!("bt:{resolved}:{device_id}"),
+            Some(scan_name.to_string()),
+        )
         .await;
     let conn = match resolved {
         "classic" => {
@@ -930,6 +1007,8 @@ async fn bt_connect_once(
                 .sble_central
                 .clone()
                 .ok_or_else(|| ble_absent_err(state, "SimpleBLE 不可用"))?;
+            // 连前停扫释放 BLE 无线电时隙，减少 Mac ↔ Windows 连接超时与掉线
+            let _ = central.stop_scan().await;
             central.connect(device_id).await.map_err(|e| {
                 let m = format!("SimpleBLE 连接失败：{e}");
                 bluelink_services::log_line("app", &m);
@@ -941,6 +1020,8 @@ async fn bt_connect_once(
                 .central
                 .clone()
                 .ok_or_else(|| ble_absent_err(state, "蓝牙不可用"))?;
+            // 连前停扫释放 BLE 无线电时隙，减少 Mac ↔ Windows 连接超时与掉线
+            let _ = central.stop_scan().await;
             central.connect(device_id).await.map_err(|e| {
                 let m = format!("蓝牙连接失败：{e}");
                 bluelink_services::log_line("app", &m);
@@ -971,11 +1052,10 @@ async fn bt_connect_once(
     Ok(peer.name)
 }
 
-/// 自动重连拨号器（v2.6.2）：服务层在意外断线时回调。按 attach 时
+/// 自动重连拨号器（v2.6.2 / v1.5.3 加固）：服务层在意外断线时回调。按 attach 时
 /// 登记的路线重新拨号——"tcp:<addr>" 走局域网（开发者模式测试路），
-/// "bt:<kind>:<扫描id>" 走对应蓝牙中心端；BLE/SimpleBLE 首次失败时
-/// 按「缓存旧端点」家族处理：清缓存、按设备名重扫找回、重试一次
-/// （与 bt_connect 的手动路径同策略）。握手沿用连接码校验（attach）。
+/// "bt:<kind>:<扫描id>" 走对应蓝牙中心端；BLE/SimpleBLE 先停扫清旧缓存、重扫按名捕获
+/// 新鲜地址、再停扫建链，全程纳入双边同连仲裁并在拿到新地址后刷新回拨路线。
 fn make_reconnect_dialer(
     central: Option<std::sync::Arc<bluelink_transport::ble::BleCentral>>,
     classic: Option<std::sync::Arc<bluelink_transport::classic::ClassicCentral>>,
@@ -983,9 +1063,15 @@ fn make_reconnect_dialer(
     // QA 311：10049 自愈已下沉 transport，拨号器不再重建监听；
     // 参数保留（调用方仍传），以下划线标明未使用。
     _classic_server: Option<std::sync::Arc<bluelink_transport::classic::ClassicServer>>,
+    ble_server: Option<std::sync::Arc<bluelink_transport::ble::BleServer>>,
 ) -> bluelink_services::ReconnectDialer {
     std::sync::Arc::new(move |node, target, gen| {
-        let (central, classic, sble) = (central.clone(), classic.clone(), sble.clone());
+        let (central, classic, sble, ble_server) = (
+            central.clone(),
+            classic.clone(),
+            sble.clone(),
+            ble_server.clone(),
+        );
         Box::pin(async move {
             // QA 318：拨号前再核对一次——循环里 is_connected 检查与拨号
             // 之间仍有窗口，入站可能刚连上；已连接时不拨号。循环收到
@@ -993,22 +1079,33 @@ fn make_reconnect_dialer(
             if node.is_connected().await {
                 return Err("已连接，无需重拨".to_string());
             }
-            // QA 311：经典 10049 自愈已下沉到 transport 的
-            // connect_blocking 内（SDP 重查 + 显式通道直连阶梯），
-            // 自动重连拨号共用；本处不再重建监听重试（QA 306 旧臂
-            // 两次实证无效，见 12-15 日志）。
-            let conn = match dial_reconnect_route(&central, &classic, &sble, &target).await {
-                Ok(c) => c,
-                Err(e) => return Err(e),
-            };
-            if !node.reconnect_should_continue(gen) {
-                drop(conn);
-                return Err("重连已被取消".to_string());
+            // v1.5.3：断线重连期间顺手核查本机 BLE 广播是否活着，
+            // 防止对端尝试反向连回时因本机广播曾被系统暂停而扫不到。
+            if let Some(srv) = &ble_server {
+                let _ = srv.ensure_advertising("自动重连前检查").await;
             }
-            node.attach(conn, false, &target.code)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(())
+            // 纳入双边同连仲裁（与手动 bt_connect 同口径），双端同时重连时确定让行不打架
+            let out_gen = node.begin_outbound_attempt(&target.name).await;
+            let dial_res = async {
+                let (conn, fresh_route) =
+                    dial_reconnect_route(&central, &classic, &sble, &target).await?;
+                if !node.reconnect_should_continue(gen) {
+                    drop(conn);
+                    return Err("重连已被取消".to_string());
+                }
+                // 重扫拿到新鲜地址/广播名时刷新回拨目标，下次断线不再死抱陈旧旧 ID
+                if let Some((route, scan_name)) = fresh_route {
+                    node.set_pending_route_with_scan_name(route, scan_name)
+                        .await;
+                }
+                node.attach(conn, false, &target.code)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            .await;
+            node.end_outbound_attempt(out_gen).await;
+            dial_res
         })
     })
 }
@@ -1018,11 +1115,12 @@ async fn dial_reconnect_route(
     classic: &Option<std::sync::Arc<bluelink_transport::classic::ClassicCentral>>,
     sble: &Option<std::sync::Arc<bluelink_transport::simpleble::SbleCentral>>,
     target: &bluelink_services::ReconnectTarget,
-) -> Result<bluelink_transport::Conn, String> {
+) -> Result<(bluelink_transport::Conn, Option<(String, Option<String>)>), String> {
     if let Some(addr) = target.route.strip_prefix("tcp:") {
-        return bluelink_transport::connect_tcp(addr)
+        let conn = bluelink_transport::connect_tcp(addr)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        return Ok((conn, None));
     }
     let rest = target
         .route
@@ -1034,18 +1132,31 @@ async fn dial_reconnect_route(
     match kind {
         "classic" => {
             let c = classic.clone().ok_or("经典蓝牙不可用")?;
-            c.connect(id).await.map_err(|e| e.to_string())
+            let conn = c.connect(id).await.map_err(|e| e.to_string())?;
+            Ok((conn, None))
         }
         "simpleble" => {
             let c = sble.clone().ok_or("SimpleBLE 不可用")?;
-            // #19 捕获先行：先弃缓存句柄、重新扫描按名捕获新鲜条目再连，
-            // 不许拿缓存旧句柄硬连（旧顺序先连后兜底，撞坏句柄白等一轮）。
+            // #19 / v1.5.3 捕获先行：先停扫清旧缓存、重启扫描捕获新鲜条目、停扫后再连，
+            // 绝不带扫描抢占无线电、也不拿缓存旧句柄硬连。
+            let _ = c.stop_scan().await;
             c.forget_device(id).await;
             let _ = c.start_scan().await;
-            let fresh = poll_found_by_name(10, &target.name, || c.list_found()).await;
-            let first_id = fresh.as_deref().unwrap_or(id);
-            match c.connect(first_id).await {
-                Ok(conn) => Ok(conn),
+            let fresh =
+                poll_ble_candidate(10, &target.name, target.scan_name.as_deref(), id, || {
+                    c.list_found()
+                })
+                .await;
+            let _ = c.stop_scan().await;
+            let (first_id, fresh_meta) = match fresh {
+                Some((fid, fname)) => (
+                    fid.clone(),
+                    Some((format!("bt:simpleble:{fid}"), Some(fname))),
+                ),
+                None => (id.to_string(), None),
+            };
+            match c.connect(&first_id).await {
+                Ok(conn) => Ok((conn, fresh_meta)),
                 Err(e) if e.to_string().to_lowercase().contains("bad exception") => {
                     // #18：bad exception = 适配器状态损坏，先重初始化再捕获重连
                     bluelink_services::log_line(
@@ -1054,9 +1165,20 @@ async fn dial_reconnect_route(
                     );
                     c.reinit().await;
                     let _ = c.start_scan().await;
-                    let fresh2 = poll_found_by_name(10, &target.name, || c.list_found()).await;
+                    let fresh2 = poll_ble_candidate(
+                        10,
+                        &target.name,
+                        target.scan_name.as_deref(),
+                        id,
+                        || c.list_found(),
+                    )
+                    .await;
+                    let _ = c.stop_scan().await;
                     match fresh2 {
-                        Some(fid) => c.connect(&fid).await.map_err(|e| e.to_string()),
+                        Some((fid, fname)) => {
+                            let conn = c.connect(&fid).await.map_err(|e| e.to_string())?;
+                            Ok((conn, Some((format!("bt:simpleble:{fid}"), Some(fname)))))
+                        }
                         None => Err("重初始化后重扫未找到目标设备".to_string()),
                     }
                 }
@@ -1065,18 +1187,37 @@ async fn dial_reconnect_route(
         }
         _ => {
             let c = central.clone().ok_or("蓝牙不可用")?;
-            // #19 捕获先行（同 SimpleBLE 路）：弃缓存、重扫按名捕获再连。
+            // #19 / v1.5.3 捕获先行：停扫 → 退订并标记旧 ID 陈旧 → 重启扫描 →
+            // 优先捕获新鲜地址 → 停扫释放无线电 → 建立全新 GATT 连接。
+            let _ = c.stop_scan().await;
             c.forget_device(id).await;
             let _ = c.start_scan().await;
-            let fresh = poll_found_by_name(10, &target.name, || c.list_found()).await;
-            let first_id = fresh.as_deref().unwrap_or(id);
-            c.connect(first_id).await.map_err(|e| e.to_string())
+            let fresh =
+                poll_ble_candidate(10, &target.name, target.scan_name.as_deref(), id, || {
+                    c.list_found()
+                })
+                .await;
+            let _ = c.stop_scan().await;
+            let (first_id, fresh_meta) = match fresh {
+                Some((fid, fname)) => (fid.clone(), Some((format!("bt:ble:{fid}"), Some(fname)))),
+                None => (id.to_string(), None),
+            };
+            let conn = c.connect(&first_id).await.map_err(|e| e.to_string())?;
+            Ok((conn, fresh_meta))
         }
     }
 }
 
-/// 在给定秒数内轮询扫描结果，按设备名找新鲜条目（重连兜底用）。
-async fn poll_found_by_name<F, Fut>(secs: u64, name: &str, mut list: F) -> Option<String>
+/// 在给定秒数内轮询扫描结果，按广播名/设备名捕获新鲜条目（重连与清缓存重试共用）：
+/// 先静待 600ms 让真实新广播落地（避免第 0ms 抓到 btleplug 未淘汰的旧缓存）；
+/// 前 3 秒仅接受非 old_id 的新鲜地址，超过 3 秒仍未见新地址再允许回落原地址（未换地址场景）。
+async fn poll_ble_candidate<F, Fut>(
+    secs: u64,
+    peer_name: &str,
+    scan_name: Option<&str>,
+    old_id: &str,
+    mut list: F,
+) -> Option<(String, String)>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<
@@ -1086,17 +1227,23 @@ where
         >,
     >,
 {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(secs);
+    let fresh_only_until = started + std::time::Duration::from_secs(3);
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     loop {
+        let allow_old_id = std::time::Instant::now() >= fresh_only_until;
         if let Ok(devices) = list().await {
-            if let Some(d) = devices.iter().find(|d| d.name == name) {
-                return Some(d.id.clone());
+            if let Some(hit) =
+                match_ble_candidate(&devices, peer_name, scan_name, old_id, allow_old_id)
+            {
+                return Some(hit);
             }
         }
         if std::time::Instant::now() >= deadline {
             return None;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     }
 }
 
@@ -4827,6 +4974,7 @@ fn main() {
                     classic_central.clone(),
                     sble_central.clone(),
                     classic_server.clone(),
+                    server.clone(),
                 );
                 let node_reg = node.clone();
                 tauri::async_runtime::spawn(async move {
@@ -4855,12 +5003,14 @@ fn main() {
             {
                 let node_wake = node.clone();
                 let classic_wake = classic_server.clone();
+                let ble_wake = server.clone();
                 let wake_handler: std::sync::Arc<dyn Fn(&'static str) + Send + Sync> =
                     std::sync::Arc::new(move |source: &'static str| {
                         let node_wake = node_wake.clone();
                         let classic_wake = classic_wake.clone();
+                        let ble_wake = ble_wake.clone();
                         tauri::async_runtime::spawn(async move {
-                            handle_system_wake(source, node_wake, classic_wake).await;
+                            handle_system_wake(source, node_wake, classic_wake, ble_wake).await;
                         });
                     });
                 #[cfg(windows)]

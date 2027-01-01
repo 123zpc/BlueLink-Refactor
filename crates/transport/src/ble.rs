@@ -45,66 +45,298 @@ fn ble_err<E: std::fmt::Display>(e: E) -> TransportError {
 
 // ================= 通道字节流 =================
 
+/// 经典蓝牙 / 默认出站队列深度（帧数）：有界是刻意的（v2.6.2）——旧版无界队列把
+/// 「已交给传输层」冒充「已发出」，慢链路上实际还在空中慢慢滴灌时发送端就报 100%。
+/// 有界后发送端在队列满时自然等待（背压），深度 8 足够喂饱经典蓝牙 RFCOMM 写泵。
+pub const OUT_QUEUE_FRAMES: usize = 8;
+
+/// BLE / SimpleBLE 专用出站队列深度（v1.5.3）：BLE 逐 200B ATT 包同步写出，
+/// 1 帧在飞 + 2 帧排队已完全不会饿死写泵，同时大幅压缩出站滞留与取消响应尾巴。
+pub const BLE_OUT_QUEUE_FRAMES: usize = 3;
+
+struct OutBulkItem {
+    bytes: Vec<u8>,
+    /// 属于某条文件传输的批量帧（FileChunk / FileDone）：取消该传输时可原地丢弃。
+    transfer_id: Option<String>,
+}
+
+struct OutQueueState {
+    /// 高优先级控制队列（FileCancel / Ping / Pong / Goodbye / ChatText 等）：
+    /// 永远先于 bulk 出队，且不受 bulk 队列深度背压阻塞。
+    urgent: VecDeque<Vec<u8>>,
+    /// 普通/批量 FIFO 队列（FileOffer / FileChunk / FileDone 等）：
+    /// 严格保序，绝不让 FileDone 超越同文件的 FileChunk。
+    bulk: VecDeque<OutBulkItem>,
+    /// 当前在队列中 + 泵正在发送的 bulk 帧总数（精确背压计数）。
+    bulk_in_flight: usize,
+    closed: bool,
+}
+
+/// 通道传输共用的优先级 + 可按传输 ID 清理的出站队列（v1.5.3）。
+/// 由 Conn（直写高优/带 transfer_id 批量帧 + 取消清队）、ChannelStream（AsyncWrite 兜底）
+/// 与平台写泵（OutReceiver）三方共享。
+pub struct OutQueue {
+    state: std::sync::Mutex<OutQueueState>,
+    rx_notify: tokio::sync::Notify,
+    slot_notify: tokio::sync::Notify,
+    rx_cond: std::sync::Condvar,
+    max_bulk: usize,
+}
+
+impl OutQueue {
+    pub fn new(max_bulk: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(OutQueueState {
+                urgent: VecDeque::new(),
+                bulk: VecDeque::new(),
+                bulk_in_flight: 0,
+                closed: false,
+            }),
+            rx_notify: tokio::sync::Notify::new(),
+            slot_notify: tokio::sync::Notify::new(),
+            rx_cond: std::sync::Condvar::new(),
+            max_bulk: max_bulk.max(1),
+        }
+    }
+
+    /// 入队高优先级控制帧：不等待 bulk 槽位、直接插队到所有未发文件分片之前。
+    /// `written_bytes` 在锁内与入队原子累加，保证 outbound_lag 永不滞后。
+    pub(crate) fn push_urgent(
+        &self,
+        bytes: Vec<u8>,
+        written_bytes: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<(), TransportError> {
+        let len = bytes.len() as u64;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return Err(TransportError::Closed);
+            }
+            st.urgent.push_back(bytes);
+            if let Some(w) = written_bytes {
+                w.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        self.rx_notify.notify_one();
+        self.rx_cond.notify_one();
+        Ok(())
+    }
+
+    /// 入队普通/批量帧（带背压、可取消安全）：在拿到 bulk 槽位前如果 future 被
+    /// `tokio::select!` 丢弃，0 字节入队、绝不撕帧。
+    pub(crate) async fn push_bulk(
+        &self,
+        bytes: Vec<u8>,
+        transfer_id: Option<String>,
+        written_bytes: Option<&std::sync::atomic::AtomicU64>,
+    ) -> Result<(), TransportError> {
+        let len = bytes.len() as u64;
+        let mut payload = Some((bytes, transfer_id));
+        loop {
+            let notified = self.slot_notify.notified();
+            tokio::pin!(notified);
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.closed {
+                    return Err(TransportError::Closed);
+                }
+                if st.bulk_in_flight < self.max_bulk {
+                    let (bytes, transfer_id) = payload
+                        .take()
+                        .expect("payload 仅在入队成功时取一次，不可能为 None");
+                    st.bulk.push_back(OutBulkItem { bytes, transfer_id });
+                    st.bulk_in_flight += 1;
+                    if let Some(w) = written_bytes {
+                        w.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    drop(st);
+                    self.rx_notify.notify_one();
+                    self.rx_cond.notify_one();
+                    return Ok(());
+                }
+                // 在释放锁前登记唤醒，杜绝漏唤醒竞态
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
+    }
+
+    /// 立刻丢弃出站队列中属于 `transfer_id` 的所有尚未发送的批量帧（FileChunk / FileDone），
+    /// 并归还其占用的背压槽位。返回 `(丢弃帧数, 丢弃总字节数)`，调用方据此同步抵消 outbound_lag。
+    pub(crate) fn purge_transfer(&self, transfer_id: &str) -> (usize, u64) {
+        let mut removed_frames = 0usize;
+        let mut removed_bytes = 0u64;
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut kept = VecDeque::with_capacity(st.bulk.len());
+            while let Some(item) = st.bulk.pop_front() {
+                if item.transfer_id.as_deref() == Some(transfer_id) {
+                    removed_frames += 1;
+                    removed_bytes += item.bytes.len() as u64;
+                } else {
+                    kept.push_back(item);
+                }
+            }
+            st.bulk = kept;
+            if removed_frames > 0 {
+                st.bulk_in_flight = st.bulk_in_flight.saturating_sub(removed_frames);
+            }
+        }
+        if removed_frames > 0 {
+            self.slot_notify.notify_waiters();
+        }
+        (removed_frames, removed_bytes)
+    }
+
+    /// 关闭出站队列：唤醒所有读写等待者；泵排空已入队帧后读到 None 拆链。
+    pub(crate) fn close(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.closed = true;
+        }
+        self.rx_notify.notify_waiters();
+        self.slot_notify.notify_waiters();
+        self.rx_cond.notify_all();
+    }
+
+    fn release_bulk_slot(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.bulk_in_flight = st.bulk_in_flight.saturating_sub(1);
+        }
+        self.slot_notify.notify_waiters();
+    }
+}
+
+/// 泵从 OutReceiver 取出的一帧出站数据：bulk 帧携带 RAII 槽位守卫，
+/// 在泵写完本帧（或中途退出）自动归还背压槽位，不泄漏。
+pub(crate) struct OutFrame {
+    bytes: Vec<u8>,
+    bulk_queue: Option<Arc<OutQueue>>,
+}
+
+impl std::ops::Deref for OutFrame {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.bytes
+    }
+}
+
+impl Drop for OutFrame {
+    fn drop(&mut self) {
+        if let Some(q) = self.bulk_queue.take() {
+            q.release_bulk_slot();
+        }
+    }
+}
+
+/// 平台写泵的接收端：永远优先弹出 urgent 控制帧，再按 FIFO 弹出 bulk 帧。
+pub(crate) struct OutReceiver {
+    queue: Arc<OutQueue>,
+}
+
+impl OutReceiver {
+    pub(crate) async fn recv(&mut self) -> Option<OutFrame> {
+        loop {
+            let notified = self.queue.rx_notify.notified();
+            tokio::pin!(notified);
+            {
+                let mut st = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(bytes) = st.urgent.pop_front() {
+                    return Some(OutFrame {
+                        bytes,
+                        bulk_queue: None,
+                    });
+                }
+                if let Some(item) = st.bulk.pop_front() {
+                    return Some(OutFrame {
+                        bytes: item.bytes,
+                        bulk_queue: Some(self.queue.clone()),
+                    });
+                }
+                if st.closed {
+                    return None;
+                }
+                notified.as_mut().enable();
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg_attr(not(any(windows, feature = "simpleble")), allow(dead_code))]
+    pub(crate) fn blocking_recv(&mut self) -> Option<OutFrame> {
+        let mut st = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(bytes) = st.urgent.pop_front() {
+                return Some(OutFrame {
+                    bytes,
+                    bulk_queue: None,
+                });
+            }
+            if let Some(item) = st.bulk.pop_front() {
+                return Some(OutFrame {
+                    bytes: item.bytes,
+                    bulk_queue: Some(self.queue.clone()),
+                });
+            }
+            if st.closed {
+                return None;
+            }
+            st = self
+                .queue
+                .rx_cond
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// 字节流的平台侧端点：平台层把收到的字节推进 incoming_tx，把 outgoing_rx 的字节发出去。
 /// 字段对 crate 内开放：经典蓝牙（classic 模块）的 socket 泵同样走这套通道流。
-/// outgoing 的每条消息附带一个出站队列许可（见 OUT_QUEUE_FRAMES）：泵取走
-/// 消息时许可随消息一起被丢弃、槽位归还，写端由此获得背压。
 pub struct StreamEnds {
     pub(crate) incoming_tx: mpsc::Sender<Vec<u8>>,
-    pub(crate) outgoing_rx: mpsc::UnboundedReceiver<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>,
+    pub(crate) outgoing_rx: OutReceiver,
+    pub(crate) out_queue: Arc<OutQueue>,
     /// 空中字节计数（v2.6.5，#12）：泵每把一片字节真正交给无线电/套接字
     /// 就累加一片长度。Conn 以「已写字节 − 空中字节」算出站滞留量，
     /// 服务层据此判定发送队列是否真正排空——旧版 Conn::send 返回只代表
-    /// 字节进了 8 帧深的队列，发送端把还在空中的尾巴误报成「校验中」。
+    /// 字节进了队列，发送端把还在空中的尾巴误报成「校验中」。
     pub(crate) aired_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// 出站队列深度（帧数）：有界是刻意的（v2.6.2）——旧版无界队列把
-/// 「已交给传输层」冒充「已发出」，BLE 上 42KB 的图实际还在空中慢慢
-/// 滴灌时发送端就报了 100%、把整段传输尾巴误标成「等待校验」。
-/// 有界后 Conn::send 在队列满时自然等待（背压），进度与状态才诚实；
-/// 深度 8 足够让泵不饿死，又把「排队未发」压在最多 8 帧内。
-/// 实现：tokio mpsc 没有 poll_reserve，改走信号量——写端先拿许可再
-/// 入队，许可随消息旅行、泵取走消息时释放。
-pub const OUT_QUEUE_FRAMES: usize = 8;
-
-/// 基于 mpsc 通道的字节流：一端交给 Conn 当 AsyncRead/AsyncWrite，
-/// 另一端（StreamEnds）由 BLE 平台泵任务驱动。字节边界不保留，与 TCP 流语义一致。
-/// 等待出站槽位的 acquire future 类型（clippy type_complexity 要求别名）。
-type AcquireFuture = std::pin::Pin<
-    Box<
-        dyn std::future::Future<
-                Output = Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::AcquireError>,
-            > + Send,
-    >,
->;
+/// 基于内部通道的字节流：一端交给 Conn 当 AsyncRead/AsyncWrite，
+/// 另一端（StreamEnds）由 BLE/经典平台泵任务驱动。字节边界不保留，与 TCP 流语义一致。
+type PushFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize, std::io::Error>> + Send>>;
 
 pub struct ChannelStream {
     incoming: mpsc::Receiver<Vec<u8>>,
     read_buf: VecDeque<u8>,
-    /// 写端发送通道；shutdown 时置 None 关掉，平台出站泵随之结束并拆链。
-    outgoing: Option<mpsc::UnboundedSender<(Vec<u8>, tokio::sync::OwnedSemaphorePermit)>>,
-    /// 出站队列槽位信号量（与泵共享同一实例）。
-    out_slots: Arc<tokio::sync::Semaphore>,
-    /// 正在等待槽位的 acquire future（poll_write 跨调用保留，负责登记唤醒）。
-    out_acquire: Option<AcquireFuture>,
+    out_queue: Arc<OutQueue>,
+    out_push: Option<PushFuture>,
 }
 
 pub fn channel_stream() -> (ChannelStream, StreamEnds) {
+    channel_stream_with_depth(OUT_QUEUE_FRAMES)
+}
+
+pub fn channel_stream_with_depth(max_bulk: usize) -> (ChannelStream, StreamEnds) {
     let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(128);
-    let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let slots = Arc::new(tokio::sync::Semaphore::new(OUT_QUEUE_FRAMES));
+    let out_queue = Arc::new(OutQueue::new(max_bulk));
     (
         ChannelStream {
             incoming: in_rx,
             read_buf: VecDeque::new(),
-            outgoing: Some(out_tx),
-            out_slots: slots,
-            out_acquire: None,
+            out_queue: out_queue.clone(),
+            out_push: None,
         },
         StreamEnds {
             incoming_tx: in_tx,
-            outgoing_rx: out_rx,
+            outgoing_rx: OutReceiver {
+                queue: out_queue.clone(),
+            },
+            out_queue,
             aired_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         },
     )
@@ -144,50 +376,31 @@ impl AsyncWrite for ChannelStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        // 有界队列背压：先等一个出站槽位（future 登记唤醒、队列有空位
-        // 时自动续写），拿到许可才把字节连同许可一起入队；泵取走消息
-        // 时许可被丢弃、槽位归还。发送方由此被真实发送节奏节速。
-        if self.outgoing.is_none() {
-            return Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "蓝牙发送通道已关闭",
-            )));
+        // 兜底 AsyncWrite 路径（供直接用 Conn::new(ChannelStream) 的测试复用）：
+        // 生产 Conn::new_channel 直接走 OutQueue::push_urgent / push_bulk。
+        if self.out_push.is_none() {
+            let q = self.out_queue.clone();
+            let data = buf.to_vec();
+            let len = data.len();
+            self.out_push = Some(Box::pin(async move {
+                q.push_bulk(data, None, None)
+                    .await
+                    .map(|()| len)
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "蓝牙发送通道已关闭")
+                    })
+            }));
         }
-        if self.out_acquire.is_none() {
-            let slots = self.out_slots.clone();
-            self.out_acquire = Some(Box::pin(async move { slots.acquire_owned().await }));
-        }
-        let permit = {
-            let fut = self
-                .out_acquire
-                .as_mut()
-                .expect("out_acquire 刚在上方判空赋值，不可能为 None");
-            match fut.as_mut().poll(cx) {
-                Poll::Ready(Ok(p)) => {
-                    self.out_acquire = None;
-                    p
-                }
-                Poll::Ready(Err(_)) => {
-                    self.out_acquire = None;
-                    return Poll::Ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "蓝牙发送通道已关闭",
-                    )));
-                }
-                Poll::Pending => return Poll::Pending,
+        let fut = self
+            .out_push
+            .as_mut()
+            .expect("out_push 刚在上方判空赋值，不可能为 None");
+        match fut.as_mut().poll(cx) {
+            Poll::Ready(res) => {
+                self.out_push = None;
+                Poll::Ready(res)
             }
-        };
-        match self
-            .outgoing
-            .as_ref()
-            .expect("outgoing 已在入口处判非空，不可能为 None")
-            .send((buf.to_vec(), permit))
-        {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(_) => Poll::Ready(Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "蓝牙发送通道已关闭",
-            ))),
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -195,9 +408,9 @@ impl AsyncWrite for ChannelStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         // 关掉发送通道：平台出站泵读到通道结束即拆链（BLE 断开、经典关 socket）
-        self.outgoing = None;
+        self.out_queue.close();
         Poll::Ready(Ok(()))
     }
 }
@@ -421,6 +634,17 @@ pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// 「未知设备」（名字还没随扫描响应到达）不参与合并：无法证明它们与某个
 /// 已命名设备是同一台，贸然合并可能把第二台真设备藏掉；名字到达后自然并入。
 pub fn merge_same_name(devices: Vec<FoundDevice>) -> Vec<FoundDevice> {
+    merge_same_name_prefer_fresh(devices, &std::collections::HashSet::new())
+}
+
+/// 同名设备合并（带陈旧 ID 避让，v1.5.3）：与 merge_same_name 同规，
+/// 但若其中一个条目在 stale_ids 中（刚断线/刚失败过的旧地址），
+/// 即使它缓存着更高的旧 RSSI，也一律让位给非 stale 的新鲜条目，
+/// 防止 btleplug 未淘汰的旧缓存地址把对端轮换出的新地址吞掉。
+pub(crate) fn merge_same_name_prefer_fresh(
+    devices: Vec<FoundDevice>,
+    stale_ids: &std::collections::HashSet<String>,
+) -> Vec<FoundDevice> {
     let mut out: Vec<FoundDevice> = Vec::with_capacity(devices.len());
     for d in devices {
         if d.name == "未知设备" {
@@ -429,13 +653,19 @@ pub fn merge_same_name(devices: Vec<FoundDevice>) -> Vec<FoundDevice> {
         }
         match out.iter_mut().find(|e| e.name == d.name) {
             Some(slot) => {
-                // 信号更强的身份接替代表（含代表尚无信号的情况）；paired 取并集
-                let stronger = match (d.rssi, slot.rssi) {
-                    (Some(a), Some(b)) => a > b,
-                    (Some(_), None) => true,
-                    _ => false,
+                let slot_stale = stale_ids.contains(&slot.id);
+                let cand_stale = stale_ids.contains(&d.id);
+                let replace = if slot_stale != cand_stale {
+                    !cand_stale
+                } else {
+                    // 同为新鲜或同为陈旧时，信号更强的身份接替代表（含代表尚无信号的情况）
+                    match (d.rssi, slot.rssi) {
+                        (Some(a), Some(b)) => a > b,
+                        (Some(_), None) => true,
+                        _ => false,
+                    }
                 };
-                if stronger {
+                if replace {
                     slot.id = d.id;
                     slot.rssi = d.rssi;
                 }
@@ -553,6 +783,29 @@ pub struct BleCentral {
     /// 不许按信号实时重排（用户真机实证：按 RSSI 每秒重排时列表上下抖动剧烈）。
     /// btleplug 的 peripherals() 顺序本身不稳定，必须自己记序。
     seen_order: std::sync::Mutex<Vec<String>>,
+    /// 刚被 forget_device 标记为陈旧的平台 ID（60 秒窗口内有效）：
+    /// 合并同名设备时，陈旧 ID 一律让位给新鲜地址，防止 btleplug 缓存的旧强信号吞掉新地址。
+    stale_ids: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+}
+
+/// 清理可能残留的 BLE GATT 连接（v1.5.3）：先尽力退订 OUTBOX CCCD（让对端外设几十毫秒内
+/// 收到 Unsubscribed 并重置会话，即使双端已配对/共享 ACL 也能即时感知），再断开链路，
+/// 并给系统蓝牙栈留 250ms 释放句柄，避免紧接着的重连撞上未释放的旧状态。
+async fn teardown_ble_peripheral(p: &CentralPeripheral, tag: &str) {
+    if let Some(outbox) = p
+        .characteristics()
+        .into_iter()
+        .find(|c| c.uuid == OUTBOX_UUID)
+    {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            p.unsubscribe(&outbox),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), p.disconnect()).await;
+    crate::probe::log("ble", tag);
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 }
 
 /// 取得本机第一个蓝牙适配器；没有适配器时返回明确错误。
@@ -566,6 +819,7 @@ pub async fn ble_central() -> Result<BleCentral, TransportError> {
     Ok(BleCentral {
         adapter,
         seen_order: std::sync::Mutex::new(Vec::new()),
+        stale_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
     })
 }
 
@@ -636,25 +890,33 @@ impl BleCentral {
             let idx = |id: &str| order.iter().position(|x| x == id).unwrap_or(usize::MAX);
             out.sort_by_key(|d| idx(&d.id));
         }
-        Ok(merge_same_name(out))
+        let stale_set: std::collections::HashSet<String> = {
+            let mut stale = self.stale_ids.lock().unwrap_or_else(|e| e.into_inner());
+            let cutoff = std::time::Duration::from_secs(60);
+            stale.retain(|_, ts| ts.elapsed() < cutoff);
+            stale.keys().cloned().collect()
+        };
+        Ok(merge_same_name_prefer_fresh(out, &stale_set))
     }
 
-    /// 清掉一台设备的缓存状态（v2.6.1）：断开可能残留的僵尸 GATT 连接、
-    /// 并把设备移出首次发现序。背景：对端进程重启后其广播地址/栈状态
-    /// 已变，本机缓存里的旧 Peripheral 仍能在系统层「连上」，但对端应用
-    /// 层毫无知觉（服务端零入站），握手必然超时——重试前必须先断掉这条
-    /// 僵尸链路并配合重新扫描拿新地址。btleplug 没有缓存淘汰 API，
-    /// disconnect + 忘掉排序记录 + 上层重启扫描是能做到的最彻底清理。
+    /// 清掉一台设备的缓存状态（v2.6.1 / v1.5.3 加固）：标记为陈旧 ID、退订并断开
+    /// 可能残留的僵尸 GATT 连接、并把设备移出首次发现序。背景：对端进程重启或
+    /// 地址轮换后，本机缓存里的旧 Peripheral 仍能在系统层「连上」，但对端应用
+    /// 层毫无知觉（服务端零入站），握手必然超时——重试前必须先退订断开这条
+    /// 僵尸链路，并在重扫合并时让新鲜地址优先覆盖旧地址。
     pub async fn forget_device(&self, device_id: &str) {
+        if let Ok(mut stale) = self.stale_ids.lock() {
+            stale.insert(device_id.to_string(), std::time::Instant::now());
+        }
         if let Ok(peripherals) = self.adapter.peripherals().await {
             for p in peripherals {
                 if p.id().to_string() == device_id {
                     if matches!(p.is_connected().await, Ok(true)) {
-                        let _ = p.disconnect().await;
-                        crate::probe::log(
-                            "ble",
-                            &format!("已断开目标 {device_id} 的残留 GATT 连接（清缓存）"),
-                        );
+                        teardown_ble_peripheral(
+                            &p,
+                            &format!("已退订并断开目标 {device_id} 的残留 GATT 连接（清缓存）"),
+                        )
+                        .await;
                     }
                     break;
                 }
@@ -715,7 +977,18 @@ impl BleCentral {
         let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
 
         // 步骤2：无线电连接
+        // v1.5.3（Mac ↔ Windows BLE 重连关键修复）：若系统层仍残留旧连接
+        // （is_connected == true），绝不直接复用——CoreBluetooth/WinRT 会缓存
+        // 旧 CCCD 状态导致 subscribe 不发写请求、对端服务端收不到 Subscribed 事件、
+        // 客户端干等满 20 秒握手超时。先退订并断开旧连接再全新建链。
         let t = Instant::now();
+        if matches!(peripheral.is_connected().await, Ok(true)) {
+            teardown_ble_peripheral(
+                &peripheral,
+                &format!("连接步骤2/6 检测到残留旧 GATT 连接（{device_id}），先退订断开再全新建链"),
+            )
+            .await;
+        }
         if !peripheral.is_connected().await.map_err(ble_err)? {
             match tokio::time::timeout_at(deadline, peripheral.connect()).await {
                 Ok(Ok(())) => {}
@@ -731,6 +1004,11 @@ impl BleCentral {
                     return Err(e);
                 }
                 Err(_) => {
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        peripheral.disconnect(),
+                    )
+                    .await;
                     crate::probe::log(
                         "ble",
                         &format!(
@@ -760,6 +1038,11 @@ impl BleCentral {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let e = ble_err(e);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peripheral.disconnect(),
+                )
+                .await;
                 crate::probe::log(
                     "ble",
                     &format!(
@@ -770,6 +1053,11 @@ impl BleCentral {
                 return Err(e);
             }
             Err(_) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peripheral.disconnect(),
+                )
+                .await;
                 crate::probe::log(
                     "ble",
                     &format!(
@@ -811,14 +1099,27 @@ impl BleCentral {
                 if outbox.is_some() { "齐" } else { "缺" }
             ),
         );
-        let inbox =
-            inbox.ok_or_else(|| TransportError::Ble("对方缺少 BlueLink 写入特征".into()))?;
-        let outbox =
-            outbox.ok_or_else(|| TransportError::Ble("对方缺少 BlueLink 通知特征".into()))?;
+        let Some(inbox) = inbox else {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), peripheral.disconnect())
+                    .await;
+            return Err(TransportError::Ble("对方缺少 BlueLink 写入特征".into()));
+        };
+        let Some(outbox) = outbox else {
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), peripheral.disconnect())
+                    .await;
+            return Err(TransportError::Ble("对方缺少 BlueLink 通知特征".into()));
+        };
         match tokio::time::timeout_at(deadline, peripheral.subscribe(&outbox)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 let e = ble_err(e);
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peripheral.disconnect(),
+                )
+                .await;
                 crate::probe::log(
                     "ble",
                     &format!(
@@ -829,6 +1130,11 @@ impl BleCentral {
                 return Err(e);
             }
             Err(_) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peripheral.disconnect(),
+                )
+                .await;
                 crate::probe::log(
                     "ble",
                     &format!(
@@ -841,6 +1147,21 @@ impl BleCentral {
                 ));
             }
         }
+        let mut notifications = match peripheral.notifications().await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    peripheral.disconnect(),
+                )
+                .await;
+                return Err(ble_err(e));
+            }
+        };
+        // 连接已成，清除该 ID 的陈旧标记
+        if let Ok(mut stale) = self.stale_ids.lock() {
+            stale.remove(device_id);
+        }
         crate::probe::log_step(
             "ble",
             &format!(
@@ -850,18 +1171,21 @@ impl BleCentral {
             ),
         );
 
-        let (stream, ends) = channel_stream();
+        let (stream, ends) = channel_stream_with_depth(BLE_OUT_QUEUE_FRAMES);
         let StreamEnds {
             incoming_tx,
             mut outgoing_rx,
+            out_queue,
             aired_bytes,
         } = ends;
+        // 入站/出站泵共享断开联动句柄（v1.5.3）：任一侧失败或关闭，立刻同步关闭
+        // incoming_tx（让 Conn::recv 立刻返回 EOF）与 out_queue（让出站泵立刻退出
+        // 并退订断连），彻底消除半边死链干等 15 秒心跳判死。
+        let in_tx_shared = Arc::new(std::sync::Mutex::new(Some(incoming_tx)));
 
-        // 入站泵：通知字节 → 切片序号验收 → 流。流结束必须落 essential——旧版静默退出，
-        // 客户端对链路死亡毫无察觉（会话靠服务层心跳才判死，日志里还
-        // 要有这条传输侧原因行才对得上账）
-        let mut notifications = peripheral.notifications().await.map_err(ble_err)?;
-        let in_tx = incoming_tx.clone();
+        // 入站泵：通知字节 → 切片序号验收 → 流
+        let in_tx_reader = in_tx_shared.clone();
+        let out_q_reader = out_queue.clone();
         tokio::spawn(async move {
             let mut local_close = false;
             let mut slicer = SliceDecoder::new("ble");
@@ -869,10 +1193,18 @@ impl BleCentral {
                 if n.uuid != OUTBOX_UUID {
                     continue;
                 }
+                let tx_opt = in_tx_reader
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let Some(tx) = tx_opt else {
+                    local_close = true;
+                    break;
+                };
                 // 重组解码器一次可带出 0..n 个按序载荷（乱序片入座时为 0）
                 let mut dead = false;
                 for bytes in slicer.decode(&n.value) {
-                    if in_tx.send(bytes).await.is_err() {
+                    if tx.send(bytes).await.is_err() {
                         local_close = true; // 本机流已关（会话收尾中），不是对端断链
                         dead = true;
                         break;
@@ -882,6 +1214,12 @@ impl BleCentral {
                     break;
                 }
             }
+            // 清掉入站发送端（读端立即 EOF）并关闭出站队列（出站泵随之收尾断连）
+            let _ = in_tx_reader
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            out_q_reader.close();
             if !local_close {
                 crate::probe::log(
                     "ble",
@@ -900,10 +1238,15 @@ impl BleCentral {
             WriteType::WithResponse
         };
         let peer = peripheral.clone();
+        let outbox_close = outbox.clone();
         let aired_w = aired_bytes.clone();
+        let in_tx_writer = in_tx_shared.clone();
+        let out_q_writer = out_queue.clone();
         tokio::spawn(async move {
             let mut slicer = SliceEncoder::new();
-            while let Some((bytes, _slot)) = outgoing_rx.recv().await {
+            let mut sent_any = false;
+            let mut write_failed = false;
+            while let Some(bytes) = outgoing_rx.recv().await {
                 let mut failed = false;
                 for piece in slicer.encode(&bytes) {
                     // 写看门狗（v2.6.5，#18）：单片写超过 10 秒视为无线电
@@ -918,6 +1261,7 @@ impl BleCentral {
                     .await
                     {
                         Ok(Ok(())) => {
+                            sent_any = true;
                             aired_w.fetch_add(
                                 piece.len() as u64,
                                 std::sync::atomic::Ordering::Relaxed,
@@ -943,15 +1287,35 @@ impl BleCentral {
                     }
                 }
                 if failed {
+                    write_failed = true;
                     break;
                 }
             }
-            let _ = peer.disconnect().await;
+            // 同步关闭入站通道（读端立即 EOF，不等通知流延迟关闭）与出站队列
+            let _ = in_tx_writer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            out_q_writer.close();
+            // 正常收尾且刚发过帧（如 Goodbye）：WriteWithoutResponse 仅提交到 HCI 缓冲，
+            // 稍等 120ms 让告别帧飞出无线电再退订断连，避免对端收不到 Goodbye 而误触发重连。
+            if !write_failed && sent_any && write_type == WriteType::WithoutResponse {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            }
+            // 先尽力退订 OUTBOX CCCD（通知对端外设立刻清会话），再断开底层 GATT 链路
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                peer.unsubscribe(&outbox_close),
+            )
+            .await;
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), peer.disconnect()).await;
         });
 
-        Ok(Conn::new_with_air(
+        Ok(Conn::new_channel(
             stream,
             format!("ble:{device_id}"),
+            out_queue,
             aired_bytes,
         ))
     }
@@ -963,6 +1327,67 @@ impl BleCentral {
 pub struct BleServer {
     peripheral: Arc<Mutex<GattPeripheral>>,
     local_name: String,
+}
+
+/// 检查并在广播停止时自动恢复 BLE 广播（休眠唤醒、蓝牙短暂抖动后自愈）。
+/// 返回 Ok(true) 表示检测到广播已停并成功重启，Ok(false) 表示已在广播或蓝牙未开。
+async fn ensure_ble_advertising(
+    peripheral: &Arc<Mutex<GattPeripheral>>,
+    local_name: &str,
+    trigger: &str,
+) -> Result<bool, TransportError> {
+    let mut p = peripheral.lock().await;
+    let powered =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), p.is_powered()).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(ble_err(e)),
+            Err(_) => return Err(TransportError::Ble("检查蓝牙状态超时".into())),
+        };
+    if !powered {
+        return Ok(false);
+    }
+    let adv =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), p.is_advertising()).await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(ble_err(e)),
+            Err(_) => return Err(TransportError::Ble("检查广播状态超时".into())),
+        };
+    if adv {
+        return Ok(false);
+    }
+    crate::probe::log(
+        "ble",
+        &format!("服务端检测到广播已停止（触发源：{trigger}），正在自动恢复广播"),
+    );
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        p.start_advertising(local_name, &[SERVICE_UUID]),
+    )
+    .await
+    {
+        Ok(Ok(())) => {
+            crate::probe::log(
+                "ble",
+                &format!("服务端自动恢复广播成功（触发源：{trigger}）"),
+            );
+            Ok(true)
+        }
+        Ok(Err(e)) => {
+            let e = ble_err(e);
+            crate::probe::log(
+                "ble",
+                &format!("服务端自动恢复广播失败（触发源：{trigger}）：{e}"),
+            );
+            Err(e)
+        }
+        Err(_) => {
+            crate::probe::log(
+                "ble",
+                &format!("服务端自动恢复广播超时（触发源：{trigger}）"),
+            );
+            Err(TransportError::Ble("自动恢复广播超时".into()))
+        }
+    }
 }
 
 impl BleServer {
@@ -981,10 +1406,27 @@ impl BleServer {
             .unwrap_or(false)
     }
 
+    /// 若蓝牙开启但广播已意外停止（如系统睡眠唤醒、蓝牙栈重置后），自动重新开始广播。
+    pub async fn ensure_advertising(&self, trigger: &str) -> Result<bool, TransportError> {
+        ensure_ble_advertising(&self.peripheral, &self.local_name, trigger).await
+    }
+
     /// 停止广播。
     pub async fn stop(&self) {
         let _ = self.peripheral.lock().await.stop_advertising().await;
     }
+}
+
+/// 服务端当前活跃会话句柄（v1.5.3）：绑定代际号 `gen`、入站发送端与出站队列，
+/// 新客户端订阅替换旧连接、对端退订、或出站泵写失败时统一原子收尾：
+/// 1) 立刻关闭旧 out_queue 并凭 gen 隔离旧写泵，杜绝残片污染新重连会话的字节流；
+/// 2) 出站泵失败/超时即刻摘除 link，触发读端 EOF，秒级进入断线重连。
+struct ActiveBleLink {
+    gen: u64,
+    client: String,
+    incoming_tx: mpsc::Sender<Vec<u8>>,
+    out_queue: Arc<OutQueue>,
+    slicer: SliceDecoder,
 }
 
 /// 启动 GATT 服务端：注册服务与特征、开始广播。
@@ -1104,8 +1546,11 @@ pub async fn start_ble_server(
 
     // 服务端事件循环：订阅建立链路，写入喂字节，取消订阅即断链
     let pump_peripheral = peripheral.clone();
+    let adv_local_name = local_name.to_string();
     tokio::spawn(async move {
-        let mut link: Option<(String, mpsc::Sender<Vec<u8>>, SliceDecoder)> = None;
+        let link: Arc<std::sync::Mutex<Option<ActiveBleLink>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let link_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         while let Some(event) = event_rx.recv().await {
             match event {
                 PeripheralEvent::CharacteristicSubscriptionUpdate {
@@ -1121,29 +1566,61 @@ pub async fn start_ble_server(
                         ),
                     );
                     if subscribed {
-                        let (stream, ends) = channel_stream();
+                        let my_gen = link_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let (stream, ends) = channel_stream_with_depth(BLE_OUT_QUEUE_FRAMES);
                         let StreamEnds {
                             incoming_tx,
                             mut outgoing_rx,
+                            out_queue,
                             aired_bytes,
                         } = ends;
-                        link = Some((
-                            request.client.clone(),
-                            incoming_tx,
-                            SliceDecoder::new("ble"),
-                        ));
+                        let prev = {
+                            let mut g = link.lock().unwrap_or_else(|e| e.into_inner());
+                            g.replace(ActiveBleLink {
+                                gen: my_gen,
+                                client: request.client.clone(),
+                                incoming_tx,
+                                out_queue: out_queue.clone(),
+                                slicer: SliceDecoder::new("ble"),
+                            })
+                        };
+                        // 立即关闭并丢弃旧链路：旧读端立刻 EOF，旧出站泵因 gen 失效与
+                        // out_queue 关闭立刻停发，绝不把旧帧残片写进新会话的字节流。
+                        if let Some(old) = prev {
+                            old.out_queue.close();
+                            drop(old);
+                        }
                         let out_peripheral = pump_peripheral.clone();
                         let out_client = request.client.clone();
                         let aired_s = aired_bytes.clone();
+                        let link_for_pump = link.clone();
+                        let gen_for_pump = link_gen.clone();
+                        let out_q_for_pump = out_queue.clone();
                         tokio::spawn(async move {
                             let mut sent_once = false;
                             let mut slicer = SliceEncoder::new();
-                            while let Some((bytes, _slot)) = outgoing_rx.recv().await {
+                            while let Some(bytes) = outgoing_rx.recv().await {
+                                if gen_for_pump.load(std::sync::atomic::Ordering::SeqCst) != my_gen
+                                {
+                                    break;
+                                }
                                 let mut failed = false;
                                 for piece in slicer.encode(&bytes) {
+                                    if gen_for_pump.load(std::sync::atomic::Ordering::SeqCst)
+                                        != my_gen
+                                    {
+                                        failed = true;
+                                        break;
+                                    }
                                     // 锁只罩单片（旧版罩整帧：256KB 一帧上千片
                                     // 全程持锁，订阅事件/状态查询都被堵在后面）
                                     let mut p = out_peripheral.lock().await;
+                                    if gen_for_pump.load(std::sync::atomic::Ordering::SeqCst)
+                                        != my_gen
+                                    {
+                                        failed = true;
+                                        break;
+                                    }
                                     // 通知发送加 5 秒超时与失败定案行（essential）：
                                     // 2026-11-20 真机实证——HelloAck 在这一段被
                                     // 静默吞掉（对端记「已回」、本机永收不到），
@@ -1198,6 +1675,19 @@ pub async fn start_ble_server(
                                     );
                                 }
                             }
+                            // 出站泵退出（发送失败 / 超时 / 本端 close）：立刻关闭队列，
+                            // 且若本代仍是活跃链路，立刻摘除 link 触发读端 EOF，
+                            // 不让服务层傻等 15 秒心跳才发现对端已断。
+                            out_q_for_pump.close();
+                            let stale = {
+                                let mut g = link_for_pump.lock().unwrap_or_else(|e| e.into_inner());
+                                if g.as_ref().is_some_and(|cur| cur.gen == my_gen) {
+                                    g.take()
+                                } else {
+                                    None
+                                }
+                            };
+                            drop(stale);
                         });
                         crate::probe::log_step(
                             "ble",
@@ -1206,26 +1696,37 @@ pub async fn start_ble_server(
                                 request.client
                             ),
                         );
-                        let conn = Conn::new_with_air(
+                        let conn = Conn::new_channel(
                             stream,
                             format!("ble:{}", request.client),
+                            out_queue,
                             aired_bytes,
                         );
                         if inbound_tx.send(conn).await.is_err() {
                             break;
                         }
-                    } else if link
-                        .as_ref()
-                        .map(|(c, _, _)| c == &request.client)
-                        .unwrap_or(false)
-                    {
-                        // 会话结束的原因行升 essential：普通模式下也要能查到
-                        // 「对端退订」这个真实死因（旧版仅 verbose 有行）
-                        crate::probe::log(
-                            "ble",
-                            &format!("服务端：对方取消订阅，链路断开（对方 {}）", request.client),
-                        );
-                        link = None; // 发送端随之丢弃，读端收到 EOF，服务层结束会话
+                    } else {
+                        let removed = {
+                            let mut g = link.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.as_ref().is_some_and(|cur| cur.client == request.client) {
+                                g.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(old) = removed {
+                            // 会话结束的原因行升 essential：普通模式下也要能查到
+                            // 「对端退订」这个真实死因（旧版仅 verbose 有行）
+                            crate::probe::log(
+                                "ble",
+                                &format!(
+                                    "服务端：对方取消订阅，链路断开（对方 {}）",
+                                    request.client
+                                ),
+                            );
+                            old.out_queue.close();
+                            drop(old); // 发送端随之丢弃，读端收到 EOF，服务层结束会话
+                        }
                     }
                 }
                 PeripheralEvent::WriteRequest {
@@ -1240,10 +1741,14 @@ pub async fn start_ble_server(
                     // 读端排空很快，不会久堵；通道已关（会话收尾）才放弃。
                     let mut deliver: Vec<Vec<u8>> = Vec::new();
                     let mut target_tx: Option<mpsc::Sender<Vec<u8>>> = None;
-                    if let Some((client, tx, slicer)) = link.as_mut() {
-                        if request.characteristic == INBOX_UUID && client == &request.client {
-                            deliver = slicer.decode(&value);
-                            target_tx = Some(tx.clone());
+                    {
+                        let mut g = link.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(cur) = g.as_mut() {
+                            if request.characteristic == INBOX_UUID && cur.client == request.client
+                            {
+                                deliver = cur.slicer.decode(&value);
+                                target_tx = Some(cur.incoming_tx.clone());
+                            }
                         }
                     }
                     if let Some(tx) = target_tx {
@@ -1282,6 +1787,14 @@ pub async fn start_ble_server(
                         );
                     } else {
                         crate::probe::log_step("ble", "服务端：蓝牙无线电状态开启");
+                        // v1.5.3：蓝牙从关闭/休眠恢复开启时，macOS/Windows 往往已
+                        // 停止广播，主动核查并恢复广播，防止对端重连时永远扫不到本机。
+                        let p_adv = pump_peripheral.clone();
+                        let name_adv = adv_local_name.clone();
+                        tokio::spawn(async move {
+                            let _ =
+                                ensure_ble_advertising(&p_adv, &name_adv, "蓝牙状态恢复开启").await;
+                        });
                     }
                 }
                 _ => {}
@@ -1289,6 +1802,9 @@ pub async fn start_ble_server(
         }
         // 事件循环退出（外设事件通道关闭）必须留痕：旧版静默退出，
         // 服务端整体聋掉也无从排查
+        if let Some(old) = link.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            old.out_queue.close();
+        }
         crate::probe::log(
             "ble",
             "服务端：外设事件循环结束（事件通道关闭），服务端停止工作",
@@ -1359,7 +1875,7 @@ mod tests {
         let mut a_out = ends_a.outgoing_rx;
         let b_in = ends_b.incoming_tx.clone();
         tokio::spawn(async move {
-            while let Some((bytes, _slot)) = a_out.recv().await {
+            while let Some(bytes) = a_out.recv().await {
                 for piece in bytes.chunks(64) {
                     if b_in.send(piece.to_vec()).await.is_err() {
                         return;
@@ -1370,7 +1886,7 @@ mod tests {
         let mut b_out = ends_b.outgoing_rx;
         let a_in = ends_a.incoming_tx.clone();
         tokio::spawn(async move {
-            while let Some((bytes, _slot)) = b_out.recv().await {
+            while let Some(bytes) = b_out.recv().await {
                 for piece in bytes.chunks(64) {
                     if a_in.send(piece.to_vec()).await.is_err() {
                         return;
@@ -1404,7 +1920,7 @@ mod tests {
         tokio::spawn(async move {
             let mut enc = SliceEncoder::new();
             let mut dec = SliceDecoder::new("test");
-            while let Some((bytes, _slot)) = a_out.recv().await {
+            while let Some(bytes) = a_out.recv().await {
                 for piece in enc.encode(&bytes) {
                     for frame_bytes in dec.decode(&piece) {
                         if b_in.send(frame_bytes).await.is_err() {
@@ -1620,5 +2136,280 @@ mod tests {
         }
         assert_eq!(out, data);
         assert_eq!(dec.gaps, 0);
+    }
+
+    /// v1.5.3 回归一：BLE 满队列下点击取消，立即清空未发分片、FileCancel 零阻塞插队，
+    /// 对端在当前 1 个在飞分片之后立刻收到 FileCancel，且 outbound_lag 精准归零。
+    #[tokio::test]
+    async fn ble_取消秒清排队分片且控制帧插队不阻塞() {
+        let (stream_a, ends_a) = channel_stream_with_depth(BLE_OUT_QUEUE_FRAMES);
+        let (stream_b, ends_b) = channel_stream_with_depth(BLE_OUT_QUEUE_FRAMES);
+        let mut a_out = ends_a.outgoing_rx;
+        let a_aired = ends_a.aired_bytes.clone();
+        let b_in = ends_b.incoming_tx.clone();
+        let a = Conn::new_channel(
+            stream_a,
+            "ble:mac-peer".into(),
+            ends_a.out_queue,
+            ends_a.aired_bytes,
+        );
+        let b = Conn::new_channel(
+            stream_b,
+            "ble:win-peer".into(),
+            ends_b.out_queue,
+            ends_b.aired_bytes,
+        );
+        assert!(a.is_ble());
+
+        // 灌满 3 帧 BLE 批量队列（1 帧被泵取走模拟在飞 + 2 帧排队未发）
+        for i in 0..BLE_OUT_QUEUE_FRAMES {
+            a.send(&Frame::Chunk(bluelink_protocol::FileChunk {
+                transfer_id: "tid-cancel".into(),
+                offset: (i * 8192) as u64,
+                compression: bluelink_protocol::COMP_NONE,
+                data: vec![i as u8; 8192],
+            }))
+            .await
+            .unwrap();
+        }
+        // 泵取出第 1 帧并按住（模拟慢速 BLE 正在空中发送该 8KB 帧）：
+        // 此时 1 帧在飞 + 2 帧排队 = 3 个背压槽位已满
+        let inflight = a_out.recv().await.unwrap();
+        // 第 4 帧必须被背压阻塞，且超时取消后 0 字节写入（取消安全）
+        let backpressured = tokio::time::timeout(
+            std::time::Duration::from_millis(30),
+            a.send(&Frame::Chunk(bluelink_protocol::FileChunk {
+                transfer_id: "tid-cancel".into(),
+                offset: (BLE_OUT_QUEUE_FRAMES * 8192) as u64,
+                compression: bluelink_protocol::COMP_NONE,
+                data: vec![9u8; 8192],
+            })),
+        )
+        .await;
+        assert!(backpressured.is_err(), "满 3 槽时第 4 帧必须背压阻塞");
+
+        // 点击取消：立刻丢弃 2 个排队未发分片，并零阻塞插队发送 FileCancel
+        let (dropped_frames, dropped_bytes) = a.cancel_transfer("tid-cancel");
+        assert_eq!(dropped_frames, 2, "应立即清空队列中 2 个未发分片");
+        assert!(dropped_bytes > 16_000);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            a.send(&Frame::Control(Control::FileCancel {
+                transfer_id: "tid-cancel".into(),
+            })),
+        )
+        .await
+        .expect("FileCancel 不得被批量槽位阻塞")
+        .unwrap();
+
+        // 当前 1 个在飞分片发完释放，下一帧必须是 FileCancel（排队旧分片零发送）
+        b_in.send(inflight.to_vec()).await.unwrap();
+        a_aired.fetch_add(inflight.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        drop(inflight);
+
+        let next = a_out.recv().await.unwrap();
+        b_in.send(next.to_vec()).await.unwrap();
+        a_aired.fetch_add(next.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        drop(next);
+
+        assert_eq!(a.outbound_lag(), 0, "取消并排空后 outbound_lag 应精确归零");
+
+        // 对端只收到第 1 片，紧接着就收到 FileCancel
+        match b.recv().await.unwrap() {
+            Frame::Chunk(ch) => assert_eq!(ch.offset, 0),
+            other => panic!("首帧应为在飞的第 1 片，实际 {other:?}"),
+        }
+        assert_eq!(
+            b.recv().await.unwrap(),
+            Frame::Control(Control::FileCancel {
+                transfer_id: "tid-cancel".into()
+            })
+        );
+    }
+
+    /// v1.5.3 回归二：正常文件传输中 FileOffer → FileChunk* → FileDone 严格 FIFO，
+    /// FileDone 绝不得插队到同文件分片之前。
+    #[tokio::test]
+    async fn 普通文件传输_file_done绝不超越分片() {
+        let (stream_a, ends_a) = channel_stream_with_depth(OUT_QUEUE_FRAMES);
+        let (stream_b, ends_b) = channel_stream_with_depth(OUT_QUEUE_FRAMES);
+        let mut a_out = ends_a.outgoing_rx;
+        let b_in = ends_b.incoming_tx.clone();
+        let a = Conn::new_channel(
+            stream_a,
+            "classic:AA:BB".into(),
+            ends_a.out_queue,
+            ends_a.aired_bytes,
+        );
+        let b = Conn::new_channel(
+            stream_b,
+            "classic:CC:DD".into(),
+            ends_b.out_queue,
+            ends_b.aired_bytes,
+        );
+        assert!(!a.is_ble());
+
+        a.send(&Frame::Control(Control::FileOffer {
+            transfer_id: "tid-ok".into(),
+            msg_id: "m1".into(),
+            name: "a.bin".into(),
+            size: 16384,
+            sha256: "0".repeat(64),
+            mime: None,
+            group: None,
+            update_pkg: false,
+        }))
+        .await
+        .unwrap();
+        for off in [0u64, 8192] {
+            a.send(&Frame::Chunk(bluelink_protocol::FileChunk {
+                transfer_id: "tid-ok".into(),
+                offset: off,
+                compression: bluelink_protocol::COMP_NONE,
+                data: vec![1u8; 8192],
+            }))
+            .await
+            .unwrap();
+        }
+        a.send(&Frame::Control(Control::FileDone {
+            transfer_id: "tid-ok".into(),
+            sha256: None,
+        }))
+        .await
+        .unwrap();
+
+        for _ in 0..4 {
+            let f = a_out.recv().await.unwrap();
+            b_in.send(f.to_vec()).await.unwrap();
+        }
+
+        assert!(matches!(
+            b.recv().await.unwrap(),
+            Frame::Control(Control::FileOffer { .. })
+        ));
+        match b.recv().await.unwrap() {
+            Frame::Chunk(ch) => assert_eq!(ch.offset, 0),
+            other => panic!("期望 offset=0 分片，实际 {other:?}"),
+        }
+        match b.recv().await.unwrap() {
+            Frame::Chunk(ch) => assert_eq!(ch.offset, 8192),
+            other => panic!("期望 offset=8192 分片，实际 {other:?}"),
+        }
+        assert!(matches!(
+            b.recv().await.unwrap(),
+            Frame::Control(Control::FileDone { .. })
+        ));
+    }
+
+    /// v1.5.3 回归三：高优先级控制帧（ChatText / FileCancel / FileAccept）插队到
+    /// 排队文件分片之前，且高优控制帧之间严格保持 FIFO（保证拒收舞步顺序不变）。
+    #[tokio::test]
+    async fn 高优控制帧插队且同类保序() {
+        let (stream_a, ends_a) = channel_stream_with_depth(OUT_QUEUE_FRAMES);
+        let (stream_b, ends_b) = channel_stream_with_depth(OUT_QUEUE_FRAMES);
+        let mut a_out = ends_a.outgoing_rx;
+        let b_in = ends_b.incoming_tx.clone();
+        let a = Conn::new_channel(
+            stream_a,
+            "ble:a".into(),
+            ends_a.out_queue,
+            ends_a.aired_bytes,
+        );
+        let b = Conn::new_channel(
+            stream_b,
+            "ble:b".into(),
+            ends_b.out_queue,
+            ends_b.aired_bytes,
+        );
+
+        // 先排队 2 个文件分片
+        for off in [0u64, 8192] {
+            a.send(&Frame::Chunk(bluelink_protocol::FileChunk {
+                transfer_id: "tid-bg".into(),
+                offset: off,
+                compression: bluelink_protocol::COMP_NONE,
+                data: vec![7u8; 8192],
+            }))
+            .await
+            .unwrap();
+        }
+        // 后发 3 个高优控制帧
+        a.send(&Frame::Control(Control::ChatText {
+            msg_id: "c1".into(),
+            text: "先到".into(),
+            reply_to: None,
+            ts: 1,
+        }))
+        .await
+        .unwrap();
+        a.send(&Frame::Control(Control::FileCancel {
+            transfer_id: "tid-rej".into(),
+        }))
+        .await
+        .unwrap();
+        a.send(&Frame::Control(Control::FileAccept {
+            transfer_id: "tid-rej".into(),
+            received: vec![(0, 100)],
+        }))
+        .await
+        .unwrap();
+
+        for _ in 0..5 {
+            let f = a_out.recv().await.unwrap();
+            b_in.send(f.to_vec()).await.unwrap();
+        }
+
+        assert!(matches!(
+            b.recv().await.unwrap(),
+            Frame::Control(Control::ChatText { .. })
+        ));
+        assert!(matches!(
+            b.recv().await.unwrap(),
+            Frame::Control(Control::FileCancel { .. })
+        ));
+        assert!(matches!(
+            b.recv().await.unwrap(),
+            Frame::Control(Control::FileAccept { .. })
+        ));
+        assert!(matches!(b.recv().await.unwrap(), Frame::Chunk(_)));
+        assert!(matches!(b.recv().await.unwrap(), Frame::Chunk(_)));
+    }
+
+    /// v1.5.3 回归四：同名设备合并时，陈旧 ID 即使缓存着更高 RSSI，也必须让位给新鲜地址；
+    /// 若只有陈旧地址存在（设备未换地址），则保留该地址以支持原址重连。
+    #[test]
+    fn 同名合并避让陈旧id优先新鲜地址() {
+        let mut stale = std::collections::HashSet::new();
+        stale.insert("old-mac-uuid".to_string());
+
+        // 场景 A：旧地址 RSSI=-40（强但已陈旧），新地址 RSSI=-68（新鲜）→ 必须选新地址
+        let merged = merge_same_name_prefer_fresh(
+            vec![
+                dev("old-mac-uuid", "MacBook-Pro", Some(-40)),
+                dev("new-mac-uuid", "MacBook-Pro", Some(-68)),
+            ],
+            &stale,
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "new-mac-uuid");
+
+        // 场景 B：反向顺序（新鲜在前、陈旧高 RSSI 在后）→ 陈旧不得反杀新鲜
+        let merged2 = merge_same_name_prefer_fresh(
+            vec![
+                dev("new-mac-uuid", "MacBook-Pro", Some(-68)),
+                dev("old-mac-uuid", "MacBook-Pro", Some(-40)),
+            ],
+            &stale,
+        );
+        assert_eq!(merged2.len(), 1);
+        assert_eq!(merged2[0].id, "new-mac-uuid");
+
+        // 场景 C：对端未换地址，只扫到原地址 → 保留原地址
+        let merged3 = merge_same_name_prefer_fresh(
+            vec![dev("old-mac-uuid", "MacBook-Pro", Some(-50))],
+            &stale,
+        );
+        assert_eq!(merged3.len(), 1);
+        assert_eq!(merged3[0].id, "old-mac-uuid");
     }
 }

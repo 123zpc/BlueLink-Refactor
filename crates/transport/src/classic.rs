@@ -624,6 +624,7 @@ mod imp {
         let StreamEnds {
             incoming_tx,
             mut outgoing_rx,
+            out_queue,
             aired_bytes,
         } = ends;
         // 读泵：socket → 通道
@@ -671,7 +672,7 @@ mod imp {
             // 退出原因留痕（QA 269）：与读泵同理，send 撞到的 WSA
             // 错误码是链路死亡定案的关键一行，过去只置位不记录。
             let mut reason = "发送通道关闭（会话收尾）".to_string();
-            while let Some((bytes, _slot)) = outgoing_rx.blocking_recv() {
+            while let Some(bytes) = outgoing_rx.blocking_recv() {
                 let mut off = 0usize;
                 let mut failed = false;
                 while off < bytes.len() {
@@ -710,7 +711,7 @@ mod imp {
                 closesocket(sock);
             }
         });
-        Conn::new_with_air(stream, peer, aired_bytes)
+        Conn::new_channel(stream, peer, out_queue, aired_bytes)
     }
 
     // ================= 中心端（Inquiry 扫描 / 主动连接） =================

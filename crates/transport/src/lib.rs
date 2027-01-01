@@ -48,12 +48,52 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// 出站帧分类（v1.5.3）：决定是否插队到文件分片之前，以及是否归属可取消的文件传输。
+enum OutboundClass {
+    /// 高优先级控制帧：不等待文件分片背压，直接插队到所有未发文件分片之前发出
+    /// （FileCancel、心跳、聊天文本、Goodbye 等），同时同类控制帧内部严格保持 FIFO。
+    Urgent,
+    /// 普通/批量帧：留在 bulk FIFO 队列，严格保持 FileOffer → FileChunk → FileDone 顺序；
+    /// 附带 transfer_id 的 FileChunk / FileDone 可在取消该传输时立即原地清空。
+    Bulk { transfer_id: Option<String> },
+}
+
+fn classify_outbound_frame(frame: &Frame) -> OutboundClass {
+    use bluelink_protocol::Control;
+    match frame {
+        Frame::Chunk(ch) => OutboundClass::Bulk {
+            transfer_id: Some(ch.transfer_id.clone()),
+        },
+        Frame::Control(
+            Control::FileOffer { transfer_id, .. } | Control::FileDone { transfer_id, .. },
+        ) => OutboundClass::Bulk {
+            transfer_id: Some(transfer_id.clone()),
+        },
+        Frame::Control(
+            Control::FileCancel { .. }
+            | Control::Ping
+            | Control::Pong
+            | Control::Goodbye
+            | Control::Typing { .. }
+            | Control::Delivered { .. }
+            | Control::FileAccept { .. }
+            | Control::FileVerify { .. }
+            | Control::AiProxyCancel { .. }
+            | Control::ChatText { .. },
+        ) => OutboundClass::Urgent,
+        Frame::Control(_) | Frame::ClipboardImage(_) => OutboundClass::Bulk { transfer_id: None },
+    }
+}
+
 /// 一条已建立的连接：内部对写端加锁，允许多个任务并发发送。
 pub struct Conn {
     reader: Mutex<Box<dyn AsyncRead + Unpin + Send>>,
     writer: Arc<Mutex<Box<dyn AsyncWrite + Unpin + Send>>>,
+    /// 通道类传输（BLE / SimpleBLE / 经典蓝牙）直连优先级出站队列；
+    /// TCP / 环回直连流为 None，走常规 writer。
+    out_queue: Option<Arc<ble::OutQueue>>,
     recv_state: Mutex<RecvState>,
-    /// 对端地址描述（TCP 地址或 "loopback"）。
+    /// 对端地址描述（TCP 地址、ble:...、classic:...、simpleble:... 或 "loopback"）。
     pub peer_addr: String,
     /// 已接受发送的字节总数（send 编码后全长）。
     written_bytes: Arc<std::sync::atomic::AtomicU64>,
@@ -79,11 +119,24 @@ impl Conn {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::build(stream, peer_addr, None)
+        Self::build(stream, peer_addr, None, None)
     }
 
-    /// 通道类传输（BLE/SimpleBLE/经典）用：aired 计数器与泵共享，
-    /// 泵每送出一片就累加，outbound_lag 才反映真实空中滞留。
+    /// 通道类传输（BLE/SimpleBLE/经典）用：同时注入优先级可取消出站队列与
+    /// 共享 aired 计数器，控制帧可插队、取消传输可秒清未发分片，outbound_lag 反映真实滞留。
+    pub fn new_channel<S>(
+        stream: S,
+        peer_addr: String,
+        out_queue: Arc<ble::OutQueue>,
+        aired_bytes: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::build(stream, peer_addr, Some(out_queue), Some(aired_bytes))
+    }
+
+    /// 兼容旧签名的外部泵构造入口（无优先级队列）。
     pub fn new_with_air<S>(
         stream: S,
         peer_addr: String,
@@ -92,12 +145,13 @@ impl Conn {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::build(stream, peer_addr, Some(aired_bytes))
+        Self::build(stream, peer_addr, None, Some(aired_bytes))
     }
 
     fn build<S>(
         stream: S,
         peer_addr: String,
+        out_queue: Option<Arc<ble::OutQueue>>,
         aired: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> Self
     where
@@ -107,6 +161,7 @@ impl Conn {
         Self {
             reader: Mutex::new(Box::new(r)),
             writer: Arc::new(Mutex::new(Box::new(w))),
+            out_queue,
             recv_state: Mutex::new(RecvState {
                 decoder: FrameDecoder::new(),
                 scratch: vec![0u8; 64 * 1024],
@@ -119,6 +174,12 @@ impl Conn {
             last_inbound_byte_ms: std::sync::atomic::AtomicU64::new(0),
             accepted_at: std::time::Instant::now(),
         }
+    }
+
+    /// 本连接是否为低带宽 BLE 链路（内置 BLE 或 SimpleBLE）：供上层选小分片粒度，
+    /// 降低取消响应尾巴并让接收端进度更平滑；经典蓝牙与局域网 TCP 返回 false。
+    pub fn is_ble(&self) -> bool {
+        self.peer_addr.starts_with("ble:") || self.peer_addr.starts_with("simpleble:")
     }
 
     /// 构造（accept/拨号成功）时刻，供服务层 attach 判断入站连接
@@ -143,9 +204,36 @@ impl Conn {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// 立刻清空出站队列中属于 `transfer_id` 的所有尚未发送的文件分片与 FileDone，
+    /// 并同步抵消 outbound_lag，避免取消发送后旧分片继续在慢链路上发几十秒。
+    /// 返回 `(丢弃帧数, 丢弃总字节数)`。
+    pub fn cancel_transfer(&self, transfer_id: &str) -> (usize, u64) {
+        let Some(q) = &self.out_queue else {
+            return (0, 0);
+        };
+        let (frames, bytes) = q.purge_transfer(transfer_id);
+        if bytes > 0 {
+            self.aired_bytes
+                .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+        (frames, bytes)
+    }
+
     /// 发送一帧。
     pub async fn send(&self, frame: &Frame) -> Result<(), TransportError> {
         let bytes = bluelink_protocol::encode(frame)?;
+        if let Some(q) = &self.out_queue {
+            match classify_outbound_frame(frame) {
+                OutboundClass::Urgent => {
+                    q.push_urgent(bytes, Some(&self.written_bytes))?;
+                }
+                OutboundClass::Bulk { transfer_id } => {
+                    q.push_bulk(bytes, transfer_id, Some(&self.written_bytes))
+                        .await?;
+                }
+            }
+            return Ok(());
+        }
         let n = bytes.len() as u64;
         {
             let mut w = self.writer.lock().await;
@@ -171,6 +259,9 @@ impl Conn {
     /// 各平台的出站泵也随之拆链（BLE 断开外设、经典关 socket）。
     /// 本端接收任务在对端关闭或进程退出时结束。
     pub async fn close(&self) {
+        if let Some(q) = &self.out_queue {
+            q.close();
+        }
         let mut w = self.writer.lock().await;
         let _ = w.shutdown().await;
     }

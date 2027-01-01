@@ -233,6 +233,12 @@ pub struct ReconnectTarget {
     pub name: String,
     pub code: String,
     pub route: String,
+    /// BLE 扫描时看到的原始广播名（v1.5.3）：Windows 广播名可能与 BlueLink
+    /// 自定义设备名不同、或 macOS 广播名被 31 字节截断，保留它可同时按广播名与设备名重扫。
+    pub scan_name: Option<String>,
+    /// 本机是否为纯入站被动接收方（v1.5.3）：true 时首轮自动重连额外错峰 +3 秒，
+    /// 让原发起方先回拨，避免 Mac/Windows 双边同时扫描抢占 BLE 控制器，又保留双边兜底恢复。
+    pub inbound_origin: bool,
 }
 
 /// 应用层注册的拨号器：按 route 重新拨号并 attach，成功返回 Ok。
@@ -1399,6 +1405,9 @@ struct PeerSession {
 /// 静默死亡的察觉差从「无上限」压到 15 秒内。
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const HEARTBEAT_DEAD_MS: u64 = 15_000;
+/// 传输进行中（busy）的硬超时兜底（v1.5.3）：正常大文件传输时 Ping/Pong 走高优通道
+/// 照常穿透，连续 45 秒零入站字节且零入站帧说明链路已彻底假死，必须断链触发重连。
+const HEARTBEAT_BUSY_DEAD_MS: u64 = 45_000;
 
 /// 宿主侧同时向上游发起的活跃蓝牙 AI 转发上限（适配多并发 AI 编程工具）。
 const PROXY_HOST_MAX_CONCURRENT: usize = 32;
@@ -1490,8 +1499,8 @@ pub struct Node {
     clip_handle: std::sync::Mutex<Option<arboard::Clipboard>>,
     /// 自动重连（v2.6.2）：上次成功出站连接留下的回拨目标。
     reconnect_target: Mutex<Option<ReconnectTarget>>,
-    /// 应用层在 attach 前登记的本次拨号路线（attach 成功时被消费）。
-    pending_route: Mutex<Option<String>>,
+    /// 应用层在 attach 前登记的本次拨号路线与可选广播名（attach 成功时被消费）。
+    pending_route: Mutex<Option<(String, Option<String>)>>,
     /// 重连代号：新连接建立、用户主动断开都会自增，旧重连循环据此停手。
     reconnect_gen: std::sync::atomic::AtomicU64,
     /// 是否已有重连循环在跑（防重复拉起）。
@@ -2232,20 +2241,26 @@ impl Node {
             // 应用层出站拨号路径登记；若那次拨号失败、路线残留，而后
             // 来的是**入站**连接，无条件消费会把入站对端的 ID 配上
             // 别人的路线，重连将拨错设备。入站时只丢弃残留路线。
-            let route = if host {
+            let route_info = if host {
                 let _ = self.pending_route.lock().await.take();
                 None
             } else {
                 self.pending_route.lock().await.take()
             };
             let mut target = self.reconnect_target.lock().await;
-            match route {
-                Some(route) => {
+            match route_info {
+                Some((route, scan_name)) => {
+                    let prev_scan = target
+                        .as_ref()
+                        .filter(|t| t.peer_id == session.peer.device_id)
+                        .and_then(|t| t.scan_name.clone());
                     *target = Some(ReconnectTarget {
                         peer_id: session.peer.device_id.clone(),
                         name: session.peer.name.clone(),
                         code: connection_code(&session.peer.device_id),
                         route,
+                        scan_name: scan_name.or(prev_scan),
+                        inbound_origin: false,
                     });
                 }
                 None => {
@@ -2255,17 +2270,21 @@ impl Node {
                         .unwrap_or(false)
                     {
                         *target = None;
-                    } else if target.is_none() && conn.peer_addr.starts_with("classic:") {
-                        // QA 311：纯入站连接也登记回拨目标——12-15 日志：
-                        // 对端机全程只接受入站、从不主动重连，断开后永无
-                        // 回拨目标。只补自身缺失目标，不消费残留
-                        // pending_route；仅 classic 的 peer_addr
-                        // （classic:<MAC>）可合成可拨路线 bt:classic:<MAC>。
+                    }
+                    let dialable_bt = conn.peer_addr.starts_with("classic:")
+                        || conn.peer_addr.starts_with("ble:")
+                        || conn.peer_addr.starts_with("simpleble:");
+                    if target.is_none() && dialable_bt {
+                        // QA 311 / v1.5.3：纯入站蓝牙连接（经典/BLE/SimpleBLE）同样登记
+                        // 回拨目标——Mac ↔ Windows BLE 中被连接方不再坐等，意外断线后
+                        // 错峰 +3 秒兜底反向重连（BLE/SimpleBLE 拨号器按名重扫找新鲜地址）。
                         *target = Some(ReconnectTarget {
                             peer_id: session.peer.device_id.clone(),
                             name: session.peer.name.clone(),
                             code: connection_code(&session.peer.device_id),
                             route: format!("bt:{}", conn.peer_addr),
+                            scan_name: None,
+                            inbound_origin: true,
                         });
                     }
                 }
@@ -2313,6 +2332,17 @@ impl Node {
         let session = self.peer.lock().await.clone();
         match session {
             Some(s) => {
+                // v1.5.3：主动断开前先清空在飞文件传输的排队分片，确保 Goodbye
+                // 走高优通道立刻插队送出，并在关链前短等最多 250ms 让 Goodbye
+                // 真正交付到底层无线电，防止对端收不到 Goodbye 而误触发自动重连。
+                let active_tids: Vec<String> = self
+                    .send_active
+                    .lock()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                for tid in &active_tids {
+                    s.conn.cancel_transfer(tid);
+                }
                 // #17 告别信号：先尽力把 Goodbye 帧发出去再关链——没有
                 // 这一步，对方只见链路结束、一律按意外中断自动重连，
                 // 用户手动断 5 次被连回 5 次（2026-11-22 真机定案）。
@@ -2326,6 +2356,14 @@ impl Node {
                 .await
                 .map(|r| r.is_ok())
                 .unwrap_or(false);
+                if sent && s.conn.outbound_lag() > 0 {
+                    let drain_deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+                    while s.conn.outbound_lag() > 0 && tokio::time::Instant::now() < drain_deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                }
                 log::log_line(
                     "conn",
                     if sent {
@@ -2596,7 +2634,15 @@ impl Node {
 
     /// 应用层在发起出站连接前登记本次拨号路线（attach 成功时消费）。
     pub async fn set_pending_route(&self, route: String) {
-        *self.pending_route.lock().await = Some(route);
+        self.set_pending_route_with_scan_name(route, None).await;
+    }
+
+    /// 应用层在发起蓝牙出站连接前同时登记拨号路线与扫描到的广播名（v1.5.3）。
+    pub async fn set_pending_route_with_scan_name(&self, route: String, scan_name: Option<String>) {
+        let scan_name = scan_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != "未知设备");
+        *self.pending_route.lock().await = Some((route, scan_name));
     }
 
     /// 重连代号是否仍有效（拨号器在 attach 前核对）。
@@ -2635,14 +2681,18 @@ impl Node {
             }
         }
         // #17 冷静期：120 秒内连续 Fault ≥2 次，首次等待从 2 秒起
-        // 逐次递增（+5 秒/次、封顶 30 秒）——防告别帧丢失时的撞墙循环
-        let extra_first_delay = {
+        // 逐次递增（+5 秒/次、封顶 30 秒）——防告别帧丢失时的撞墙循环；
+        // v1.5.3：纯入站端额外错峰 +3 秒（首拍 5 秒起），让原发起方先回拨，
+        // 减少 Mac ↔ Windows BLE 双边同秒开扫描互抢控制器。
+        let cooldown_delay = {
             let hist = self.fault_history.lock().await;
             match hist.get(&target.peer_id) {
                 Some((_, n)) if *n >= 2 => (((*n as u64) - 1) * 5).min(30),
                 _ => 0,
             }
         };
+        let stagger_delay = if target.inbound_origin { 3 } else { 0 };
+        let extra_first_delay = cooldown_delay + stagger_delay;
         let gen = self
             .reconnect_gen
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2650,10 +2700,15 @@ impl Node {
         log::log_line(
             "conn",
             &format!(
-                "连接意外中断，已启动自动重连（目标 {}，退避 2/5/10/30 秒，总限时 180 秒{}）",
+                "连接意外中断，已启动自动重连（目标 {}，退避 2/5/10/30 秒，总限时 180 秒{}{}）",
                 target.name,
-                if extra_first_delay > 0 {
-                    format!("；冷静期：首次等待额外 +{extra_first_delay} 秒")
+                if stagger_delay > 0 {
+                    "；入站兜底错峰 +3 秒"
+                } else {
+                    ""
+                },
+                if cooldown_delay > 0 {
+                    format!("；冷静期：首次等待额外 +{cooldown_delay} 秒")
                 } else {
                     String::new()
                 }
@@ -3009,10 +3064,21 @@ impl Node {
                         || !node.recv_files.lock().await.is_empty()
                         || !node.verify_waiters.lock().await.is_empty()
                         || !node.accept_waiters.lock().await.is_empty();
-                    if !busy {
+                    // v1.5.3：Ping/Pong 已走高优通道可穿透文件传输，若传输忙态下仍连续
+                    // 45 秒无任何入站字节与入站帧，判定底层链路已彻底假死，强制断链重连。
+                    let hard_dead = busy && silent_ms >= HEARTBEAT_BUSY_DEAD_MS as i64;
+                    if !busy || hard_dead {
                         node.end_session(
                             &session,
-                            &format!("心跳判死：{} 秒无任何入站帧", silent_ms / 1000),
+                            &format!(
+                                "心跳判死：{} 秒无任何入站帧{}",
+                                silent_ms / 1000,
+                                if hard_dead {
+                                    "（传输忙态硬超时）"
+                                } else {
+                                    ""
+                                }
+                            ),
                             SessionEnd::Fault,
                         )
                         .await;
@@ -3190,13 +3256,23 @@ impl Node {
                 }
             }
             Frame::Control(Control::FileCancel { transfer_id }) => {
-                // 若本机正在发送这条传输：置取消标记，发送循环下一片即停
+                // 若本机正在发送这条传输：置取消标记，发送循环下一片即停，
+                // 并立即清空出站队列中该传输尚未发出的分片，避免继续空发。
                 self.cancelled.lock().await.insert(transfer_id.clone());
                 // QA 240：另记起因是对端，发送循环收尾据此发
                 // peer_cancelled（本机取消只进 cancelled 集）
                 self.peer_cancelled.lock().await.insert(transfer_id.clone());
                 // QA 247：若本机正是发送方，戳醒发送循环立刻收尾
                 self.poke_cancel(&transfer_id);
+                let (dropped_frames, dropped_bytes) = session.conn.cancel_transfer(&transfer_id);
+                if dropped_frames > 0 {
+                    log_line(
+                        "files",
+                        &format!(
+                            "收到对端取消（{transfer_id}）：已丢弃出站队列中 {dropped_frames} 个未发分片（{dropped_bytes} 字节）"
+                        ),
+                    );
+                }
                 // 对方取消了发送：清掉接收中的半成品（.part 与内存状态）
                 let mut cancel_msg_id = String::new();
                 let mut cancel_group_id: Option<String> = None;
@@ -3589,6 +3665,17 @@ impl Node {
         }
         if sending || receiving {
             if let Ok(s) = self.session().await {
+                // v1.5.3：先清空出站队列中该传输尚未发出的 FileChunk / FileDone，
+                // 再经高优先级控制队列插队发出 FileCancel，避免 BLE 慢链路上对端继续收几十秒。
+                let (dropped_frames, dropped_bytes) = s.conn.cancel_transfer(transfer_id);
+                if dropped_frames > 0 {
+                    log_line(
+                        "files",
+                        &format!(
+                            "取消传输 {transfer_id}：已丢弃出站队列中 {dropped_frames} 个未发分片（{dropped_bytes} 字节），立即插队发送 FileCancel"
+                        ),
+                    );
+                }
                 let _ = s
                     .conn
                     .send(&Frame::Control(Control::FileCancel {
@@ -5265,6 +5352,15 @@ impl Node {
                 }
             });
         }
+        // v1.5.3：低带宽 BLE / SimpleBLE 链路用 8 KB 分片（约 42 个 ATT 包，在飞单帧 ≤0.5s），
+        // 取消时最多只剩当前 1 个 8 KB 在飞片、对端秒停接收，且进度刷新更平滑；经典蓝牙与 TCP
+        // 保持 64 KB（CHUNK_SIZE）不掉速。协议层与接收端完全分片无关、混版零破坏。
+        const BLE_CHUNK_SIZE: usize = 8 * 1024;
+        let chunk_size = if session.conn.is_ble() {
+            BLE_CHUNK_SIZE
+        } else {
+            CHUNK_SIZE
+        };
         // 流水线水位门（中继边下边传专用，普通发送为 None）：每片先等
         // 下载水位越过本片末尾再读盘；下载失败/提前结束则停发，之后
         // 照常发 FileDone，让接收端以校验失败定案收尾（不留悬挂传输）。
@@ -5274,21 +5370,23 @@ impl Node {
             file.seek(SeekFrom::Start(start))?;
             while offset < end {
                 if self.take_cancelled(&transfer_id).await {
+                    session.conn.cancel_transfer(&transfer_id);
                     let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
                     return Ok(TransferRun::Cancelled { peer });
                 }
-                let want = ((end - offset) as usize).min(CHUNK_SIZE);
+                let want = ((end - offset) as usize).min(chunk_size);
                 if let Some(g) = &gate {
                     // QA 247：中继等下载水位同样挂取消唤醒，戳醒后回
                     // 循环顶查标记；真等到/等失败沿原路走。
                     tokio::select! {
+                        biased;
+                        _ = cancel_notify.notified() => { continue; }
                         r = g.wait_ready(offset + want as u64) => {
                             if let Err(e) = r {
                                 producer_err = Some(e);
                                 break 'ranges;
                             }
                         }
-                        _ = cancel_notify.notified() => { continue; }
                     }
                 }
                 let mut buf = vec![0u8; want];
@@ -5299,11 +5397,9 @@ impl Node {
                 };
                 wire_bytes += data.len() as u64;
                 used_compression |= compression != COMP_NONE;
-                // QA 247：发片与取消唤醒赛跑——出站队列满时一次 send
-                // 要等一整帧上空（慢链路约 2 秒），旧版取消只能等它
-                // 发完才在下一片开头被查到；被戳醒就丢弃这次 send
-                // 回循环顶查标记（帧是整帧入队、丢弃不撕帧；本片
-                // 未推进 offset，重读重发由取消收尾接管）。
+                // QA 247 / v1.5.3：发片与取消唤醒赛跑（biased 取消优先），
+                // 避免读盘压缩期间刚点取消、select 随机再多入队 1 片；
+                // OutQueue::push_bulk 拿不到槽位前 0 字节入队，丢弃不撕帧。
                 let frame = Frame::Chunk(FileChunk {
                     transfer_id: transfer_id.clone(),
                     offset,
@@ -5311,8 +5407,9 @@ impl Node {
                     data,
                 });
                 tokio::select! {
-                    r = session.conn.send(&frame) => { r?; }
+                    biased;
                     _ = cancel_notify.notified() => { continue; }
+                    r = session.conn.send(&frame) => { r?; }
                 }
                 offset += want as u64;
                 sent_total += want as u64;
@@ -5321,6 +5418,11 @@ impl Node {
                 prog_sent.store(sent_total, Ordering::Relaxed);
                 prog_wire.store(wire_bytes, Ordering::Relaxed);
             }
+        }
+        if self.take_cancelled(&transfer_id).await {
+            session.conn.cancel_transfer(&transfer_id);
+            let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+            return Ok(TransferRun::Cancelled { peer });
         }
         if let Some(e) = &producer_err {
             log::log_line(
@@ -5342,13 +5444,27 @@ impl Node {
             .lock()
             .await
             .insert(transfer_id.clone(), vtx);
-        session
-            .conn
-            .send(&Frame::Control(Control::FileDone {
-                transfer_id: transfer_id.clone(),
-                sha256: done_sha,
-            }))
-            .await?;
+        let done_frame = Frame::Control(Control::FileDone {
+            transfer_id: transfer_id.clone(),
+            sha256: done_sha,
+        });
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_notify.notified() => {
+                    if self.take_cancelled(&transfer_id).await {
+                        self.verify_waiters.lock().await.remove(&transfer_id);
+                        session.conn.cancel_transfer(&transfer_id);
+                        let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
+                        return Ok(TransferRun::Cancelled { peer });
+                    }
+                }
+                r = session.conn.send(&done_frame) => {
+                    r?;
+                    break;
+                }
+            }
+        }
         // #12 状态语义（v2.6.5，日志定案）：conn.send 返回只代表字节进了
         // 出站队列，BLE 上最后一片的空中尾巴能拖二十多秒——旧版在这里
         // 立刻报「校验中」，把整段发送尾巴记在校验名下（真机实测 277KB
@@ -5362,12 +5478,10 @@ impl Node {
             let drain_start = std::time::Instant::now();
             let mut drained = false;
             loop {
-                // QA 247：排空段每轮查取消——旧版尾段（最后几帧在
-                // 队列里慢慢上空）取消完全无响应，只能等排空甚至
-                // 等满校验超时。已入队的帧收不回来、照常上空，
-                // 本机状态立刻按取消落定，FileCancel 随后到对端。
+                // QA 247 / v1.5.3：排空段每轮查取消，并立刻清空尚未上空的尾帧与 FileDone。
                 if self.take_cancelled(&transfer_id).await {
                     self.verify_waiters.lock().await.remove(&transfer_id);
+                    session.conn.cancel_transfer(&transfer_id);
                     let peer = self.finish_cancelled(&transfer_id, &msg_id).await;
                     return Ok(TransferRun::Cancelled { peer });
                 }

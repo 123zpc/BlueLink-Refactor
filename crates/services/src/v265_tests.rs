@@ -22,3 +22,103 @@ async fn 环回连接出站滞留归零() {
     assert_eq!(b.recv().await.unwrap(), Frame::Control(Control::Ping));
     assert!(b.last_inbound_byte_ms() > 0, "入站字节活动应被记录");
 }
+
+/// v1.5.3：BLE 链路发文件使用 8 KB 分片（而非 64 KB），并在发送端取消时
+/// 立刻终止发片循环并向对端送出 FileCancel。
+#[tokio::test]
+async fn ble_发送使用8kb分片且取消立即通知对端() {
+    let base = std::env::temp_dir().join(format!("bl-v153-ble-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let node = Node::new(&base, "win-sender").expect("建节点");
+    let file_path = base.join("payload.bin");
+    // 128 KB 不可压缩伪随机载荷，确保触发多片 8 KB 发送并在传输中取消
+    let mut seed: u32 = 0x1530;
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 16) as u8
+        })
+        .collect();
+    std::fs::write(&file_path, &payload).unwrap();
+
+    let (a_io, b_io) = tokio::io::duplex(256 * 1024);
+    let conn_a = bluelink_transport::Conn::new(a_io, "ble:mac-receiver".into());
+    let conn_b = bluelink_transport::Conn::new(b_io, "ble:win-sender".into());
+    assert!(conn_a.is_ble());
+
+    let node_attach = node.clone();
+    let attach_task =
+        tokio::spawn(async move { node_attach.attach(conn_a, false, "123456").await });
+    // 模拟对端完成握手
+    match conn_b.recv().await.unwrap() {
+        Frame::Control(Control::Hello { .. }) => {}
+        other => panic!("期望 Hello，实际 {other:?}"),
+    }
+    conn_b
+        .send(&Frame::Control(Control::HelloAck {
+            device_id: "mac-dev-1".into(),
+            device_name: "Mac-M2".into(),
+            accepted: true,
+            reason: None,
+            app_version: "1.5.3".into(),
+            relay_update: false,
+            relay_update_v2: false,
+        }))
+        .await
+        .unwrap();
+    attach_task.await.unwrap().expect("握手应成功");
+
+    let node_send = node.clone();
+    let send_path = file_path.clone();
+    let send_task = tokio::spawn(async move { node_send.send_file(&send_path).await });
+
+    // 收要约（跳过握手后自动同步的 ClipboardState 等控制帧）并同意接收
+    let (tid, mid) = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), conn_b.recv()).await {
+            Ok(Ok(Frame::Control(Control::FileOffer {
+                transfer_id,
+                msg_id,
+                ..
+            }))) => break (transfer_id, msg_id),
+            Ok(Ok(Frame::Control(Control::ClipboardState { .. }))) => continue,
+            other => panic!("期望 FileOffer，实际 {other:?}"),
+        }
+    };
+    conn_b
+        .send(&Frame::Control(Control::FileAccept {
+            transfer_id: tid.clone(),
+            received: vec![],
+        }))
+        .await
+        .unwrap();
+
+    // 首片长度必须为 8 KB（而非 64 KB）
+    match conn_b.recv().await.unwrap() {
+        Frame::Chunk(ch) => {
+            assert_eq!(ch.transfer_id, tid);
+            assert_eq!(ch.offset, 0);
+            assert_eq!(ch.data.len(), 8 * 1024, "BLE 链路单分片应为 8 KB");
+        }
+        other => panic!("期望首个 8KB FileChunk，实际 {other:?}"),
+    }
+
+    // 立即取消传输：对端必须在短时间内收到 FileCancel
+    node.cancel_transfer(&tid, &mid).await;
+    let mut saw_cancel = false;
+    for _ in 0..32 {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), conn_b.recv()).await {
+            Ok(Ok(Frame::Control(Control::FileCancel { transfer_id }))) if transfer_id == tid => {
+                saw_cancel = true;
+                break;
+            }
+            Ok(Ok(Frame::Chunk(ch))) => {
+                assert!(ch.data.len() <= 8 * 1024);
+            }
+            Ok(Ok(_)) => {}
+            other => panic!("等待 FileCancel 时异常：{other:?}"),
+        }
+    }
+    assert!(saw_cancel, "取消发送后对端必须收到 FileCancel");
+    let _ = send_task.await.unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+}
