@@ -19,7 +19,9 @@ use ble_peripheral_rust::{
     },
     Peripheral as GattPeripheral, PeripheralImpl,
 };
-use btleplug::api::{Central, CharPropFlags, Manager as _, Peripheral as _, ScanFilter, WriteType};
+use btleplug::api::{
+    Central, CentralEvent, CharPropFlags, Manager as _, Peripheral as _, ScanFilter, WriteType,
+};
 use btleplug::platform::{Adapter, Manager, Peripheral as CentralPeripheral};
 use futures_util::StreamExt;
 use std::collections::VecDeque;
@@ -776,6 +778,64 @@ fn dump_ble_device_once(platform_id: &str, props: &btleplug::api::PeripheralProp
     }
 }
 
+/// macOS 12–15 CoreBluetooth 主广播包（ADV_IND，31 字节）在携带 1 个 128-bit 服务 UUID
+/// 后仅余 8 字节给 `CBAdvertisementDataLocalNameKey`；超过 8 字节时系统不再走 SCAN_RSP，
+/// 而是整段丢弃名称，导致 Windows 扫描端全部显示为「未知设备」。
+/// 本函数按 UTF-8 字符边界安全裁至 ≤8 字节（与 vendored corebluetooth 后端一致）。
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn fit_macos_adv_local_name(name: &str) -> String {
+    const MAX_BYTES: usize = 8;
+    let trimmed = name.trim();
+    if trimmed.len() <= MAX_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > MAX_BYTES {
+            break;
+        }
+        end = next;
+    }
+    let cut = trimmed[..end].trim();
+    if cut.is_empty() {
+        "Mac".to_string()
+    } else {
+        cut.to_string()
+    }
+}
+
+/// 判定 btleplug 扫描缓存里的某个 BLE 外设是否已是过期死缓存（v1.5.3）：
+/// btleplug 内部永不主动淘汰历史外设，Mac/Windows 轮换随机地址（RPA）后会在
+/// Windows 列表中累积多条早已停止广播的僵尸条目（尤其是「未知设备」）。
+/// - 事件流尚未收到任何事件时（events_alive=false）不做淘汰，绝不误杀；
+/// - 距上次收到广播超过 30 秒 → 已离线或地址已轮换失效，淘汰；
+/// - 本轮 start_scan 已运行满 4 秒，但该条目在本轮内从未再收到过任何广播 → 上轮残留僵尸，淘汰。
+pub(crate) fn is_ble_scan_entry_expired(
+    last_seen: Option<std::time::Instant>,
+    scan_started_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+    events_alive: bool,
+) -> bool {
+    if !events_alive {
+        return false;
+    }
+    if let Some(seen) = last_seen {
+        if now.saturating_duration_since(seen) > std::time::Duration::from_secs(30) {
+            return true;
+        }
+    }
+    if let Some(started) = scan_started_at {
+        if now.saturating_duration_since(started) >= std::time::Duration::from_secs(4) {
+            match last_seen {
+                Some(seen) if seen >= started => {}
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
 /// BLE 中心端：持有一个系统蓝牙适配器。
 pub struct BleCentral {
     adapter: Adapter,
@@ -786,6 +846,12 @@ pub struct BleCentral {
     /// 刚被 forget_device 标记为陈旧的平台 ID（60 秒窗口内有效）：
     /// 合并同名设备时，陈旧 ID 一律让位给新鲜地址，防止 btleplug 缓存的旧强信号吞掉新地址。
     stale_ids: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// 每个平台 ID 最近一次收到广播事件的时刻（v1.5.3，淘汰僵尸 RPA 缓存）。
+    last_seen: Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// 最近一次 start_scan 的时刻。
+    scan_started_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// 适配器事件流是否已收到过广播事件（防事件流不可用时误杀合法条目）。
+    events_alive: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// 清理可能残留的 BLE GATT 连接（v1.5.3）：先尽力退订 OUTBOX CCCD（让对端外设几十毫秒内
@@ -816,10 +882,41 @@ pub async fn ble_central() -> Result<BleCentral, TransportError> {
         .into_iter()
         .next()
         .ok_or_else(|| TransportError::Ble("未检测到蓝牙适配器".into()))?;
+    let last_seen = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let events_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(mut events) = adapter.events().await {
+        let seen_map = last_seen.clone();
+        let alive_flag = events_alive.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = events.next().await {
+                let id_opt = match ev {
+                    CentralEvent::DeviceDiscovered(id)
+                    | CentralEvent::DeviceUpdated(id)
+                    | CentralEvent::ServicesAdvertisement { id, .. }
+                    | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+                    | CentralEvent::ServiceDataAdvertisement { id, .. } => Some(id.to_string()),
+                    _ => None,
+                };
+                if let Some(id) = id_opt {
+                    alive_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut m) = seen_map.lock() {
+                        m.insert(id, std::time::Instant::now());
+                        if m.len() > 1024 {
+                            let cutoff = std::time::Duration::from_secs(120);
+                            m.retain(|_, ts| ts.elapsed() < cutoff);
+                        }
+                    }
+                }
+            }
+        });
+    }
     Ok(BleCentral {
         adapter,
         seen_order: std::sync::Mutex::new(Vec::new()),
         stale_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
+        last_seen,
+        scan_started_at: std::sync::Mutex::new(None),
+        events_alive,
     })
 }
 
@@ -831,6 +928,9 @@ impl BleCentral {
         // SCANPROBE（仅日志）：新一轮扫描重置已 dump 集合并写节头
         if let Ok(mut g) = SCANPROBE_DUMPED.lock() {
             g.clear();
+        }
+        if let Ok(mut s) = self.scan_started_at.lock() {
+            *s = Some(std::time::Instant::now());
         }
         crate::probe::push_line(
             "SCANPROBE BLE广播 一节开始（本轮扫描，每台设备只记一次）".to_string(),
@@ -848,25 +948,41 @@ impl BleCentral {
 
     /// 当前已发现的 BlueLink 设备列表（首次发现序，同名合并，见 merge_same_name）。
     pub async fn list_found(&self) -> Result<Vec<FoundDevice>, TransportError> {
+        let now = std::time::Instant::now();
+        let events_alive = self.events_alive.load(std::sync::atomic::Ordering::Relaxed);
+        let scan_started = self.scan_started_at.lock().ok().and_then(|g| *g);
+        let seen_snapshot: std::collections::HashMap<String, std::time::Instant> =
+            self.last_seen.lock().map(|m| m.clone()).unwrap_or_default();
+
         let mut out = Vec::new();
         for p in self.adapter.peripherals().await.map_err(ble_err)? {
+            let pid = p.id().to_string();
+            if is_ble_scan_entry_expired(
+                seen_snapshot.get(&pid).copied(),
+                scan_started,
+                now,
+                events_alive,
+            ) {
+                continue;
+            }
             // 单台设备的属性读取失败只跳过它自己，不许连累整张列表
             let props = match p.properties().await {
                 Ok(Some(props)) => props,
                 Ok(None) => continue,
                 Err(_) => continue,
             };
-            dump_ble_device_once(&p.id().to_string(), &props);
+            dump_ble_device_once(&pid, &props);
             // 只认广播里带 BlueLink 服务 UUID 的设备。服务列表暂时为空的设备
             // （广播包还没收全）先跳过，后续轮询收到完整广播后自然会出现。
             if !props.services.contains(&SERVICE_UUID) {
                 continue;
             }
             out.push(FoundDevice {
-                id: p.id().to_string(),
+                id: pid,
                 name: props
                     .local_name
                     .clone()
+                    .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "未知设备".to_string()),
                 rssi: props.rssi,
                 paired: false, // BLE 扫描结果不带配对信息
@@ -907,6 +1023,9 @@ impl BleCentral {
     pub async fn forget_device(&self, device_id: &str) {
         if let Ok(mut stale) = self.stale_ids.lock() {
             stale.insert(device_id.to_string(), std::time::Instant::now());
+        }
+        if let Ok(mut seen) = self.last_seen.lock() {
+            seen.remove(device_id);
         }
         if let Ok(peripherals) = self.adapter.peripherals().await {
             for p in peripherals {
@@ -1329,6 +1448,17 @@ pub struct BleServer {
     local_name: String,
 }
 
+fn adv_name_for_platform(local_name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        fit_macos_adv_local_name(local_name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        local_name.to_string()
+    }
+}
+
 /// 检查并在广播停止时自动恢复 BLE 广播（休眠唤醒、蓝牙短暂抖动后自愈）。
 /// 返回 Ok(true) 表示检测到广播已停并成功重启，Ok(false) 表示已在广播或蓝牙未开。
 async fn ensure_ble_advertising(
@@ -1355,13 +1485,16 @@ async fn ensure_ble_advertising(
     if adv {
         return Ok(false);
     }
+    let adv_name = adv_name_for_platform(local_name);
     crate::probe::log(
         "ble",
-        &format!("服务端检测到广播已停止（触发源：{trigger}），正在自动恢复广播"),
+        &format!(
+            "服务端检测到广播已停止（触发源：{trigger}），正在自动恢复广播（广播名 {adv_name}）"
+        ),
     );
     match tokio::time::timeout(
         std::time::Duration::from_secs(6),
-        p.start_advertising(local_name, &[SERVICE_UUID]),
+        p.start_advertising(&adv_name, &[SERVICE_UUID]),
     )
     .await
     {
@@ -1498,15 +1631,21 @@ pub async fn start_ble_server(
             "服务端：服务发布成功（服务 {SERVICE_UUID}，写入特征 {INBOX_UUID}、通知特征 {OUTBOX_UUID}）"
         ),
     );
+    let adv_name = adv_name_for_platform(local_name);
     crate::probe::log_step("ble", "服务端：正在启动广播");
     peripheral
-        .start_advertising(local_name, &[SERVICE_UUID])
+        .start_advertising(&adv_name, &[SERVICE_UUID])
         .await
         .map_err(ble_err)?;
     crate::probe::log_step(
         "ble",
         &format!(
-            "服务端：广播启动请求已接受（可连接、可发现）；广播内容：服务 {SERVICE_UUID}、本机名 {local_name}（广播包由系统按已发布服务自动生成）"
+            "服务端：广播启动请求已接受（可连接、可发现）；广播内容：服务 {SERVICE_UUID}、本机名 {local_name}{}（广播包由系统按已发布服务自动生成）",
+            if adv_name != local_name {
+                format!("（BLE 主包短名 {adv_name}）")
+            } else {
+                String::new()
+            }
         ),
     );
 
@@ -2411,5 +2550,74 @@ mod tests {
         );
         assert_eq!(merged3.len(), 1);
         assert_eq!(merged3[0].id, "old-mac-uuid");
+    }
+
+    /// v1.5.3 回归五：macOS 12–15 主广播包 8 字节上限安全裁剪（ASCII / 中文 / 混合 / 空格），
+    /// 绝不撕裂 UTF-8 字符且长度恒 ≤ 8 字节。
+    #[test]
+    fn macos_ble广播名安全裁至八字节且不撕utf8() {
+        assert_eq!(fit_macos_adv_local_name("M2-Air"), "M2-Air");
+        assert_eq!(fit_macos_adv_local_name("MacBook Pro"), "MacBook");
+        assert_eq!(fit_macos_adv_local_name("张三的MacBook Air"), "张三");
+        assert_eq!(fit_macos_adv_local_name("zpc的Mac"), "zpc的Ma");
+        assert_eq!(fit_macos_adv_local_name("  MyMac  "), "MyMac");
+        for sample in [
+            "MacBook Pro",
+            "张三的MacBook Air",
+            "🚀火箭MacBook",
+            "A非常长的名称",
+        ] {
+            let cut = fit_macos_adv_local_name(sample);
+            assert!(
+                cut.len() <= 8,
+                "样本 {sample} 裁剪结果 {cut:?} 超出 8 字节（{}B）",
+                cut.len()
+            );
+            assert!(!cut.is_empty());
+        }
+    }
+
+    /// v1.5.3 回归六：BLE 扫描缓存自动淘汰离线（>30s）与上轮扫描残留僵尸 RPA（4s 后零活跃），
+    /// 事件流未激活时绝不误杀合法设备。
+    #[test]
+    fn ble_扫描缓存自动淘汰离线与上轮僵尸rpa() {
+        let now = std::time::Instant::now();
+        let sec = std::time::Duration::from_secs;
+
+        // 事件流未激活：永不误杀
+        assert!(!is_ble_scan_entry_expired(
+            None,
+            Some(now - sec(10)),
+            now,
+            false
+        ));
+        // 刚收到广播（2s 前）且在本轮扫描（5s 前起）之后：活跃保留
+        assert!(!is_ble_scan_entry_expired(
+            Some(now - sec(2)),
+            Some(now - sec(5)),
+            now,
+            true
+        ));
+        // 上轮扫描残留僵尸（10s 前见过，本轮扫描已跑 5s 从未再广播）：淘汰
+        assert!(is_ble_scan_entry_expired(
+            Some(now - sec(10)),
+            Some(now - sec(5)),
+            now,
+            true
+        ));
+        // 刚开启本轮扫描 2s（未满 4s 宽限期），暂不淘汰
+        assert!(!is_ble_scan_entry_expired(
+            Some(now - sec(10)),
+            Some(now - sec(2)),
+            now,
+            true
+        ));
+        // 超过 30 秒无任何广播（已离线或 RPA 已轮换）：直接淘汰
+        assert!(is_ble_scan_entry_expired(
+            Some(now - sec(35)),
+            Some(now - sec(1)),
+            now,
+            true
+        ));
     }
 }

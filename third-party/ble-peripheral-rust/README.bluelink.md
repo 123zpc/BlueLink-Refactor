@@ -69,9 +69,10 @@
 3. `src/peripheral/corebluetooth/characteristic_utils.rs`：
    - 仅在描述符非空时调用 `setDescriptors`。
 
-## Windows WinRT 通知结果校验补丁（v1.5.3）
+## Windows WinRT 与 macOS 广播补丁（v1.5.3）
 
 - `src/peripheral/winrt/peripheral_manager.rs`：`update_characteristic` 校验 `NotifyValueAsync().await?` 返回的 `GattClientNotificationResult` 集合——若无任何订阅客户端（`count == 0`）或全部结果均非 `GattCommunicationStatus::Success`，返回明确 `Err` 而不再静默返回 `Ok(())`，使 Windows 服务端能即时察觉对端断链。
+- `src/peripheral/corebluetooth/peripheral_manager.rs`：`start_advertising` 在包含 128-bit 服务 UUID 时按 UTF-8 字符边界把 `CBAdvertisementDataLocalNameKey` 裁至 ≤ 8 字节，规避 macOS 12–15 CoreBluetooth `SCAN_RSP` 恒空且整段丢弃超长名称的问题，让 Windows BLE 扫描能正常显示 Mac 设备名称。
 
 ## 未覆盖的同类风险（如实记录）
 

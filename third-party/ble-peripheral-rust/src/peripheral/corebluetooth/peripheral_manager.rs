@@ -135,12 +135,46 @@ impl PeripheralManager {
     async fn start_advertising(&self, name: &str, uuids: &[Uuid]) -> Result<(), Error> {
         let receiver = self.peripheral_delegate.begin_advertisement_wait()?;
 
+        // BlueLink 补丁（v1.5.3）：BLE 传统主广播包（ADV_IND）仅 31 字节（Flags 3B +
+        // 128-bit Service UUID 18B + LocalName 头 2B = 23B，仅余 8 字节）。macOS 12–15
+        // CoreBluetooth 不再把超长名称放进 SCAN_RSP，而是直接整段丢弃，导致 Windows
+        // 扫描端永远收到空名称（全显示「未知设备」）。存在 128-bit UUID 时按 UTF-8 字符
+        // 边界裁至 ≤8 字节，确保名称 100% 落入 ADV_IND 主广播包。
+        let has_128bit_uuid = uuids.iter().any(|u| {
+            let b = u.as_bytes();
+            !(b[0] == 0x00
+                && b[1] == 0x00
+                && b[4..] == [0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0x80, 0x5f, 0x9b, 0x34, 0xfb])
+        });
+        let max_bytes = if has_128bit_uuid { 8 } else { 26 };
+        let trimmed = name.trim();
+        let adv_name = if trimmed.len() <= max_bytes {
+            trimmed.to_string()
+        } else {
+            let mut end = 0usize;
+            for (idx, ch) in trimmed.char_indices() {
+                let next = idx + ch.len_utf8();
+                if next > max_bytes {
+                    break;
+                }
+                end = next;
+            }
+            let cut = trimmed[..end].trim();
+            if cut.is_empty() && !trimmed.is_empty() {
+                "Mac".to_string()
+            } else {
+                cut.to_string()
+            }
+        };
+
         let mut keys: Vec<&NSString> = vec![];
         let mut objects: Vec<Retained<AnyObject>> = vec![];
 
         unsafe {
-            keys.push(CBAdvertisementDataLocalNameKey);
-            objects.push(Retained::cast(NSString::from_str(name)));
+            if !adv_name.is_empty() {
+                keys.push(CBAdvertisementDataLocalNameKey);
+                objects.push(Retained::cast(NSString::from_str(&adv_name)));
+            }
 
             keys.push(CBAdvertisementDataServiceUUIDsKey);
             objects.push(Retained::cast(NSArray::from_vec(

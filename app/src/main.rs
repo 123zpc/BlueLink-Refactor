@@ -915,15 +915,16 @@ fn match_ble_candidate(
                 return Some((d.id.clone(), d.name.clone()));
             }
         }
-        // 3. BLE 31 字节广播名截断前缀匹配（两端至少 4 字符，避免短词误配）
+        // 3. BLE 31 字节广播名截断前缀匹配（两端至少 4 UTF-8 字节：ASCII 4 字符或中文 2 汉字，
+        // 兼容 macOS 12+ 8 字节短广播名如「MacBook」/「张三」匹配完整电脑名，同时避免短词误配）
         for w in &wanted {
             let w_low = w.to_lowercase();
-            if w_low.chars().count() < 4 {
+            if w_low.len() < 4 {
                 continue;
             }
             if let Some(d) = devices.iter().filter(usable).find(|d| {
                 let dn = d.name.trim().to_lowercase();
-                dn.chars().count() >= 4 && (dn.starts_with(&w_low) || w_low.starts_with(&dn))
+                dn.len() >= 4 && (dn.starts_with(&w_low) || w_low.starts_with(&dn))
             }) {
                 return Some((d.id.clone(), d.name.clone()));
             }

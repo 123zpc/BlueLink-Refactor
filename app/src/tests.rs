@@ -418,6 +418,13 @@ fn ble_重连候选匹配优先新鲜地址并支持广播名与截断前缀() {
         ),
         None
     );
+
+    // 5. 中文 Mac 电脑名在 macOS 12+ 被裁至 8 UTF-8 字节（2 汉字 = 6 字节）照常命中完整名
+    let cn_mac = vec![d("mac-cn-new", "张三")];
+    assert_eq!(
+        match_ble_candidate(&cn_mac, "张三的MacBook Air", None, "mac-cn-old", false),
+        Some(("mac-cn-new".into(), "张三".into()))
+    );
 }
 
 #[test]
