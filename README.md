@@ -39,10 +39,29 @@ BlueLink 是一款点对点的桌面通讯工具：没有账号、没有云端�
 | 系统 | 安装包 |
 | --- | --- |
 | Windows 10 / 11 | `.exe` 安装程序或 `.msi` |
-| macOS（Apple Silicon） | `.dmg` |
+| macOS（Apple Silicon M 系列，macOS 11+） | `.dmg`（或下方终端一键安装） |
 | Linux | `.deb` / `.rpm` / `.AppImage` |
 
-安装包未做商业签名，Windows 或 macOS 首次运行时可能出现安全提示，选择继续运行即可。应用内可手动检查更新。
+Windows 安装包未做商业签名，首次运行若弹出 SmartScreen 提示，点击「更多信息 → 仍要运行」即可。应用内可手动检查更新。
+
+### macOS（Apple Silicon）安装说明
+
+**方式一：终端一键安装（推荐，免「已损坏」弹窗）**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/123zpc/BlueLink-Refactor/main/scripts/install-macos.sh | bash
+```
+
+脚本会自动获取最新正式版 `aarch64.dmg`，校验镜像与代码签名，安装到 `/Applications/BlueLink.app` 并移除隔离属性（重装/升级直接再跑一次即可）。
+
+**方式二：手动下载 `.dmg` 安装**
+
+1. 在 [Releases](https://github.com/123zpc/BlueLink-Refactor/releases) 下载 `BlueLink_*_aarch64.dmg`（`.app.tar.gz` 仅用于应用内自动更新，手动安装请下 `.dmg`），双击打开后将 `BlueLink.app` 拖入「应用程序」。
+2. 本项目采用免费 ad-hoc 签名、未做 Apple 商业公证；经浏览器、微信、AirDrop 等渠道传入 Mac 的文件会被系统打上隔离标记，在较新 macOS（如 Sequoia 15+）上直接双击可能弹出**「已损坏，无法打开」**。在「终端」执行一次以下命令即可正常打开：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/BlueLink.app
+   ```
+3. 首次启动请在系统弹窗中允许 BlueLink 访问蓝牙。
 
 ## 使用
 
@@ -51,10 +70,12 @@ BlueLink 是一款点对点的桌面通讯工具：没有账号、没有云端�
 3. 首次连接时按系统提示完成配对，之后打开即可自动重连。
 4. 连接成功后即可聊天、发图片和文件；接收的文件按日期保存在下载目录中。
 
+> **跨平台蓝牙提示**：macOS 仅支持 BLE，而 Windows 普通模式默认仅开启经典蓝牙。**Mac ↔ Mac** 可直接互连；**Mac ↔ Windows** 互连时，请先在 Windows 端打开「设置 → 开发者模式」并重启 BlueLink，将蓝牙通道切换到 **BLE**。
+
 ## 系统要求
 
 - 带蓝牙的电脑（经典蓝牙或 BLE 均可）
-- Windows 10 / 11、macOS、Linux 主流发行版
+- Windows 10 / 11、macOS 11+（Apple Silicon M 系列）、Linux 主流发行版
 
 ## 架构
 

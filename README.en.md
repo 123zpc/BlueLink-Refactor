@@ -39,10 +39,29 @@ Get the package for your system from this repository's [Releases](https://github
 | System | Package |
 | --- | --- |
 | Windows 10 / 11 | `.exe` installer or `.msi` |
-| macOS (Apple Silicon) | `.dmg` |
+| macOS (Apple Silicon M-series, macOS 11+) | `.dmg` (or one-line install below) |
 | Linux | `.deb` / `.rpm` / `.AppImage` |
 
-The packages are not commercially code-signed, so Windows or macOS may show a security prompt on first launch — choose to run it anyway. Updates can be checked manually in the app.
+Windows packages are not commercially code-signed — if SmartScreen pops up on first launch, click **More info → Run anyway**. Updates can be checked manually in the app.
+
+### macOS (Apple Silicon) Installation
+
+**Option 1: One-line Terminal install (recommended — no "damaged" prompt)**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/123zpc/BlueLink-Refactor/main/scripts/install-macos.sh | bash
+```
+
+The script fetches the latest `aarch64.dmg`, verifies the disk image and code signature, installs `/Applications/BlueLink.app`, and clears the quarantine flag (re-run the same command to upgrade).
+
+**Option 2: Manual `.dmg` install**
+
+1. Download `BlueLink_*_aarch64.dmg` from [Releases](https://github.com/123zpc/BlueLink-Refactor/releases) (skip `.app.tar.gz`, which is for the in-app updater), open it, and drag `BlueLink.app` into **Applications**.
+2. Because this open-source build uses free ad-hoc signing without Apple notarization, files received via browsers, chat apps, or AirDrop carry `com.apple.quarantine`, which causes newer macOS versions (such as Sequoia 15+) to show **"is damaged and can't be opened"**. Run this command once in Terminal:
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/BlueLink.app
+   ```
+3. On first launch, allow Bluetooth permission when prompted by macOS.
 
 ## Usage
 
@@ -51,10 +70,12 @@ The packages are not commercially code-signed, so Windows or macOS may show a se
 3. Follow the system prompt to pair on first connection; after that, BlueLink reconnects automatically.
 4. Once connected, chat and send images and files; received files are saved by date in the downloads folder.
 
+> **Cross-platform Bluetooth note**: macOS only supports BLE, while Windows defaults to Classic Bluetooth in normal mode. **Mac ↔ Mac** connects directly over BLE; to connect **Mac ↔ Windows**, enable **Settings → Developer Mode** on Windows, restart BlueLink, and switch the Bluetooth transport to **BLE**.
+
 ## System Requirements
 
 - A computer with Bluetooth (Classic Bluetooth or BLE)
-- Windows 10 / 11, macOS, or a mainstream Linux distribution
+- Windows 10 / 11, macOS 11+ (Apple Silicon M-series), or a mainstream Linux distribution
 
 ## Architecture
 
