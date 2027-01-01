@@ -84,13 +84,30 @@ async function wireEvents() {
       // 下翻/回到底部时自然出现；日期栏也不补（新消息日期未挂载）。
       if (state.follow.chat) jumpToLatestChat();
     }
-    else { appendMessage($("messages"), m, state.renderedChat, {}); rebuildDateRail(); }
+    else if (m.conversation_id === state.peerConvId) {
+      // v1.5.3：严禁跨会话串台——已连设备 A 但在翻看设备 B 历史时，
+      // 设备 A 发来的新消息绝不能画进设备 B 的消息流。
+      appendMessage($("messages"), m, state.renderedChat, {});
+      rebuildDateRail();
+    }
   });
   await listen("notification_activated", (e) => {
     // 点系统通知（Windows WinRT 激活回调）回窗：后端已把窗口带回前台，
     // 这里只负责打开对应会话（设备会话回聊天页，AI 会话回 AI 页）。
     const cid = e.payload && e.payload.conversation_id;
     if (cid && (cid === state.aiConvId || cid.startsWith("ai"))) { switchView("ai"); return; }
+    if (cid && cid !== state.peerConvId) {
+      const prevConvId = state.peerConvId;
+      if (typeof flushPeerDraft === "function") flushPeerDraft(prevConvId);
+      state.peerConvId = cid;
+      state.peerConvTitle = (cid === state.connectedConvId && state.peerName) ? state.peerName : "";
+      state.replyTo = null;
+      const rbar = $("reply-bar");
+      if (rbar) rbar.classList.add("hidden");
+      if (typeof pendingAiRoute !== "undefined") pendingAiRoute = null;
+      const abar = $("ai-route-bar");
+      if (abar) abar.classList.add("hidden");
+    }
     state.chatDetailOpen = true; // 通知直达打开详情（入口模型定版的明确动作）
     switchView("chat");
     loadChatMessages(); // ㉛ 通知回窗看历史同样不问连接状态
@@ -191,10 +208,10 @@ async function wireEvents() {
     if (!apply()) setTimeout(apply, 400);
   });
   await listen("peer_typing", (e) => {
-    // #20 双保险（v2.6.5）：提示只在已连接时显示；每次亮起都重置
-    // 4 秒自灭计时——对端输到一半断线/停手而「停止输入」事件没到时
-    // 也不会永远挂着。断开连接时由 connection_state 直接清（硬绑定）。
-    if (e.payload && state.connected) {
+    // #20 / v1.5.3 双保险：提示只在「已连接且正在看该已连接设备会话」时显示；
+    // 每次亮起都重置 4 秒自灭计时——对端输到一半断线/停手而「停止输入」事件没到时
+    // 也不会永远挂着。断开连接或切到其他设备历史会话时立即清。
+    if (e.payload && isViewingConnectedPeer()) {
       $("typing-hint").classList.remove("hidden");
       ringPulse("peer");
       clearTimeout(peerTypingTimer);
@@ -1411,7 +1428,7 @@ async function rerenderAll() {
   paintLocaleSeg();
   paintComposerKeyHints();
   applyAside();
-  syncPeerHead();
+  syncOfflineUI();
   refreshBtState();
   updateStepsCard(!!state.lastPeer);
   loadConversations();
@@ -2277,6 +2294,9 @@ async function initViewerWindow() {
               // v1.0.1：在 AI 页放下 → 进 AI 文本附件队列（只收文本文件）
               const added = await stageAiFilePaths(p.paths || []);
               if (added) showToast(I18N.t("ai.addedTextAttachmentsPressTheSendKeyToSendThemWithTheQuestionToAi", { added: added }));
+            } else if (!isViewingConnectedPeer()) {
+              // v1.5.3：未连接，或已连设备 A 但正在看设备 B 历史时禁止拖放入队
+              showToast(I18N.t(state.connected ? "conn.cannotSendToInactivePeer" : "conn.noDeviceConnectedTheFileWasNotSent"));
             } else {
               const added = await stageFilePaths(p.paths || []);
               if (added) showToast(I18N.t("file.addedFilesPressTheSendKeyToSendThem", { added: added }));
@@ -2297,7 +2317,12 @@ async function initViewerWindow() {
   $("guide-my-name").textContent = state.identity.name;
   refreshBtState();
   loadLastPeer();
-  if (state.identity.connected) state.connected = true;
+  if (state.identity.connected) {
+    state.connected = true;
+    state.linkState = "on";
+    state.connectedConvId = state.identity.connected_conv_id || state.connectedConvId || null;
+    if (state.identity.peer_name) state.peerName = state.identity.peer_name;
+  }
   // #2 入口定版（v2.6.2，用户确认）：冷启动默认停在连接页，不恢复
   // 上次页面；历史经会话列表进入聊天页时才加载（switchView 兜底）。
   switchView("connect");
@@ -2578,6 +2603,10 @@ function buildGroupBubble(bubble, m, row) {
   });
   // #8 重发（失败环点击与小字行重试按钮共用一条路径）
   const doResend = async () => {
+    if (!isViewingConnectedPeer() || (m.conversation_id && m.conversation_id !== state.connectedConvId)) {
+      showToast(I18N.t("conn.cannotResendForInactivePeer"));
+      return;
+    }
     try {
       await invoke("resend_message", { messageId: m.id });
       row.remove();
@@ -2594,6 +2623,10 @@ function buildGroupBubble(bubble, m, row) {
     if (mode === "failed") {
       // QA 240：接收侧点失败环给明确提示，不许装死（QA 239 补）
       if (m.sender !== "me") { showToast(I18N.t("conn.thisImageGroupWasSentByTheOtherSideAndCannotBeResentAskThemTo")); return; }
+      if (!isViewingConnectedPeer() || (m.conversation_id && m.conversation_id !== state.connectedConvId)) {
+        showToast(I18N.t("conn.cannotResendForInactivePeer"));
+        return;
+      }
       if (await showConfirm(I18N.t("file.resendTheWholeGroupOfImages", { length: items.length }), I18N.t("file.resendGroup"))) await doResend();
       return;
     }

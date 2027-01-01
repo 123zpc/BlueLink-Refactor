@@ -739,6 +739,10 @@ function buildMessageEl(m, opts = {}) {
     });
     // #8 重发（失败环点击与小字行重试按钮共用一条路径）
     const doResend = async () => {
+      if (!isViewingConnectedPeer() || (m.conversation_id && m.conversation_id !== state.connectedConvId)) {
+        showToast(I18N.t("conn.cannotResendForInactivePeer"));
+        return;
+      }
       try {
         await invoke("resend_message", { messageId: m.id });
         row.remove();
@@ -757,6 +761,10 @@ function buildMessageEl(m, opts = {}) {
         // QA 240：接收侧点失败环不许装死（会以为按钮坏了）——给
         // 明确提示；重发只有发送方能做（QA 239）
         if (m.sender !== "me") { showToast(I18N.t("conn.thisFileWasSentByTheOtherSideAndCannotBeResentAskThemToSendIt")); return; }
+        if (!isViewingConnectedPeer() || (m.conversation_id && m.conversation_id !== state.connectedConvId)) {
+          showToast(I18N.t("conn.cannotResendForInactivePeer"));
+          return;
+        }
         if (await showConfirm(I18N.t("file.resendThisFile"), I18N.t("file.resend"))) await doResend();
         return;
       }
@@ -925,6 +933,10 @@ function applyStatus(el, mid, status, mine) {
   el.classList.toggle("failed", asFail);
   el.title = asFail ? I18N.t("file.failedToSendClickToRetry") : "";
   el.onclick = asFail ? async () => {
+    if (!isViewingConnectedPeer()) {
+      showToast(I18N.t("conn.cannotResendForInactivePeer"));
+      return;
+    }
     try {
       const rowEl = document.querySelector(`[data-mid="${mid}"]`);
       await invoke("resend_message", { messageId: mid });
@@ -1344,12 +1356,17 @@ async function locateMessage(conversationId, messageId, colorHex) {
       state.aiConvId = conversationId;
       state.renderedAi.clear();
     } else if (!isAi && conversationId && conversationId !== state.peerConvId) {
+      const prevConvId = state.peerConvId;
+      if (typeof flushPeerDraft === "function") flushPeerDraft(prevConvId);
       state.peerConvId = conversationId;
       state.peerConvTitle = "";
       state.renderedChat.clear();
       state.replyTo = null;
       const rbar = $("reply-bar");
       if (rbar) rbar.classList.add("hidden");
+      if (typeof pendingAiRoute !== "undefined") pendingAiRoute = null;
+      const abar = $("ai-route-bar");
+      if (abar) abar.classList.add("hidden");
       peerSwitched = true;
     }
     // 入口模型定版：定位直达同样是「明确打开详情」，置旗供切回恢复
@@ -1366,9 +1383,11 @@ async function locateMessage(conversationId, messageId, colorHex) {
         if (inp) {
           inp.value = (conv && conv.draft) ? conv.draft : "";
           if (typeof autoGrow === "function") autoGrow(inp);
+          if (typeof updateDocBar === "function") updateDocBar();
         }
       } catch (_) { /* 忽略：标题稍后由 loadConversations 补齐 */ }
-      if (typeof syncPeerHead === "function") syncPeerHead();
+      if (typeof syncOfflineUI === "function") syncOfflineUI();
+      else if (typeof syncPeerHead === "function") syncPeerHead();
       if (typeof loadConversations === "function") loadConversations();
     }
     // v1.4.0：等置顶栏显隐落定再定位滚动，避免跳转途中 #pin-bar 撑开/收起改变容器高度
@@ -1653,13 +1672,62 @@ async function locateMessage(conversationId, messageId, colorHex) {
   closeDrawer();
 }
 
-/** ㉛ 未连接态的聊天页形态：输入行换成提示带（同一位置），顶栏状态
- * 如实。浏览路径（会话列表/消息加载/分页/跳转）一律不看连接状态——
- * 历史是本地数据。 */
+/** ㉛ 未连接态的聊天页形态（含 v1.5.3 已连设备 A 但正在翻看设备 B 历史会话）：
+ * 输入行及关联工具条换成提示带（同一位置），顶栏状态如实。浏览路径（会话列表/
+ * 消息加载/分页/跳转）一律不看连接状态——历史是本地数据。 */
+function isViewingConnectedPeer() {
+  return !!(
+    state.connected
+    && state.connectedConvId
+    && state.peerConvId
+    && state.peerConvId === state.connectedConvId
+  );
+}
+
 function syncOfflineUI() {
-  const off = !state.connected;
-  $("offline-band").classList.toggle("hidden", !off);
-  document.querySelector("#composer .composer-row").classList.toggle("hidden", off);
+  const canSend = isViewingConnectedPeer();
+  const viewingOtherPeer = !!(
+    state.connected
+    && state.connectedConvId
+    && state.peerConvId
+    && state.peerConvId !== state.connectedConvId
+  );
+  const off = !canSend;
+  const band = $("offline-band");
+  if (band) {
+    band.classList.toggle("hidden", !off);
+    const bandText = band.querySelector("span");
+    if (bandText) {
+      bandText.textContent = viewingOtherPeer
+        ? I18N.t("conn.connectedOtherPeerViewHistoryOnly", { v: state.peerName || I18N.t("conn.otherDevice") })
+        : I18N.t("conn.notConnectedYouCanOnlyViewHistory");
+    }
+  }
+  const goBtn = $("btn-go-connect");
+  if (goBtn) {
+    goBtn.textContent = viewingOtherPeer
+      ? I18N.t("conn.backToActiveChat")
+      : I18N.t("conn.goToConnect");
+  }
+  const row = document.querySelector("#composer .composer-row");
+  if (row) row.classList.toggle("hidden", off);
+  const attachBar = $("attach-bar");
+  if (attachBar) attachBar.classList.toggle("hidden", off || !state.pendingFiles.length);
+  const replyBar = $("reply-bar");
+  if (replyBar) replyBar.classList.toggle("hidden", off || !state.replyTo);
+  const aiRouteBar = $("ai-route-bar");
+  if (aiRouteBar) {
+    const hasRoute = typeof pendingAiRoute !== "undefined" && !!pendingAiRoute;
+    aiRouteBar.classList.toggle("hidden", off || !hasRoute);
+  }
+  const aiPick = $("ai-pick");
+  if (aiPick && off) aiPick.classList.add("hidden");
+  const docBar = $("doc-bar");
+  if (docBar) {
+    const hasDoc = typeof docSuggestion !== "undefined" && !!docSuggestion;
+    docBar.classList.toggle("hidden", off || !hasDoc);
+  }
+  if (off && typeof clearPeerTyping === "function") clearPeerTyping();
   // #17 断开钮随连接状态走（v2.6.5）：未连接时根本不显示（旧版只是
   // 禁用、还摆在顶栏——状态写着未连接却挂着「断开」，真机两度实锤）；
   // 连接中/已连接/重连中才出现，可点断开/取消。
@@ -1691,7 +1759,31 @@ function syncPeerHead() {
   // 连接状态变化时顺手刷新开发者区的协商 MTU 展示（QA 266）
   refreshDevMtu();
 }
-$("btn-go-connect").addEventListener("click", () => switchView("connect"));
+$("btn-go-connect").addEventListener("click", async () => {
+  if (state.connected && state.connectedConvId && state.peerConvId !== state.connectedConvId) {
+    const prevConvId = state.peerConvId;
+    if (typeof flushPeerDraft === "function") flushPeerDraft(prevConvId);
+    state.peerConvId = state.connectedConvId;
+    state.peerConvTitle = state.peerName || "";
+    state.replyTo = null;
+    const rbar = $("reply-bar");
+    if (rbar) rbar.classList.add("hidden");
+    if (typeof pendingAiRoute !== "undefined") pendingAiRoute = null;
+    const abar = $("ai-route-bar");
+    if (abar) abar.classList.add("hidden");
+    try {
+      const convs = await invoke("list_conversations");
+      const cur = Array.isArray(convs) ? convs.find((c) => c.id === state.connectedConvId) : null;
+      if (cur && cur.title) state.peerConvTitle = cur.title;
+    } catch (_) { /* 标题已有 peerName 兜底 */ }
+    state.chatDetailOpen = true;
+    switchView("chat");
+    loadChatMessages();
+    syncOfflineUI();
+    return;
+  }
+  switchView("connect");
+});
 document.querySelector(".capsule").addEventListener("click", () => switchView("connect"));
 
 // ---------- 视图切换 ----------
@@ -1906,17 +1998,27 @@ async function loadConversations() {
       // 不重载——浏览位置保持不重置
       item.addEventListener("click", () => {
         const switching = state.peerConvId !== c.id;
+        if (switching) {
+          const prevConvId = state.peerConvId;
+          if (typeof flushPeerDraft === "function") flushPeerDraft(prevConvId);
+          state.replyTo = null;
+          const rbar = $("reply-bar");
+          if (rbar) rbar.classList.add("hidden");
+          if (typeof pendingAiRoute !== "undefined") pendingAiRoute = null;
+          const abar = $("ai-route-bar");
+          if (abar) abar.classList.add("hidden");
+        }
         state.peerConvId = c.id;
         state.peerConvTitle = c.title || "";
         state.chatDetailOpen = true; // 入口模型定版：进详情的手动路径唯一就是列表点选
         switchView("chat");
         if (switching) loadChatMessages();
-        syncPeerHead();
+        syncOfflineUI();
       });
       list.appendChild(item);
     } catch (_) { /* 单条坏数据跳过，不打断整表 */ }
   }
-  syncPeerHead();
+  syncOfflineUI();
 }
 
 // ---------- 聊天 ----------
@@ -1962,9 +2064,15 @@ async function loadChatMessages(opts = {}) {
   state.chatLoadingNewer = false;
   if (!opts.skipResnap && state.follow.chat) container.scrollTop = container.scrollHeight;
   if (typeof syncBottomBtn === "function") syncBottomBtn();
-  // 恢复草稿
+  // 恢复本会话草稿（切离旧会话前已通过 flushPeerDraft 落盘，不会跨会话串写）
   const conv = Array.isArray(convs) ? convs.find((c) => c.id === state.peerConvId) : null;
-  if (conv && conv.draft) { $("input").value = conv.draft; autoGrow($("input")); }
+  if (!state.peerConvTitle && conv && conv.title) {
+    state.peerConvTitle = conv.title;
+    syncPeerHead();
+  }
+  $("input").value = (conv && conv.draft) ? conv.draft : "";
+  autoGrow($("input"));
+  updateDocBar();
   refreshPinBar();
   rebuildDateRail();
   // QA 307：同 loadAiMessages——异步整表渲染落定后补重贴底（动画回底时由 jumpToLatestChat 接管）
@@ -2488,6 +2596,10 @@ document.addEventListener("mousedown", (e) => {
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closePinList(); });
 
 function setReply(m) {
+  if (!isViewingConnectedPeer() || (m && m.conversation_id && m.conversation_id !== state.connectedConvId)) {
+    showToast(I18N.t(state.connected ? "conn.cannotSendToInactivePeer" : "conn.notConnectedYouCanOnlyViewHistory"));
+    return;
+  }
   state.replyTo = m.id;
   const bar = $("reply-bar");
   bar.classList.remove("hidden");
@@ -2538,7 +2650,7 @@ function updateDocBar() {
 }
 function updateDocBarNow() {
   docSuggestion = docDismissed ? null : detectDocument($("input").value);
-  if (docSuggestion) {
+  if (docSuggestion && isViewingConnectedPeer()) {
     $("doc-bar-text").textContent = docSuggestion.kind === "code"
       ? I18N.t("file.codeDetectedItWillBeSentAsAFile", { name: docSuggestion.name })
       : I18N.t("file.contentIsLongItWillBeSentAsADocument", { name: docSuggestion.name });
@@ -2551,7 +2663,7 @@ $("doc-bar-cancel").addEventListener("click", () => { docDismissed = true; updat
 // 粘贴格式优先级（重要）：Excel 等复制时剪贴板同时带文字与图片两种格式，
 // 必须优先取文字——粘进来就是文字，不超限直接按文字发送，绝不能变成图片；
 // 将来做图片粘贴时，图片分支也只处理剪贴板里没有文字的纯图片（如截图）。
-$("input").addEventListener("paste", () => setTimeout(updateDocBar, 0));
+$("input").addEventListener("paste", () => { if (isViewingConnectedPeer()) setTimeout(updateDocBar, 0); });
 
 // ---------- 待发文件队列（多文件批量发送，用户 2026-11-20 定版） ----------
 // 附件按钮多选、输入框粘贴文件、拖放文件三个入口都汇入这条队列；
@@ -2600,7 +2712,7 @@ function renderAttachBar() {
     grow.classList.add("hidden");
   }
   $("attach-count").textContent = state.pendingFiles.length ? I18N.t("file.filesQueuedToSend", { length: state.pendingFiles.length }) : "";
-  bar.classList.toggle("hidden", state.pendingFiles.length === 0);
+  bar.classList.toggle("hidden", state.pendingFiles.length === 0 || !isViewingConnectedPeer());
 }
 $("attach-group-toggle").addEventListener("change", () => { state.attachGroupTouched = true; });
 $("attach-clear").addEventListener("click", () => {
@@ -2690,6 +2802,11 @@ async function stageHugeTextAsFile(text) {
 }
 
 $("input").addEventListener("paste", async (e) => {
+  if (!isViewingConnectedPeer()) {
+    e.preventDefault();
+    showToast(I18N.t(state.connected ? "conn.cannotSendToInactivePeer" : "conn.notConnectedYouCanOnlyViewHistory"));
+    return;
+  }
   const cd = e.clipboardData;
   if (!cd) return;
   const text = cd.getData("text/plain") || "";
@@ -2744,6 +2861,13 @@ async function sendCurrent() {
   const raw = $("input").value;
   let text = raw.trim();
   if (!text && !state.pendingFiles.length) return;
+  // v1.5.3 跨会话硬锁：已连接设备 A 却打开了设备 B 的历史会话时，
+  // 绝不允许把消息/文件/文档发给 A（后端也同口径校验 conversationId）。
+  if (!isViewingConnectedPeer()) {
+    showToast(I18N.t(state.connected ? "conn.cannotSendToInactivePeer" : "conn.notConnectedYouCanOnlyViewHistory"));
+    return;
+  }
+  const targetConvId = state.peerConvId;
   // #2 发送侧同闸（v2.6.5）：不管内容是怎么进输入框的，超限一律先转
   // 文件入队、再走文件队列发送——文字发送路径要全文分类、落库后还要
   // 渲染成巨气泡，30 万行级两头都是冻死源。转文件后 text 清空，下方
@@ -2757,7 +2881,7 @@ async function sendCurrent() {
     $("input").value = ""; autoGrow($("input"));
     docDismissed = false;
     updateDocBar();
-    invoke("save_draft", { conversationId: state.peerConvId, text: "" }).catch(() => {});
+    invoke("save_draft", { conversationId: targetConvId, text: "" }).catch(() => {});
     text = "";
     if (!state.pendingFiles.length) return;
   }
@@ -2767,9 +2891,9 @@ async function sendCurrent() {
   // 每个文件一条消息、各自进度；单个失败提示并跳过、不堵住后面）
   if (state.pendingFiles.length) {
     const queue = state.pendingFiles;
-    if (!state.connected) {
-      // 未连接时保留队列（连上后点发送即可），只提示不清空
-      showToast(I18N.t("conn.noDeviceConnectedTheFileWasNotSent"));
+    if (!isViewingConnectedPeer()) {
+      // 未连接或已切会话时保留队列，只提示不清空
+      showToast(I18N.t(state.connected ? "conn.cannotSendToInactivePeer" : "conn.noDeviceConnectedTheFileWasNotSent"));
     } else {
       // 图片组（v2.6.0 定版）：队列里图片超过 3 张且合并开关开着时，
       // 图片子集整体走一组发送（保持相对顺序，在第一张图片的位置
@@ -2787,7 +2911,7 @@ async function sendCurrent() {
         const paths = batch;
         batch = [];
         try {
-          const fails = await invoke("send_files_batch", { paths });
+          const fails = await invoke("send_files_batch", { paths, conversationId: targetConvId });
           for (const msg of fails || []) showToast(msg);
         } catch (e) { showToast(I18N.t("file.failedToSendTheFile", { e: humanizeWsaError(e) })); }
       };
@@ -2797,7 +2921,7 @@ async function sendCurrent() {
           groupSent = true;
           await flushBatch();
           const paths = queue.filter((q) => isImageExt(fileExt(q.name))).map((q) => q.path);
-          try { await invoke("send_image_group", { paths }); }
+          try { await invoke("send_image_group", { paths, conversationId: targetConvId }); }
           catch (e) { showToast(I18N.t("file.failedToSendTheImageGroup", { e: humanizeWsaError(e) })); }
           continue;
         }
@@ -2822,13 +2946,13 @@ async function sendCurrent() {
     $("input").value = ""; autoGrow($("input"));
     docDismissed = false;
     updateDocBar();
-    invoke("save_draft", { conversationId: state.peerConvId, text: "" }).catch(() => {});
+    invoke("save_draft", { conversationId: targetConvId, text: "" }).catch(() => {});
     chatAiBusy = true;
     // ④ 发出即挂等待气泡：回答经事件回推落库前界面必须有动静，
     // 否则走对方转发时十几秒空白像卡死。路由决定等待文案。
     const waitRow = appendChatAiWaiting(src === "peer" || (src === "default" && aiRouteIsPeer()), { bindNext: true });
     try {
-      await invoke("chat_ask_ai", { conversationId: state.peerConvId, source: src, text, thinking: currentThinking() });
+      await invoke("chat_ask_ai", { conversationId: targetConvId, source: src, text, thinking: currentThinking() });
     } catch (e) {
       showToast(I18N.t("ai.failedToAskAi2") + e);
     } finally { waitRow.remove(); delete state.aiWaitRows["messages"]; chatAiBusy = false; }
@@ -2842,16 +2966,18 @@ async function sendCurrent() {
   updateDocBar();
   state.replyTo = null;
   $("reply-bar").classList.add("hidden");
-  invoke("save_draft", { conversationId: state.peerConvId, text: "" }).catch(() => {});
+  invoke("save_draft", { conversationId: targetConvId, text: "" }).catch(() => {});
   try {
     if (asDoc) {
       // 转文档发送：文件气泡由后端事件回推，与选文件发送一致
-      await invoke("send_document", { name: asDoc.name, content: raw });
+      await invoke("send_document", { name: asDoc.name, content: raw, conversationId: targetConvId });
       ringPulse("me");
     } else {
-      const m = await invoke("send_text", { text, replyTo });
+      const m = await invoke("send_text", { text, replyTo, conversationId: targetConvId });
       ringPulse("me");
-      appendMessage($("messages"), m, state.renderedChat, {});
+      if (m && m.conversation_id === state.peerConvId) {
+        appendMessage($("messages"), m, state.renderedChat, {});
+      }
     }
   } catch (e) {
     showToast(I18N.t("file.failedToSend2") + e);
@@ -2864,21 +2990,51 @@ $("input").addEventListener("keydown", (e) => {
   handleComposerKey(e, $("input"), sendCurrent);
 });
 let typingTimer = null, draftTimer = null;
+/** 切离当前活跃会话前，落盘未防抖完成的草稿并清掉正在输入状态，防止草稿串写入新会话。 */
+function flushPeerDraft(convId) {
+  if (typingTimer) {
+    clearTimeout(typingTimer);
+    typingTimer = null;
+    if (convId && state.connected && convId === state.connectedConvId) {
+      invoke("send_typing", { typing: false, conversationId: convId }).catch(() => {});
+    }
+  }
+  if (draftTimer) {
+    clearTimeout(draftTimer);
+    draftTimer = null;
+    if (convId && state.connected && convId === state.connectedConvId) {
+      const val = $("input").value;
+      if (val.length <= PASTE_FILE_THRESHOLD) {
+        invoke("save_draft", { conversationId: convId, text: val }).catch(() => {});
+      }
+    }
+  }
+}
 $("input").addEventListener("input", () => {
+  if (!isViewingConnectedPeer()) return;
+  const convId = state.peerConvId;
   updateDocBar();
-  invoke("send_typing", { typing: true }).catch(() => {});
+  invoke("send_typing", { typing: true, conversationId: convId }).catch(() => {});
   clearTimeout(typingTimer);
-  typingTimer = setTimeout(() => invoke("send_typing", { typing: false }).catch(() => {}), 1500);
+  typingTimer = setTimeout(() => {
+    typingTimer = null;
+    invoke("send_typing", { typing: false, conversationId: convId }).catch(() => {});
+  }, 1500);
   clearTimeout(draftTimer);
   draftTimer = setTimeout(() => {
+    draftTimer = null;
     // #2：超大内容不存草稿（每次输入都整篇搬运过 IPC 本身就是负担，
     // 且超限内容发送时一律转文件、草稿恢复也没有意义）
-    if (!state.peerConvId || $("input").value.length > PASTE_FILE_THRESHOLD) return;
-    invoke("save_draft", { conversationId: state.peerConvId, text: $("input").value }).catch(() => {});
+    if (!convId || state.peerConvId !== convId || $("input").value.length > PASTE_FILE_THRESHOLD) return;
+    invoke("save_draft", { conversationId: convId, text: $("input").value }).catch(() => {});
   }, 400);
 });
 
 $("btn-file").addEventListener("click", async () => {
+  if (!isViewingConnectedPeer()) {
+    showToast(I18N.t(state.connected ? "conn.cannotSendToInactivePeer" : "conn.noDeviceConnectedTheFileWasNotSent"));
+    return;
+  }
   // #17 防重入：选择器开着时连点不叠开第二个（叠开时后一个结果会
   // 把前一个吞掉，表现为「选了没入队」）。
   if (state.pickingFiles) return;

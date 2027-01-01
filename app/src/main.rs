@@ -73,16 +73,26 @@ struct Identity {
     code_display: String,
     download_dir: String,
     connected: bool,
+    connected_conv_id: Option<String>,
+    peer_name: Option<String>,
 }
 
 async fn identity_of(node: &Arc<Node>) -> Identity {
+    let active = node.active_conversation_info().await;
+    let connected = active.is_some();
+    let (connected_conv_id, peer_name) = match active {
+        Some((cid, pname)) => (Some(cid), Some(pname)),
+        None => (None, None),
+    };
     Identity {
         device_id: node.device_id.clone(),
         name: node.device_name.clone(),
         code: node.my_code(),
         code_display: bluelink_domain::format_code(&node.my_code()),
         download_dir: node.download_dir().to_string_lossy().to_string(),
-        connected: node.is_connected().await,
+        connected,
+        connected_conv_id,
+        peer_name,
     }
 }
 
@@ -1284,7 +1294,13 @@ async fn send_text(
     state: State<'_, AppState>,
     text: String,
     reply_to: Option<String>,
+    conversation_id: Option<String>,
 ) -> Result<Message, String> {
+    state
+        .node
+        .verify_active_conversation(conversation_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     state
         .node
         .send_text(&text, reply_to)
@@ -1293,7 +1309,16 @@ async fn send_text(
 }
 
 #[tauri::command]
-async fn send_file_path(state: State<'_, AppState>, path: String) -> Result<String, String> {
+async fn send_file_path(
+    state: State<'_, AppState>,
+    path: String,
+    conversation_id: Option<String>,
+) -> Result<String, String> {
+    state
+        .node
+        .verify_active_conversation(conversation_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     state
         .node
         .send_file(std::path::Path::new(&path))
@@ -1308,7 +1333,13 @@ async fn send_file_path(state: State<'_, AppState>, path: String) -> Result<Stri
 async fn send_files_batch(
     state: State<'_, AppState>,
     paths: Vec<String>,
+    conversation_id: Option<String>,
 ) -> Result<Vec<String>, String> {
+    state
+        .node
+        .verify_active_conversation(conversation_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
     Ok(state.node.send_files_batch(&paths).await)
 }
@@ -1318,7 +1349,13 @@ async fn send_files_batch(
 async fn send_image_group(
     state: State<'_, AppState>,
     paths: Vec<String>,
+    conversation_id: Option<String>,
 ) -> Result<String, String> {
+    state
+        .node
+        .verify_active_conversation(conversation_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
     state
         .node
@@ -1371,7 +1408,13 @@ async fn send_document(
     state: State<'_, AppState>,
     name: String,
     content: String,
+    conversation_id: Option<String>,
 ) -> Result<String, String> {
+    state
+        .node
+        .verify_active_conversation(conversation_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())?;
     let safe: String = name
         .chars()
         .map(|c| {
@@ -1394,7 +1437,19 @@ async fn send_document(
 }
 
 #[tauri::command]
-async fn send_typing(state: State<'_, AppState>, typing: bool) -> Result<(), String> {
+async fn send_typing(
+    state: State<'_, AppState>,
+    typing: bool,
+    conversation_id: Option<String>,
+) -> Result<(), String> {
+    if state
+        .node
+        .verify_active_conversation(conversation_id.as_deref())
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
     state.node.send_typing(typing).await;
     Ok(())
 }

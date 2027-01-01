@@ -1909,6 +1909,30 @@ impl Node {
         self.peer.lock().await.is_some()
     }
 
+    /// 核对目标会话是否为当前已连接的对端会话（v1.5.3）：
+    /// 防止已连接设备 A 时，用户在会话列表切到设备 B 后误向 A 发消息/文件/输入态。
+    pub async fn verify_active_conversation(
+        &self,
+        expected_conv_id: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        let session = self.session().await?;
+        if let Some(cid) = expected_conv_id.filter(|s| !s.is_empty()) {
+            if cid != session.conversation_id {
+                return Err(ServiceError::Other(
+                    "当前连接的不是该设备，无法向此会话发送消息".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 当前已连接会话的 `(conversation_id, peer_name)` 快照（未连接返回 `None`）。
+    /// 供前端启动/重载时 `get_identity` 同步 `connectedConvId` 与 `peerName`。
+    pub async fn active_conversation_info(&self) -> Option<(String, String)> {
+        let session = self.peer.lock().await.clone()?;
+        Some((session.conversation_id.clone(), session.peer.name.clone()))
+    }
+
     /// 当前会话的对端名与传输方式（QA 269 适配器看门狗附上下文
     /// 用，只读快照；未连接返回 None）。传输方式按设备 ID 前缀
     /// 粗分：classic: = 经典蓝牙、tcp: = 局域网、其余 = BLE 家族。
@@ -3785,9 +3809,16 @@ impl Node {
         if m.sender != Sender::Me {
             return Err(ServiceError::Other("只能重发自己发送的消息".into()));
         }
+        // v1.5.3 跨会话硬锁：已连接设备 A 时禁止重发设备 B 的失败消息/文件/图组，
+        // 否则会把设备 B 的历史消息误发给当前连接的设备 A。
+        let session = self.session().await?;
+        if m.conversation_id != session.conversation_id {
+            return Err(ServiceError::Other(
+                "该消息属于其他设备会话，当前未连接该设备，无法重发".into(),
+            ));
+        }
         match m.kind {
             MessageKind::Text => {
-                let session = self.session().await?;
                 self.storage
                     .update_message_status(&m.id, MessageStatus::Sending)?;
                 self.emit(Event::MessageStatus {

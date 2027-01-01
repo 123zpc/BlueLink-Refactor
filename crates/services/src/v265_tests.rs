@@ -122,3 +122,143 @@ async fn ble_发送使用8kb分片且取消立即通知对端() {
     let _ = send_task.await.unwrap();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// v1.5.3 跨会话硬锁回归：已连接设备 A 时，后端必须拒绝向设备 B 发送（verify_active_conversation）
+/// 或重发设备 B 的失败消息（resend_message），绝不把设备 B 的消息误发给设备 A；
+/// 同理对当前已连接设备 A 的发送与重发必须正常放行。
+#[tokio::test]
+async fn 已连接设备a时拒绝向设备b发送或重发消息() {
+    let base = std::env::temp_dir().join(format!("bl-v153-peer-guard-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let node = Node::new(&base, "local-host").expect("建节点");
+
+    // 未连接时 active_conversation_info 为 None，verify_active_conversation 报错
+    assert!(node.active_conversation_info().await.is_none());
+    assert!(node
+        .verify_active_conversation(Some("peer-a"))
+        .await
+        .is_err());
+
+    let (a_io, b_io) = tokio::io::duplex(64 * 1024);
+    let conn_a = bluelink_transport::Conn::new(a_io, "tcp:127.0.0.1:7800".into());
+    let conn_b = bluelink_transport::Conn::new(b_io, "tcp:127.0.0.1:7801".into());
+
+    let node_attach = node.clone();
+    let attach_task =
+        tokio::spawn(async move { node_attach.attach(conn_a, false, "123456").await });
+    match conn_b.recv().await.unwrap() {
+        Frame::Control(Control::Hello { .. }) => {}
+        other => panic!("期望 Hello，实际 {other:?}"),
+    }
+    conn_b
+        .send(&Frame::Control(Control::HelloAck {
+            device_id: "dev-a".into(),
+            device_name: "Device-A".into(),
+            accepted: true,
+            reason: None,
+            app_version: "1.5.3".into(),
+            relay_update: false,
+            relay_update_v2: false,
+        }))
+        .await
+        .unwrap();
+    attach_task.await.unwrap().expect("握手应成功");
+
+    let (conv_a, peer_name) = node
+        .active_conversation_info()
+        .await
+        .expect("连接后应返回活跃会话快照");
+    assert_eq!(conv_a, "peer-dev-a");
+    assert_eq!(peer_name, "Device-A");
+
+    // 校验活跃会话：A 放行，B 拒绝，None 兼容放行
+    assert!(node.verify_active_conversation(Some(&conv_a)).await.is_ok());
+    assert!(node.verify_active_conversation(None).await.is_ok());
+    let err = node
+        .verify_active_conversation(Some("peer-dev-b"))
+        .await
+        .expect_err("已连 A 时指定 B 必须被拒绝");
+    assert!(
+        err.to_string().contains("当前连接的不是该设备"),
+        "错误信息应明确说明不是当前设备：{err}"
+    );
+
+    // 构造设备 B 的历史会话与失败消息
+    let conv_b = "peer-dev-b".to_string();
+    node.storage
+        .create_conversation(&Conversation {
+            id: conv_b.clone(),
+            kind: ConversationKind::Peer,
+            peer_device_id: Some("dev-b".into()),
+            title: "Device-B".into(),
+            draft: String::new(),
+            last_read_id: None,
+            created_at: now_ms(),
+        })
+        .unwrap();
+    let msg_b = Message {
+        id: "msg-fail-b".into(),
+        conversation_id: conv_b.clone(),
+        sender: Sender::Me,
+        kind: MessageKind::Text,
+        body: "发给B的失败消息".into(),
+        file_id: None,
+        reply_to: None,
+        status: MessageStatus::Failed,
+        created_at: now_ms(),
+        seq: 0,
+        category_color: None,
+        category_note: None,
+    };
+    node.storage.insert_message(&msg_b).unwrap();
+
+    // 重发设备 B 的失败消息：必须被后端硬拒，且状态保持 Failed
+    let resend_err = node
+        .resend_message(&msg_b.id)
+        .await
+        .expect_err("已连 A 时重发 B 的消息必须被拒");
+    assert!(
+        resend_err.to_string().contains("其他设备会话"),
+        "重发拒绝原因应明确：{resend_err}"
+    );
+    let stored_b = node.storage.get_message(&msg_b.id).unwrap().unwrap();
+    assert_eq!(stored_b.status, MessageStatus::Failed);
+
+    // 排干握手后的控制帧（如 ClipboardState），确认 A 没收到 B 的 ChatText
+    let msg_a = Message {
+        id: "msg-fail-a".into(),
+        conversation_id: conv_a.clone(),
+        sender: Sender::Me,
+        kind: MessageKind::Text,
+        body: "发给A的重发消息".into(),
+        file_id: None,
+        reply_to: None,
+        status: MessageStatus::Failed,
+        created_at: now_ms(),
+        seq: 0,
+        category_color: None,
+        category_note: None,
+    };
+    node.storage.insert_message(&msg_a).unwrap();
+    node.resend_message(&msg_a.id)
+        .await
+        .expect("重发当前已连接设备 A 的失败消息应成功");
+
+    let mut saw_a = false;
+    for _ in 0..8 {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), conn_b.recv()).await {
+            Ok(Ok(Frame::Control(Control::ChatText { msg_id, text, .. }))) => {
+                assert_ne!(msg_id, msg_b.id, "绝不能把设备 B 的消息发给设备 A");
+                if msg_id == msg_a.id {
+                    assert_eq!(text, "发给A的重发消息");
+                    saw_a = true;
+                    break;
+                }
+            }
+            Ok(Ok(_)) => continue,
+            other => panic!("等待 A 的重发文本帧异常：{other:?}"),
+        }
+    }
+    assert!(saw_a, "设备 A 应收到属于自己的重发消息");
+    let _ = std::fs::remove_dir_all(&base);
+}
