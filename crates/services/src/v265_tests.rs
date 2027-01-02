@@ -302,3 +302,107 @@ async fn 已连接设备a时拒绝向设备b发送或重发消息() {
     assert!(saw_a, "设备 A 应收到属于自己的重发消息");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// v1.5.3 文件保存地址与打开/改名路径加固回归：
+/// 1. `set_download_dir` 拒绝普通文件路径，接受可写目录并持久化；
+/// 2. `unique_land_path` 同日同名文件自动分配 `stem (1).ext`、`stem (2).ext`，不覆盖旧文件；
+/// 3. `rename_message_file` 对自定义接收目录下的文件同步改磁盘名；
+/// 4. `is_same_file_path` 正确识别同一文件（含相对/冗余路径），避免另存为截断为 0 字节。
+#[test]
+fn 保存目录可写校验_同名去重_改名与同路径保护() {
+    let base = std::env::temp_dir().join(format!("bl-v153-save-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let node = Node::new(&base.join("data"), "local-host").expect("建节点");
+
+    // 1. 传一个普通文件路径给 set_download_dir 必须被拒，不影响原目录
+    let not_a_dir = base.join("plain-file.txt");
+    std::fs::write(&not_a_dir, b"abc").unwrap();
+    let orig_dl = node.download_dir();
+    assert!(node.set_download_dir(Some(&not_a_dir)).is_err());
+    assert_eq!(node.download_dir(), orig_dl);
+
+    // 切换到合法自定义下载目录
+    let custom_dl = base.join("custom-downloads");
+    let eff = node.set_download_dir(Some(&custom_dl)).unwrap();
+    assert_eq!(eff, custom_dl);
+    assert_eq!(node.download_dir(), custom_dl);
+
+    // 2. 同日同名去重：不覆盖已有文件
+    let day_dir = custom_dl.join("2027-01-01");
+    std::fs::create_dir_all(&day_dir).unwrap();
+    let first = unique_land_path(&day_dir, "report.pdf").unwrap();
+    assert_eq!(first, day_dir.join("report.pdf"));
+    std::fs::write(&first, b"v1").unwrap();
+    let second = unique_land_path(&day_dir, "report.pdf").unwrap();
+    assert_eq!(second, day_dir.join("report (1).pdf"));
+    std::fs::write(&second, b"v2").unwrap();
+    let third = unique_land_path(&day_dir, "report.pdf").unwrap();
+    assert_eq!(third, day_dir.join("report (2).pdf"));
+    assert_eq!(std::fs::read(&first).unwrap(), b"v1");
+
+    // 3. 自定义保存目录下的文件改名必须同步改磁盘文件
+    let conv_id = "peer-dev-rename".to_string();
+    node.storage
+        .create_conversation(&Conversation {
+            id: conv_id.clone(),
+            kind: ConversationKind::Peer,
+            peer_device_id: Some("dev-rename".into()),
+            title: "Peer".into(),
+            draft: String::new(),
+            last_read_id: None,
+            created_at: now_ms(),
+        })
+        .unwrap();
+    let orig_file = day_dir.join("old.txt");
+    std::fs::write(&orig_file, b"hello").unwrap();
+    let fid = "fid-custom-rename".to_string();
+    node.storage
+        .save_file(&FileMeta {
+            id: fid.clone(),
+            name: "old.txt".into(),
+            size: 5,
+            sha256: "deadbeef".into(),
+            path: orig_file.to_string_lossy().to_string(),
+            mime: None,
+        })
+        .unwrap();
+    let mid = "mid-custom-rename".to_string();
+    node.storage
+        .insert_message(&Message {
+            id: mid.clone(),
+            conversation_id: conv_id,
+            sender: Sender::Peer,
+            kind: MessageKind::File,
+            body: "old.txt".into(),
+            file_id: Some(fid.clone()),
+            reply_to: None,
+            status: MessageStatus::Received,
+            created_at: now_ms(),
+            seq: 0,
+            category_color: None,
+            category_note: None,
+        })
+        .unwrap();
+    let renamed = node.rename_message_file(&mid, "renamed.txt").unwrap();
+    assert_eq!(renamed, "renamed.txt");
+    let renamed_path = day_dir.join("renamed.txt");
+    assert!(
+        renamed_path.exists(),
+        "自定义保存目录下的文件应同步改磁盘名"
+    );
+    assert!(!orig_file.exists());
+    assert_eq!(
+        node.storage.get_file(&fid).unwrap().unwrap().path,
+        renamed_path.to_string_lossy()
+    );
+
+    // 4. is_same_file_path 识别同文件与不同文件
+    assert!(is_same_file_path(
+        &renamed_path,
+        &day_dir.join(".").join("renamed.txt")
+    ));
+    assert!(!is_same_file_path(&renamed_path, &first));
+
+    let _ = std::fs::remove_dir_all(&base);
+}

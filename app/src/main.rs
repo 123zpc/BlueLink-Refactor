@@ -2304,15 +2304,21 @@ fn set_download_dir(state: State<'_, AppState>, path: Option<String>) -> Result<
     Ok(effective.to_string_lossy().to_string())
 }
 
+/// 在系统文件管理器中打开当前接收文件保存目录（若目录尚不存在则自动补建）。
+#[tauri::command]
+fn open_download_dir(state: State<'_, AppState>) -> Result<(), String> {
+    let dir = state.node.download_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法访问保存目录：{e}"))?;
+    bluelink_services::open_dir(&dir).map_err(|e| e.to_string())
+}
+
 /// 在系统文件管理器中打开运行日志目录。
 #[tauri::command]
 fn open_log_dir(state: State<'_, AppState>) -> Result<(), String> {
     let _ = &state;
     let path = bluelink_services::log::log_path().ok_or("日志尚未初始化")?;
     let dir = path.parent().ok_or("日志目录不存在")?;
-    bluelink_services::open_file(dir)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+    bluelink_services::open_dir(dir).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2858,6 +2864,12 @@ async fn copy_file_as(state: State<'_, AppState>, src: String, dst: String) -> R
     tokio::task::spawn_blocking(move || {
         if !node.is_file_path_allowed(std::path::Path::new(&src)) {
             return Err("拒绝访问：该文件不在允许访问的范围内".into());
+        }
+        if bluelink_services::is_same_file_path(
+            std::path::Path::new(&src),
+            std::path::Path::new(&dst),
+        ) {
+            return Ok(());
         }
         std::fs::copy(&src, &dst)
             .map(|_| ())
@@ -5421,6 +5433,7 @@ fn main() {
             resend_message,
             storage_stats,
             set_download_dir,
+            open_download_dir,
             open_log_dir,
             set_log_dir,
             get_sys_notify,

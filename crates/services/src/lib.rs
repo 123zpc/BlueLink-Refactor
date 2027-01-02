@@ -307,7 +307,59 @@ pub struct MessageFileInfo {
 }
 
 mod open;
-pub use open::{classify_open, open_file, open_url, reveal_file, OpenClass, OpenOutcome};
+pub use open::{classify_open, open_dir, open_file, open_url, reveal_file, OpenClass, OpenOutcome};
+
+/// 判断两个路径规范化后是否指向磁盘上的同一文件（v1.5.3）：
+/// 防止「另存为」或「保存全部图片」目标与源路径相同时调用 `std::fs::copy`
+/// 在 macOS/Linux 上触发 `O_TRUNC` 把原文件清空成 0 字节。
+pub fn is_same_file_path(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// 校验目录存在且本进程确实可写（建目录 → 确认非文件 → 探针文件创建并删除）。
+/// 避免 `set_download_dir` 或冷启动恢复时接受只读/受保护目录，导致后续收文件全败。
+fn ensure_writable_dir(dir: &Path) -> Result<(), ServiceError> {
+    if dir.exists() && !dir.is_dir() {
+        return Err(ServiceError::Other("所选路径不是文件夹".into()));
+    }
+    std::fs::create_dir_all(dir)?;
+    let probe = dir.join(format!(".bluelink-write-probe-{}", new_id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(|e| ServiceError::Other(format!("所选目录不可写：{e}")))?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// 为接收落地文件生成不覆盖已有文件的目标路径（v1.5.3）：
+/// 同日收到同名文件时自动追加 ` (1)`、` (2)`… 后缀，避免静默覆写旧文件或因旧文件被占用而保存失败。
+pub(crate) fn unique_land_path(dir: &Path, fname: &str) -> Result<PathBuf, std::io::Error> {
+    let direct = dir.join(fname);
+    if !direct.exists() {
+        return Ok(direct);
+    }
+    let (stem, ext) = match fname.rfind('.') {
+        Some(i) if i > 0 => (&fname[..i], &fname[i + 1..]),
+        _ => (fname, ""),
+    };
+    for n in 1..=9999u32 {
+        let cand = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let p = dir.join(&cand);
+        if !p.exists() {
+            return Ok(p);
+        }
+    }
+    Err(std::io::Error::other("同日同名文件过多，无法生成新文件名"))
+}
 
 /// 粘贴/发送准备路径上剪贴板读取的总时长上限：剪贴板被其他程序长
 /// 时间占用、或内容所有者对延迟渲染迟迟不响应时，系统读取调用会
@@ -1616,8 +1668,20 @@ impl Node {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
         let download_dir = match saved_dir {
-            Some(dir) if std::fs::create_dir_all(&dir).is_ok() => dir,
-            _ => {
+            Some(dir) if ensure_writable_dir(&dir).is_ok() => dir,
+            Some(bad) => {
+                log::log_line(
+                    "files",
+                    &format!(
+                        "已保存的接收目录不可用或不可写（{}），已回落默认目录 {}",
+                        bad.display(),
+                        default_download_dir.display()
+                    ),
+                );
+                std::fs::create_dir_all(&default_download_dir)?;
+                default_download_dir.clone()
+            }
+            None => {
                 std::fs::create_dir_all(&default_download_dir)?;
                 default_download_dir.clone()
             }
@@ -1839,13 +1903,13 @@ impl Node {
         is_path_under_roots(&target, &roots)
     }
 
-    /// 修改保存目录：传 None 恢复默认。目录会被创建并持久化到设置，立即生效。
+    /// 修改保存目录：传 None 恢复默认。目录会先校验存在且可写再持久化到设置，立即生效。
     pub fn set_download_dir(&self, dir: Option<&Path>) -> Result<PathBuf, ServiceError> {
         let target = match dir {
             Some(p) => p.to_path_buf(),
             None => self.default_download_dir.clone(),
         };
-        std::fs::create_dir_all(&target)?;
+        ensure_writable_dir(&target)?;
         if let Ok(mut cur) = self.download_dir.write() {
             *cur = target.clone();
         }
@@ -5964,8 +6028,10 @@ impl Node {
                 self.upsert_group_manifest(session, g, list)?;
             }
         }
-        // 恢复已有进度：传输记录 + .part 文件都在才算数
-        let part_path = self.download_dir().join(format!("{transfer_id}.part"));
+        // 恢复已有进度：传输记录 + .part 文件都在才算数（若用户中途删掉了空下载目录，先补建）
+        let dl_dir = self.download_dir();
+        std::fs::create_dir_all(&dl_dir)?;
+        let part_path = dl_dir.join(format!("{transfer_id}.part"));
         let mut ranges = self
             .storage
             .load_transfer_ranges(&transfer_id)?
@@ -6486,31 +6552,27 @@ impl Node {
         // 分支与常规分支共用同一套净化函数。常规分支名字非法时绝不
         // 落盘（占位路径不用于任何 IO，下面 ok 置 false 后跳过落盘）。
         let mut name_rejected = false;
-        let (land_dir, final_path, land_root) = if st.update_pkg {
+        let (land_dir, land_fname, land_root) = if st.update_pkg {
             let fname = sanitize_received_filename(&st.name)
                 .unwrap_or_else(|_| "update-package.bin".to_string());
             let dir = self.updates_dir.clone();
-            let p = dir.join(fname);
-            (dir.clone(), p, dir)
+            (dir.clone(), fname, dir)
         } else {
+            let dl_root = self.download_dir();
+            let dir = dl_root.join(receive_date_dir_name(now_ms()));
             match sanitize_received_filename(&st.name) {
-                Ok(fname) => {
-                    let dir = self.download_dir().join(receive_date_dir_name(now_ms()));
-                    let p = dir.join(fname);
-                    (dir, p, self.download_dir())
-                }
+                Ok(fname) => (dir, fname, dl_root),
                 Err(e) => {
                     log::log_line(
                         "files",
                         &format!("接收文件名非法，拒绝落盘（{}）：{e}", st.name),
                     );
                     name_rejected = true;
-                    let dir = self.download_dir().join(receive_date_dir_name(now_ms()));
-                    let p = dir.join(".rejected");
-                    (dir, p, self.download_dir())
+                    (dir, ".rejected".to_string(), dl_root)
                 }
             }
         };
+        let mut final_path = land_dir.join(&land_fname);
         // rename/落库失败同判该文件失败（不冒泡挂死发送端），但与
         // 哈希不符分开记 land_failed：字节是好的、只是没存下去，
         // 前端要报「保存失败」而不是冒充「校验失败」，且半成品要
@@ -6530,57 +6592,59 @@ impl Node {
             // 的完整文件，下面 Err 分支会删掉它，保证 land_failed
             // 的现场干净（终点无完整副本、半成品该留的留）。
             let mut moved_ok = false;
-            let landed = std::fs::create_dir_all(&land_dir)
-                .and_then(|_| {
-                    // P0-1 落盘前最后核对：终点父目录规范化后必须等于
-                    // 落盘目录，且落盘目录必须在允许根目录内（常规文件
-                    // 是接收目录、更新包是更新暂存目录）；净化已保证
-                    // 文件名不含分隔符，这里是纵深防御的第二道锁。
-                    let root = std::fs::canonicalize(&land_root)?;
-                    let land = std::fs::canonicalize(&land_dir)?;
-                    if !land.starts_with(&root) {
-                        return Err(std::io::Error::other("落盘目录越出允许范围"));
-                    }
-                    let parent = final_path
-                        .parent()
-                        .ok_or_else(|| std::io::Error::other("落盘路径无父目录"))?;
-                    let parent_c = std::fs::canonicalize(parent)?;
-                    if parent_c != land {
-                        return Err(std::io::Error::other("落盘终点父目录与落盘目录不一致"));
-                    }
-                    move_file_land(&st.part_path, &final_path)
-                })
-                .and_then(|_| {
-                    moved_ok = true;
-                    if st.update_pkg {
-                        // 更新包：传输账标完成即可（无消息/文件记录可回写）
-                        self.storage
-                            .save_transfer(
-                                &transfer_id,
-                                "",
-                                "in",
-                                &session.peer.device_id,
-                                st.total,
-                                &vec![(0, st.total)],
-                                "done",
-                            )
-                            .map_err(std::io::Error::other)
-                    } else {
-                        // ⑳ 三笔回写（消息状态/落地路径/传输收尾）合并成一个
-                        // 事务，只剩一次提交落盘——文件菜单靠落地路径定位。
-                        self.storage
-                            .finish_received_file(
-                                &st.msg_id,
-                                &st.file_id,
-                                &final_path.to_string_lossy(),
-                                &transfer_id,
-                                &session.peer.device_id,
-                                st.total,
-                                &st.ranges,
-                            )
-                            .map_err(std::io::Error::other)
-                    }
-                });
+            let landed: Result<(), std::io::Error> = (|| {
+                std::fs::create_dir_all(&land_dir)?;
+                // v1.5.3：常规文件同日同名自动去重（stem (1).ext），避免覆盖旧文件或因旧文件被占用导致保存失败。
+                if !st.update_pkg {
+                    final_path = unique_land_path(&land_dir, &land_fname)?;
+                }
+                // P0-1 落盘前最后核对：终点父目录规范化后必须等于
+                // 落盘目录，且落盘目录必须在允许根目录内（常规文件
+                // 是接收目录、更新包是更新暂存目录）；净化已保证
+                // 文件名不含分隔符，这里是纵深防御的第二道锁。
+                let root = std::fs::canonicalize(&land_root)?;
+                let land = std::fs::canonicalize(&land_dir)?;
+                if !land.starts_with(&root) {
+                    return Err(std::io::Error::other("落盘目录越出允许范围"));
+                }
+                let parent = final_path
+                    .parent()
+                    .ok_or_else(|| std::io::Error::other("落盘路径无父目录"))?;
+                let parent_c = std::fs::canonicalize(parent)?;
+                if parent_c != land {
+                    return Err(std::io::Error::other("落盘终点父目录与落盘目录不一致"));
+                }
+                move_file_land(&st.part_path, &final_path)?;
+                moved_ok = true;
+                if st.update_pkg {
+                    // 更新包：传输账标完成即可（无消息/文件记录可回写）
+                    self.storage
+                        .save_transfer(
+                            &transfer_id,
+                            "",
+                            "in",
+                            &session.peer.device_id,
+                            st.total,
+                            &vec![(0, st.total)],
+                            "done",
+                        )
+                        .map_err(std::io::Error::other)
+                } else {
+                    // ⑳ 三笔回写（消息状态/落地路径/传输收尾）合并成一个
+                    // 事务，只剩一次提交落盘——文件菜单靠落地路径定位。
+                    self.storage
+                        .finish_received_file(
+                            &st.msg_id,
+                            &st.file_id,
+                            &final_path.to_string_lossy(),
+                            &transfer_id,
+                            &session.peer.device_id,
+                            st.total,
+                            &st.ranges,
+                        )
+                        .map_err(std::io::Error::other)
+                }
+            })();
             if let Err(e) = landed {
                 if moved_ok {
                     // 文件已就位但回写失败：删掉这份无记录的完整
@@ -7590,13 +7654,12 @@ impl Node {
         let mut final_name = name.to_string();
         let mut renamed_from: Option<PathBuf> = None;
         let old_path = PathBuf::from(&meta.path);
-        // 应用托管判定：路径在本机数据目录内（downloads/outbox 等）
-        let data_root = self
-            .default_download_dir
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| self.download_dir());
-        if !meta.path.is_empty() && old_path.starts_with(&data_root) && old_path.is_file() {
+        // 应用托管判定：数据目录内（downloads/outbox 等）以及用户自定义的当前接收保存目录都认
+        let managed_roots = self.managed_roots();
+        if !meta.path.is_empty()
+            && self.path_is_managed(&meta.path, &managed_roots)
+            && old_path.is_file()
+        {
             if let Some(dir) = old_path.parent() {
                 let mut target = dir.join(name);
                 if target != old_path && target.exists() {
@@ -7655,34 +7718,40 @@ impl Node {
         Ok(final_name)
     }
 
-    /// 在接收目录里定位一个已落地文件：根目录优先，其次按日分夹
-    /// （#13 的 YYYY-MM-DD 子目录）。记录路径失效时的兜底定位用。
+    /// 在接收目录里定位一个已落地文件：当前下载目录优先，其次默认下载目录
+    /// （兼容改过保存目录后的历史文件）；每个目录内根目录优先、其次按日分夹。
     fn find_received_file(&self, name: &str) -> Option<PathBuf> {
-        let root = self.download_dir();
-        let direct = root.join(name);
-        if direct.exists() {
-            return Some(direct);
+        let cur = self.download_dir();
+        let mut roots = vec![cur.clone()];
+        if cur != self.default_download_dir {
+            roots.push(self.default_download_dir.clone());
         }
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            // 日期目录按名倒序（最新日期优先）：同名文件多日各一份时
-            // 取最近的那份（第三方评审采纳：read_dir 顺序不定）
-            let mut dirs: Vec<PathBuf> = rd
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.is_dir())
-                .filter(|p| {
-                    let dn = p.file_name().unwrap_or_default().to_string_lossy();
-                    dn.len() == 10
-                        && dn.as_bytes().get(4) == Some(&b'-')
-                        && dn.as_bytes().get(7) == Some(&b'-')
-                        && dn.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit())
-                })
-                .collect();
-            dirs.sort();
-            for p in dirs.iter().rev() {
-                let cand = p.join(name);
-                if cand.exists() {
-                    return Some(cand);
+        for root in roots {
+            let direct = root.join(name);
+            if direct.exists() {
+                return Some(direct);
+            }
+            if let Ok(rd) = std::fs::read_dir(&root) {
+                // 日期目录按名倒序（最新日期优先）：同名文件多日各一份时
+                // 取最近的那份（第三方评审采纳：read_dir 顺序不定）
+                let mut dirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .filter(|p| {
+                        let dn = p.file_name().unwrap_or_default().to_string_lossy();
+                        dn.len() == 10
+                            && dn.as_bytes().get(4) == Some(&b'-')
+                            && dn.as_bytes().get(7) == Some(&b'-')
+                            && dn.chars().filter(|c| *c != '-').all(|c| c.is_ascii_digit())
+                    })
+                    .collect();
+                dirs.sort();
+                for p in dirs.iter().rev() {
+                    let cand = p.join(name);
+                    if cand.exists() {
+                        return Some(cand);
+                    }
                 }
             }
         }
@@ -7784,7 +7853,7 @@ impl Node {
                 .map(|e| format!(".{}", e.to_string_lossy()))
                 .unwrap_or_default();
             let dst = dir.join(format!("{}{}", i + 1, ext));
-            if std::fs::copy(src, &dst).is_ok() {
+            if is_same_file_path(Path::new(src), &dst) || std::fs::copy(src, &dst).is_ok() {
                 ok += 1;
             }
         }

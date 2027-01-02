@@ -2440,6 +2440,7 @@ async function loadSettings() {
     $("set-name").textContent = id.name;
     $("set-code").textContent = id.code_display;
     $("set-dl").textContent = id.download_dir;
+    $("set-dl").title = id.download_dir || "";
     $("ai-base").value = cfg.base_url || "";
     $("ai-model").value = cfg.model || "";
     $("ai-key").placeholder = cfg.has_key ? I18N.t("settings.configuredLeaveBlankToKeep") : "sk-…";
@@ -2578,8 +2579,10 @@ $("store-dir-change").addEventListener("click", async () => {
     // 跑 loadSettings() 才更新（用户实报）。
     if (state.identity) state.identity.download_dir = eff;
     $("set-dl").textContent = eff;
+    $("set-dl").title = eff;
     $("store-dir").textContent = eff;
     $("store-dir").title = eff;
+    lastStorageStats = null;
     loadStorageStats();
   } catch (e) { showToast(I18N.t("settings.failedToChangeTheSaveFolder") + humanizeWsaError(e)); }
 });
@@ -2590,10 +2593,16 @@ $("store-dir-reset").addEventListener("click", async () => {
     // ⑤ v1.0.2：同上，恢复默认也要同步两处显示与身份缓存。
     if (state.identity) state.identity.download_dir = eff;
     $("set-dl").textContent = eff;
+    $("set-dl").title = eff;
     $("store-dir").textContent = eff;
     $("store-dir").title = eff;
+    lastStorageStats = null;
     loadStorageStats();
   } catch (e) { showToast(I18N.t("common.failedToRestoreTheDefault") + e); }
+});
+$("store-dir-open").addEventListener("click", async () => {
+  try { await invoke("open_download_dir"); }
+  catch (e) { showToast(I18N.t("settings.failedToOpenTheSaveFolder") + humanizeWsaError(e)); }
 });
 $("store-log-open").addEventListener("click", async () => {
   try { await invoke("open_log_dir"); }
