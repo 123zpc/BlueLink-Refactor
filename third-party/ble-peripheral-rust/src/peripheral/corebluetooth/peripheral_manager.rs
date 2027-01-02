@@ -148,7 +148,9 @@ impl PeripheralManager {
         });
         let max_bytes = if has_128bit_uuid { 8 } else { 26 };
         let trimmed = name.trim();
-        let adv_name = if trimmed.len() <= max_bytes {
+        let adv_name = if trimmed.is_empty() {
+            "Mac".to_string()
+        } else if trimmed.len() <= max_bytes {
             trimmed.to_string()
         } else {
             let mut end = 0usize;

@@ -1298,12 +1298,7 @@ async fn send_text(
 ) -> Result<Message, String> {
     state
         .node
-        .verify_active_conversation(conversation_id.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    state
-        .node
-        .send_text(&text, reply_to)
+        .send_text(&text, reply_to, conversation_id.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -1316,12 +1311,7 @@ async fn send_file_path(
 ) -> Result<String, String> {
     state
         .node
-        .verify_active_conversation(conversation_id.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
-    state
-        .node
-        .send_file(std::path::Path::new(&path))
+        .send_file(std::path::Path::new(&path), conversation_id.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -1335,13 +1325,12 @@ async fn send_files_batch(
     paths: Vec<String>,
     conversation_id: Option<String>,
 ) -> Result<Vec<String>, String> {
+    let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
     state
         .node
-        .verify_active_conversation(conversation_id.as_deref())
+        .send_files_batch(&paths, conversation_id.as_deref())
         .await
-        .map_err(|e| e.to_string())?;
-    let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
-    Ok(state.node.send_files_batch(&paths).await)
+        .map_err(|e| e.to_string())
 }
 
 /// 发送图片组（v2.6.0）：多张图片合并为一条消息发送，返回组消息 ID。
@@ -1351,15 +1340,10 @@ async fn send_image_group(
     paths: Vec<String>,
     conversation_id: Option<String>,
 ) -> Result<String, String> {
-    state
-        .node
-        .verify_active_conversation(conversation_id.as_deref())
-        .await
-        .map_err(|e| e.to_string())?;
     let paths: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
     state
         .node
-        .send_image_group(&paths)
+        .send_image_group(&paths, conversation_id.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -1433,7 +1417,11 @@ async fn send_document(
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let path = dir.join(&safe);
     std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    state.node.send_file(&path).await.map_err(|e| e.to_string())
+    state
+        .node
+        .send_file(&path, conversation_id.as_deref())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1442,15 +1430,10 @@ async fn send_typing(
     typing: bool,
     conversation_id: Option<String>,
 ) -> Result<(), String> {
-    if state
+    state
         .node
-        .verify_active_conversation(conversation_id.as_deref())
-        .await
-        .is_err()
-    {
-        return Ok(());
-    }
-    state.node.send_typing(typing).await;
+        .send_typing(typing, conversation_id.as_deref())
+        .await;
     Ok(())
 }
 

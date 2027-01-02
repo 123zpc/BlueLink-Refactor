@@ -118,12 +118,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if line == "code" {
             println!("连接码：{}", bluelink_domain::format_code(&node2.my_code()));
         } else if let Some(text) = line.strip_prefix("send ") {
-            match node2.send_text(text, None).await {
+            match node2.send_text(text, None, None).await {
                 Ok(_) => println!("[已发送]"),
                 Err(e) => println!("[发送失败] {e}"),
             }
         } else if let Some(path) = line.strip_prefix("file ") {
-            match node2.send_file(std::path::Path::new(path.trim())).await {
+            match node2
+                .send_file(std::path::Path::new(path.trim()), None)
+                .await
+            {
                 Ok(id) => println!("[文件发送完成] {id}"),
                 Err(e) => println!("[文件发送失败] {e}"),
             }
@@ -134,7 +137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|s| std::path::PathBuf::from(s.trim()))
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect();
-            match node2.send_image_group(&paths).await {
+            match node2.send_image_group(&paths, None).await {
                 Ok(id) => println!("[图片组发送完成] {id}"),
                 Err(e) => println!("[图片组发送失败] {e}"),
             }

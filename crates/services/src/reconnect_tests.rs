@@ -111,7 +111,7 @@ async fn 意外断线自动重连且主动断开不重连() {
     let code = bluelink_domain::connection_code(&b.device_id);
     a.attach(conn, false, &code).await.unwrap();
     assert!(a.is_connected().await);
-    a.send_text("断前消息", None).await.unwrap();
+    a.send_text("断前消息", None, None).await.unwrap();
     // B 侧杀掉会话（走 Fault 收尾、不发 Goodbye，模拟进程被杀/
     // 链路被拔）：A 收到 EOF = 意外中断，应触发自动重连。
     // 注：v2.6.6 起不能再用 b.disconnect() 模拟意外——那是用户
@@ -131,7 +131,7 @@ async fn 意外断线自动重连且主动断开不重连() {
     }
     assert!(reconnected, "意外断线后 20 秒内应自动重连成功");
     // 同一会话继续发消息、B 应收到
-    a.send_text("重连后消息", None).await.unwrap();
+    a.send_text("重连后消息", None, None).await.unwrap();
     let mut got = false;
     for _ in 0..20 {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;

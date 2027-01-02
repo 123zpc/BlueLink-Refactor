@@ -43,7 +43,7 @@ async fn 聊天互通与送达回执() {
     let b = Node::new(&临时目录("b"), "乙").unwrap();
     连接两节点(&a, &b).await;
 
-    let sent = a.send_text("你好，乙", None).await.unwrap();
+    let sent = a.send_text("你好，乙", None, None).await.unwrap();
     let got = 等消息(&b, "你好，乙").await;
     assert_eq!(got.sender, Sender::Peer);
 
@@ -60,7 +60,7 @@ async fn 聊天互通与送达回执() {
     }
     assert!(delivered, "未收到送达回执");
 
-    b.send_text("你好，甲", None).await.unwrap();
+    b.send_text("你好，甲", None, None).await.unwrap();
     等消息(&a, "你好，甲").await;
 }
 
@@ -105,7 +105,7 @@ async fn 文件传输完整且哈希一致() {
     let src_dir = 临时目录("src");
     let file = 写测试文件(&src_dir, "数据.bin", 3 * 1024 * 1024 + 123);
     let sha = sha256_file(&file).unwrap();
-    a.send_file(&file).await.unwrap();
+    a.send_file(&file, None).await.unwrap();
 
     let landed = 找落地文件(&b.download_dir(), "数据.bin");
     assert!(landed.exists(), "文件未落地");
@@ -145,7 +145,7 @@ async fn 断点续传只补缺失部分() {
 
     // 订阅进度：首个进度事件的已收字节应 >= 1MiB（证明走了续传而非重传）
     let mut rx = a.subscribe();
-    a.send_file(&file).await.unwrap();
+    a.send_file(&file, None).await.unwrap();
     let mut saw_resume = false;
     while let Ok(e) = rx.try_recv() {
         if let bluelink_services::Event::TransferProgress { received, .. } = e {

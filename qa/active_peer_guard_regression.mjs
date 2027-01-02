@@ -105,25 +105,67 @@ function extractListenCallback(src, eventName) {
 // PART 1: Backend & Static Guardrails
 // =========================================================================
 {
+  assert(servicesRs.includes("async fn session_for("),
+    "services/src/lib.rs must define Node::session_for");
   assert(servicesRs.includes("pub async fn verify_active_conversation("),
     "services/src/lib.rs must define Node::verify_active_conversation");
   assert(servicesRs.includes("pub async fn active_conversation_info("),
     "services/src/lib.rs must define Node::active_conversation_info");
+
+  for (const [fnName, nextMarker] of [
+    ["send_text", "/// "],
+    ["send_typing", "clipboard_local_on"],
+    ["send_file", "pub async fn send_files_batch("],
+    ["send_files_batch", "async fn announce_file_send("],
+    ["send_image_group", "pub async fn cancel_transfer("],
+  ]) {
+    const start = servicesRs.indexOf(`pub async fn ${fnName}(`);
+    assert(start !== -1, `Node::${fnName} not found in crates/services/src/lib.rs`);
+    const sigEnd = servicesRs.indexOf("{", start);
+    const sig = servicesRs.slice(start, sigEnd);
+    assert(sig.includes("expected_conv_id: Option<&str>"),
+      `Node::${fnName} must accept expected_conv_id: Option<&str>`);
+    const end = servicesRs.indexOf(nextMarker, sigEnd);
+    const body = servicesRs.slice(sigEnd, end === -1 ? sigEnd + 1500 : end);
+    assert(body.includes("self.session_for(expected_conv_id)"),
+      `Node::${fnName} must acquire session via self.session_for(expected_conv_id)`);
+  }
+
   const resendStart = servicesRs.indexOf("pub async fn resend_message(");
   const resendEnd = servicesRs.indexOf("pub async fn send_typing(", resendStart);
   const resendBody = servicesRs.slice(resendStart, resendEnd);
   assert(resendBody.includes("m.conversation_id != session.conversation_id"),
     "Node::resend_message must verify m.conversation_id == session.conversation_id before resending");
+  assert(resendBody.includes("node.send_file(&path, Some(&conv_id))"),
+    "Node::resend_message file branch must forward Some(&conv_id) into spawned send_file");
+  assert(resendBody.includes("node.send_file(&paths[0], Some(&conv_id))"),
+    "Node::resend_message single-image group branch must forward Some(&conv_id) into spawned send_file");
+  assert(resendBody.includes("node.send_image_group(&paths, Some(&conv_id))"),
+    "Node::resend_message image-group branch must forward Some(&conv_id) into spawned send_image_group");
 
-  for (const cmd of ["send_text", "send_file_path", "send_files_batch", "send_image_group", "send_document", "send_typing"]) {
+  const cmdTargets = {
+    send_text: "send_text(&text, reply_to, conversation_id.as_deref())",
+    send_file_path: "send_file(std::path::Path::new(&path), conversation_id.as_deref())",
+    send_files_batch: "send_files_batch(&paths, conversation_id.as_deref())",
+    send_image_group: "send_image_group(&paths, conversation_id.as_deref())",
+    send_document: "send_file(&path, conversation_id.as_deref())",
+    send_typing: "send_typing(typing, conversation_id.as_deref())",
+  };
+  for (const [cmd, expectedCall] of Object.entries(cmdTargets)) {
     const start = mainRs.indexOf(`async fn ${cmd}(`);
     assert(start !== -1, `Tauri command ${cmd} not found in app/src/main.rs`);
     const nextCmd = mainRs.indexOf("#[tauri::command]", start + 1);
     const body = mainRs.slice(start, nextCmd === -1 ? start + 1500 : nextCmd);
     assert(body.includes("conversation_id: Option<String>"),
       `${cmd} must accept optional conversation_id`);
-    assert(body.includes("verify_active_conversation(conversation_id.as_deref())"),
-      `${cmd} must call verify_active_conversation`);
+    assert(body.includes(expectedCall),
+      `${cmd} must pass conversation_id.as_deref() into ${expectedCall}`);
+    if (cmd === "send_document") {
+      const verifyIdx = body.indexOf("verify_active_conversation(conversation_id.as_deref())");
+      const writeIdx = body.indexOf("std::fs::write(");
+      assert(verifyIdx !== -1 && verifyIdx < writeIdx,
+        "send_document must call verify_active_conversation before writing to disk");
+    }
   }
   assert(mainRs.includes("connected_conv_id: Option<String>"),
     "Identity struct must carry connected_conv_id");

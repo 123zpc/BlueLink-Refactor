@@ -786,6 +786,9 @@ fn dump_ble_device_once(platform_id: &str, props: &btleplug::api::PeripheralProp
 pub(crate) fn fit_macos_adv_local_name(name: &str) -> String {
     const MAX_BYTES: usize = 8;
     let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return "Mac".to_string();
+    }
     if trimmed.len() <= MAX_BYTES {
         return trimmed.to_string();
     }
@@ -2561,6 +2564,8 @@ mod tests {
         assert_eq!(fit_macos_adv_local_name("张三的MacBook Air"), "张三");
         assert_eq!(fit_macos_adv_local_name("zpc的Mac"), "zpc的Ma");
         assert_eq!(fit_macos_adv_local_name("  MyMac  "), "MyMac");
+        assert_eq!(fit_macos_adv_local_name(""), "Mac");
+        assert_eq!(fit_macos_adv_local_name("   \t\n "), "Mac");
         for sample in [
             "MacBook Pro",
             "张三的MacBook Air",

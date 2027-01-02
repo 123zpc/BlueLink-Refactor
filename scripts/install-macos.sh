@@ -15,6 +15,8 @@ PROC_NAME="bluelink-app"
 WORK_DIR=""
 MNT_DIR=""
 STAGING_APP=""
+DEST_APP=""
+BACKUP_APP=""
 
 info()  { printf '\033[1;34m[BlueLink]\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m[BlueLink]\033[0m %s\n' "$*"; }
@@ -22,6 +24,10 @@ warn()  { printf '\033[1;33m[BlueLink]\033[0m %s\n' "$*"; }
 error() { printf '\033[1;31m[BlueLink]\033[0m %s\n' "$*" >&2; exit 1; }
 
 cleanup() {
+  if [ -n "$BACKUP_APP" ] && [ -d "$BACKUP_APP" ] && [ -n "$DEST_APP" ] && [ ! -d "$DEST_APP" ]; then
+    mv "$BACKUP_APP" "$DEST_APP" >/dev/null 2>&1 || true
+    warn "安装未完成，已自动恢复旧版 ${DEST_APP}。"
+  fi
   if [ -n "$MNT_DIR" ] && [ -d "$MNT_DIR" ]; then
     hdiutil detach "$MNT_DIR" -force >/dev/null 2>&1 || true
   fi
@@ -97,7 +103,7 @@ main() {
     || error "应用签名完整性校验失败，已中止安装。"
 
   # 6. 确定安装目录（默认 /Applications，无写权限时回落 ~/Applications）
-  local install_dir dest_app
+  local install_dir
   if [ -n "${BLUELINK_INSTALL_DIR:-}" ]; then
     install_dir="${BLUELINK_INSTALL_DIR}"
     mkdir -p "$install_dir"
@@ -108,8 +114,9 @@ main() {
     mkdir -p "$install_dir"
     warn "/Applications 无写入权限，将安装到 ${install_dir}"
   fi
-  dest_app="${install_dir}/${APP_NAME}"
+  DEST_APP="${install_dir}/${APP_NAME}"
   STAGING_APP="${install_dir}/.${APP_NAME}.new.$$"
+  BACKUP_APP="${install_dir}/.${APP_NAME}.bak.$$"
 
   # 7. 若已有运行中的 BlueLink，先退出避免覆盖冲突
   if pgrep -x "$PROC_NAME" >/dev/null 2>&1; then
@@ -122,23 +129,46 @@ main() {
     fi
   fi
 
-  # 8. 拷贝至暂存目录 → 清理隔离属性 → 原子替换旧版
-  info "正在安装到 ${dest_app} ..."
-  rm -rf "$STAGING_APP"
+  # 8. 拷贝至暂存目录 → 清理隔离属性并预验签 → 备份旧版 → 替换并验签后才删备份
+  info "正在安装到 ${DEST_APP} ..."
+  rm -rf "$STAGING_APP" "$BACKUP_APP"
   ditto "${MNT_DIR}/${APP_NAME}" "$STAGING_APP"
   xattr -dr com.apple.quarantine "$STAGING_APP" 2>/dev/null || true
 
-  if [ -d "$dest_app" ]; then
-    rm -rf "$dest_app"
+  codesign --verify --deep --strict "$STAGING_APP" \
+    || error "暂存应用签名校验失败，已保留旧版。"
+
+  local had_backup=0
+  if [ -d "$DEST_APP" ]; then
+    mv "$DEST_APP" "$BACKUP_APP"
+    had_backup=1
   fi
-  mv "$STAGING_APP" "$dest_app"
+
+  if ! mv "$STAGING_APP" "$DEST_APP"; then
+    if [ "$had_backup" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
+      mv "$BACKUP_APP" "$DEST_APP" >/dev/null 2>&1 || true
+      BACKUP_APP=""
+    fi
+    error "替换应用失败，已保留或恢复旧版。"
+  fi
   STAGING_APP=""
-  xattr -dr com.apple.quarantine "$dest_app" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
 
-  codesign --verify --deep --strict "$dest_app" \
-    || error "安装后签名校验失败，请重试。"
+  if ! codesign --verify --deep --strict "$DEST_APP"; then
+    rm -rf "$DEST_APP" >/dev/null 2>&1 || true
+    if [ "$had_backup" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
+      mv "$BACKUP_APP" "$DEST_APP" >/dev/null 2>&1 || true
+      BACKUP_APP=""
+    fi
+    error "安装后签名校验失败，已恢复旧版。"
+  fi
 
-  ok "BlueLink ${tag} 已安装到 ${dest_app}！"
+  if [ "$had_backup" -eq 1 ] && [ -d "$BACKUP_APP" ]; then
+    rm -rf "$BACKUP_APP"
+  fi
+  BACKUP_APP=""
+
+  ok "BlueLink ${tag} 已安装到 ${DEST_APP}！"
   echo ""
   echo "使用提示："
   echo "  1. 首次启动请在系统弹窗中允许 BlueLink 使用蓝牙权限。"
@@ -148,7 +178,7 @@ main() {
   if [ "${BLUELINK_NO_OPEN:-0}" != "1" ]; then
     echo ""
     info "正在启动 BlueLink..."
-    open "$dest_app"
+    open "$DEST_APP"
   fi
 }
 

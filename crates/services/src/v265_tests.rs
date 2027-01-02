@@ -70,7 +70,7 @@ async fn ble_发送使用8kb分片且取消立即通知对端() {
 
     let node_send = node.clone();
     let send_path = file_path.clone();
-    let send_task = tokio::spawn(async move { node_send.send_file(&send_path).await });
+    let send_task = tokio::spawn(async move { node_send.send_file(&send_path, None).await });
 
     // 收要约（跳过握手后自动同步的 ClipboardState 等控制帧）并同意接收
     let (tid, mid) = loop {
@@ -224,7 +224,44 @@ async fn 已连接设备a时拒绝向设备b发送或重发消息() {
     let stored_b = node.storage.get_message(&msg_b.id).unwrap().unwrap();
     assert_eq!(stored_b.status, MessageStatus::Failed);
 
-    // 排干握手后的控制帧（如 ClipboardState），确认 A 没收到 B 的 ChatText
+    // 服务层直调跨会话硬锁：绕过 Tauri 命令直接调 Node::send_* 也必须全部被拒绝，且不向 A 发任何帧
+    let dummy_file = base.join("dummy.txt");
+    std::fs::write(&dummy_file, b"hello").unwrap();
+    let txt_err = node
+        .send_text("误发给B", None, Some(&conv_b))
+        .await
+        .expect_err("已连 A 时 send_text 指定 B 必须被服务层拒绝");
+    assert!(
+        txt_err.to_string().contains("当前连接的不是该设备"),
+        "send_text 拒绝原因应明确：{txt_err}"
+    );
+    let file_err = node
+        .send_file(&dummy_file, Some(&conv_b))
+        .await
+        .expect_err("已连 A 时 send_file 指定 B 必须被服务层拒绝");
+    assert!(
+        file_err.to_string().contains("当前连接的不是该设备"),
+        "send_file 拒绝原因应明确：{file_err}"
+    );
+    let batch_err = node
+        .send_files_batch(std::slice::from_ref(&dummy_file), Some(&conv_b))
+        .await
+        .expect_err("已连 A 时 send_files_batch 指定 B 必须被服务层拒绝");
+    assert!(
+        batch_err.to_string().contains("当前连接的不是该设备"),
+        "send_files_batch 拒绝原因应明确：{batch_err}"
+    );
+    let group_err = node
+        .send_image_group(&[dummy_file.clone(), dummy_file.clone()], Some(&conv_b))
+        .await
+        .expect_err("已连 A 时 send_image_group 指定 B 必须被服务层拒绝");
+    assert!(
+        group_err.to_string().contains("当前连接的不是该设备"),
+        "send_image_group 拒绝原因应明确：{group_err}"
+    );
+    node.send_typing(true, Some(&conv_b)).await;
+
+    // 排干握手后的控制帧（如 ClipboardState），确认 A 没收到 B 的 ChatText 或 Typing
     let msg_a = Message {
         id: "msg-fail-a".into(),
         conversation_id: conv_a.clone(),
@@ -247,6 +284,9 @@ async fn 已连接设备a时拒绝向设备b发送或重发消息() {
     let mut saw_a = false;
     for _ in 0..8 {
         match tokio::time::timeout(std::time::Duration::from_secs(2), conn_b.recv()).await {
+            Ok(Ok(Frame::Control(Control::Typing { .. }))) => {
+                panic!("绝不能把设备 B 会话的 Typing 状态发给设备 A");
+            }
             Ok(Ok(Frame::Control(Control::ChatText { msg_id, text, .. }))) => {
                 assert_ne!(msg_id, msg_b.id, "绝不能把设备 B 的消息发给设备 A");
                 if msg_id == msg_a.id {

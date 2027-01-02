@@ -1406,8 +1406,9 @@ struct PeerSession {
 const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 const HEARTBEAT_DEAD_MS: u64 = 15_000;
 /// 传输进行中（busy）的硬超时兜底（v1.5.3）：正常大文件传输时 Ping/Pong 走高优通道
-/// 照常穿透，连续 45 秒零入站字节且零入站帧说明链路已彻底假死，必须断链触发重连。
-const HEARTBEAT_BUSY_DEAD_MS: u64 = 45_000;
+/// 照常穿透；放宽至 60 秒（与校验等待超时对齐，兼顾旧版对端与大文件续传重算），
+/// 连续 60 秒零入站字节且零入站帧说明链路已彻底假死，必须断链触发重连。
+const HEARTBEAT_BUSY_DEAD_MS: u64 = 60_000;
 
 /// 宿主侧同时向上游发起的活跃蓝牙 AI 转发上限（适配多并发 AI 编程工具）。
 const PROXY_HOST_MAX_CONCURRENT: usize = 32;
@@ -1904,6 +1905,24 @@ impl Node {
             .ok_or(ServiceError::NotConnected)
     }
 
+    /// 原子校验并取出当前活跃对端会话（v1.5.3）：
+    /// 一次加锁完成「已连接检查 + 会话 ID 核对」，避免命令层先验后发的两步加锁空窗，
+    /// 同时确保所有 `Node::send_*` 服务层入口天生带锁、不会被未来内部调用绕过。
+    async fn session_for(
+        &self,
+        expected_conv_id: Option<&str>,
+    ) -> Result<Arc<PeerSession>, ServiceError> {
+        let session = self.session().await?;
+        if let Some(cid) = expected_conv_id.filter(|s| !s.is_empty()) {
+            if cid != session.conversation_id {
+                return Err(ServiceError::Other(
+                    "当前连接的不是该设备，无法向此会话发送消息".into(),
+                ));
+            }
+        }
+        Ok(session)
+    }
+
     /// 是否已连接。
     pub async fn is_connected(&self) -> bool {
         self.peer.lock().await.is_some()
@@ -1915,15 +1934,7 @@ impl Node {
         &self,
         expected_conv_id: Option<&str>,
     ) -> Result<(), ServiceError> {
-        let session = self.session().await?;
-        if let Some(cid) = expected_conv_id.filter(|s| !s.is_empty()) {
-            if cid != session.conversation_id {
-                return Err(ServiceError::Other(
-                    "当前连接的不是该设备，无法向此会话发送消息".into(),
-                ));
-            }
-        }
-        Ok(())
+        self.session_for(expected_conv_id).await.map(|_| ())
     }
 
     /// 当前已连接会话的 `(conversation_id, peer_name)` 快照（未连接返回 `None`）。
@@ -3089,7 +3100,7 @@ impl Node {
                         || !node.verify_waiters.lock().await.is_empty()
                         || !node.accept_waiters.lock().await.is_empty();
                     // v1.5.3：Ping/Pong 已走高优通道可穿透文件传输，若传输忙态下仍连续
-                    // 45 秒无任何入站字节与入站帧，判定底层链路已彻底假死，强制断链重连。
+                    // 60 秒无任何入站字节与入站帧，判定底层链路已彻底假死，强制断链重连。
                     let hard_dead = busy && silent_ms >= HEARTBEAT_BUSY_DEAD_MS as i64;
                     if !busy || hard_dead {
                         node.end_session(
@@ -3548,8 +3559,9 @@ impl Node {
         &self,
         text: &str,
         reply_to: Option<String>,
+        expected_conv_id: Option<&str>,
     ) -> Result<Message, ServiceError> {
-        let session = self.session().await?;
+        let session = self.session_for(expected_conv_id).await?;
         let mut m = Message {
             id: new_id(),
             conversation_id: session.conversation_id.clone(),
@@ -3870,8 +3882,9 @@ impl Node {
                 }
                 let node = self.clone();
                 let path = PathBuf::from(&meta.path);
+                let conv_id = m.conversation_id.clone();
                 tokio::spawn(async move {
-                    let _ = node.send_file(&path).await;
+                    let _ = node.send_file(&path, Some(&conv_id)).await;
                 });
                 Ok(())
             }
@@ -3892,11 +3905,14 @@ impl Node {
                     return Err(ServiceError::Other("原图片已不存在，无法重发".into()));
                 }
                 let node = self.clone();
+                let conv_id = m.conversation_id.clone();
                 tokio::spawn(async move {
                     let _ = if paths.len() == 1 {
-                        node.send_file(&paths[0]).await.map(|_| ())
+                        node.send_file(&paths[0], Some(&conv_id)).await.map(|_| ())
                     } else {
-                        node.send_image_group(&paths).await.map(|_| ())
+                        node.send_image_group(&paths, Some(&conv_id))
+                            .await
+                            .map(|_| ())
                     };
                 });
                 Ok(())
@@ -3906,8 +3922,8 @@ impl Node {
     }
 
     /// 发送正在输入状态。
-    pub async fn send_typing(&self, typing: bool) {
-        if let Ok(s) = self.session().await {
+    pub async fn send_typing(&self, typing: bool, expected_conv_id: Option<&str>) {
+        if let Ok(s) = self.session_for(expected_conv_id).await {
             let _ = s
                 .conn
                 .send(&Frame::Control(Control::Typing { typing }))
@@ -4894,8 +4910,12 @@ impl Node {
 
     // ---------- 文件传输 ----------
     /// 发送文件：流式分片、断点续传、选择性压缩。返回传输 ID。
-    pub async fn send_file(&self, path: &Path) -> Result<String, ServiceError> {
-        let session = self.session().await?;
+    pub async fn send_file(
+        &self,
+        path: &Path,
+        expected_conv_id: Option<&str>,
+    ) -> Result<String, ServiceError> {
+        let session = self.session_for(expected_conv_id).await?;
         let ann = self.announce_file_send(&session, path).await?;
         let msg_id = ann.msg_id.clone();
         let prep = match self.complete_file_send(&session, ann).await {
@@ -4930,24 +4950,13 @@ impl Node {
     /// 逐个发「排队中」状态（前端据此给每个气泡挂灰色等待环），然后
     /// 按序逐个真传——与旧前端逐个 invoke 的语义一致：单个失败记入
     /// 返回的说明列表、不堵后面。返回逐个的失败说明（空 = 全部发出）。
-    pub async fn send_files_batch(&self, paths: &[PathBuf]) -> Vec<String> {
+    pub async fn send_files_batch(
+        &self,
+        paths: &[PathBuf],
+        expected_conv_id: Option<&str>,
+    ) -> Result<Vec<String>, ServiceError> {
+        let session = self.session_for(expected_conv_id).await?;
         let mut errors = Vec::new();
-        let session = match self.session().await {
-            Ok(s) => s,
-            Err(e) => {
-                return paths
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "文件「{}」发送失败：{e}",
-                            p.file_name()
-                                .map(|s| s.to_string_lossy().to_string())
-                                .unwrap_or_else(|| p.to_string_lossy().to_string())
-                        )
-                    })
-                    .collect();
-            }
-        };
         // 第一段（QA 267）：整批先宣布——消息全部落库上屏、每个
         // 文件的哈希随即在后台开算，气泡不再被整文件首读门控。
         let mut announced: Vec<AnnouncedFileSend> = Vec::with_capacity(paths.len());
@@ -5013,7 +5022,7 @@ impl Node {
                 }
             }
         }
-        errors
+        Ok(errors)
     }
 
     /// 宣布一个待发文件（QA 267 第一段）：只读元数据、落文件记录
@@ -5654,11 +5663,15 @@ impl Node {
     /// 普通文件传输（FileOffer 带 group 归属，接收端据此收进同一条组
     /// 消息）。成员失败不堵后面：全部成功组消息标 Delivered，任一失败
     /// 标 Failed（与多文件队列「单个失败跳过」口径一致）。返回组消息 ID。
-    pub async fn send_image_group(&self, paths: &[PathBuf]) -> Result<String, ServiceError> {
+    pub async fn send_image_group(
+        &self,
+        paths: &[PathBuf],
+        expected_conv_id: Option<&str>,
+    ) -> Result<String, ServiceError> {
         if paths.len() < 2 {
             return Err(ServiceError::Other("图片组至少需要 2 张图片".into()));
         }
-        let session = self.session().await?;
+        let session = self.session_for(expected_conv_id).await?;
         // 先备齐成员清单（文件记录先行落库，清单引用它们的 ID）
         let mut items: Vec<GroupItem> = Vec::with_capacity(paths.len());
         let mut prepared: Vec<(PathBuf, String, u64, String, String, String)> =
